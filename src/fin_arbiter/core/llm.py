@@ -2,6 +2,7 @@
 
 import json
 import re
+from typing import Any
 
 from openai import OpenAI
 from pydantic import BaseModel
@@ -11,7 +12,7 @@ from fin_arbiter.core.config import settings
 
 def get_llm_client() -> OpenAI:
     """获取 OpenAI 兼容 API 客户端。"""
-    kwargs: dict[str, str] = {}
+    kwargs: dict[str, Any] = {"timeout": 120.0}
     if settings.openai_api_key:
         kwargs["api_key"] = settings.openai_api_key
     if settings.openai_api_base:

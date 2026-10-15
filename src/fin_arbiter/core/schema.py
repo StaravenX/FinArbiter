@@ -36,8 +36,11 @@ class FundamentalFact(BaseModel):
     ps_ttm: float | None = Field(default=None, description="市销率TTM(成长股或亏损股参考)")
     dividend_yield: float | None = Field(default=None, description="近1年股息率(%)")
 
-    # 盈利能力
+    # 盈利能力与杜邦拆解
     roe: float | None = Field(default=None, description="净资产收益率ROE(%)")
+    roe_ttm: float | None = Field(default=None, description="净资产收益率ROE TTM(%)")
+    asset_turnover: float | None = Field(default=None, description="总资产周转率TTM(次/年)")
+    equity_multiplier: float | None = Field(default=None, description="权益乘数(杠杆倍数)")
     gross_margin: float | None = Field(default=None, description="销售毛利率(%)")
     gross_margin_diff_yoy: float | None = Field(default=None, description="毛利率同比变动点位")
     net_margin: float | None = Field(default=None, description="销售净利率(%)")
@@ -59,6 +62,23 @@ class FundamentalFact(BaseModel):
     # 研发与总结
     rd_expense_ratio: float | None = Field(default=None, description="研发费用占营收比(%)")
     summary: str = Field(description="客观财务事实与排雷提炼")
+
+
+class FundamentalInterpretation(BaseModel):
+    """基本面分析师深度解读与排雷报告。提供客观分析，交易决策由综合评估环节给出。"""
+
+    stock_code: str = Field(description="股票代码与名称")
+    report_period: str = Field(description="参考财报期")
+    valuation_assessment: str = Field(description="估值水平客观评估(结合历史分位与行业特性)")
+    profitability_analysis: str = Field(description="盈利能力与杜邦拆解分析(ROE驱动力剖析)")
+    growth_and_cash_flow: str = Field(description="主业成长性与现金流成色(含净现比健康度)")
+    solvency_and_debt: str = Field(description="偿债能力与负债结构评估")
+    fundamental_strengths: list[str] = Field(description="基本面核心优势亮点列表(供多头辩论参考)")
+    fundamental_risks: list[str] = Field(description="基本面瑕疵与财务风险分析风险点列表(供空头辩论分析风险)")
+    summary: str = Field(description="基本面综合客观研判与质地定性总结")
+
+
+FundamentalReport = FundamentalInterpretation
 
 
 class TechnicalFact(BaseModel):
@@ -117,7 +137,7 @@ class TechnicalInterpretation(BaseModel):
     summary: str = Field(description="技术面形态与量化特征专业解读详述")
 
 
-# 别名兼容
+# 类型别名
 TechnicalReport = TechnicalInterpretation
 
 
@@ -226,7 +246,7 @@ class FinalArbitrationDecision(BaseModel):
             self.entry_price_low = None
             self.entry_price_high = None
 
-        # 2. 如果建仓区间或离场区间的 low > high，自动交换修正
+        # 保证价格区间满足 low <= high
         if (
             self.entry_price_low is not None
             and self.entry_price_high is not None

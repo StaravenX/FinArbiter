@@ -162,7 +162,7 @@ def analyze_technical(
     generate_chart: bool = False,
     chart_dir: str | Path = "charts",
 ) -> TechnicalFact:
-    """技术面分析独立入口函数（向后兼容）。"""
+    """技术面分析独立入口函数。"""
     analyst = TechnicalAnalyst(chart_dir=chart_dir)
     return analyst.analyze(
         stock_code=stock_code,
