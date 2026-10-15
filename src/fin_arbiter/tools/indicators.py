@@ -55,11 +55,12 @@ def calculate_technical_indicators(
 
     # 2. 均线系统
     ma5 = round(float(close.rolling(5).mean().iloc[-1]), 2)
+    ma10 = round(float(close.rolling(10).mean().iloc[-1]), 2) if len(df) >= 10 else None
     ma20 = round(float(close.rolling(20).mean().iloc[-1]), 2)
     ma60 = round(float(close.rolling(60).mean().iloc[-1]), 2) if len(df) >= 60 else None
     bias_ma20 = round(float((current_price - ma20) / ma20 * 100), 2)
 
-    ma_trend = _evaluate_ma_trend(current_price, ma5, ma20, ma60)
+    ma_trend = _evaluate_ma_trend(current_price, ma5, ma10, ma20, ma60)
 
     # 3. 量价配合与换手率
     turnover_rate = (
@@ -115,6 +116,7 @@ def calculate_technical_indicators(
         pct_change_5d=pct_change_5d,
         pct_change_20d=pct_change_20d,
         ma5=ma5,
+        ma10=ma10,
         ma20=ma20,
         ma60=ma60,
         bias_ma20=bias_ma20,
@@ -136,36 +138,54 @@ def calculate_technical_indicators(
 def _evaluate_ma_trend(
     price: float,
     ma5: float,
+    ma10: float | None,
     ma20: float,
     ma60: float | None,
 ) -> str:
     if ma60 is not None:
-        if ma5 > ma20 > ma60:
-            return "多头排列(强攻)" if price >= ma5 else "多头排列(蓄势)"
-        if ma5 < ma20 < ma60:
-            return "空头排列(主跌)" if price <= ma5 else "空头排列(弱势)"
+        if ma10 is not None and ma5 > ma10 > ma20 > ma60:
+            return "全多头排列(强攻)" if price >= ma5 else "全多头排列(回踩蓄势)"
+        if ma10 is not None and ma5 < ma10 < ma20 < ma60:
+            return "全空头排列(主跌)" if price <= ma5 else "全空头排列(弱势)"
+
+        # 价格受制于中期 MA60 之下
+        if price < ma60:
+            if ma10 is not None and ma5 > ma20 and ma10 < ma20:
+                return "中期受制MA60，短线站上MA5/MA20但MA10与MA20仍缠绕"
+            if ma10 is not None and ma5 > ma10 > ma20:
+                return "中期受制MA60，短线多头反弹修复"
+            if ma5 < ma20:
+                return "MA60下方弱势整理"
+        else:
+            if ma5 > ma20 and (ma10 is None or ma5 > ma10):
+                return "站上MA60，短线偏强"
+
+    if ma10 is not None and ma5 > ma10 > ma20 and price >= ma10:
+        return "短线多头(依托10日线)"
     if ma5 > ma20 and price >= ma20:
-        return "短期多头"
+        return "短线偏强(站上MA20)"
     if ma5 < ma20 and price < ma20:
-        return "短期空头"
+        return "短线偏弱(承压MA20)"
     return "均线震荡纠缠"
 
 
 def _evaluate_volume_price_pattern(pct_change: float, vol_ratio: float | None) -> str:
     if vol_ratio is None:
         return "量价平稳"
-    if pct_change >= 1.5 and vol_ratio >= 1.3:
+    if pct_change >= 2.0 and vol_ratio >= 1.3:
         return "放量大涨"
     if pct_change > 0 and vol_ratio >= 1.1:
         return "放量上涨"
+    if pct_change >= 2.0 and vol_ratio < 0.7:
+        return "大涨缩量(需警惕量价背离)"
     if pct_change > 0 and vol_ratio < 0.8:
-        return "缩量上涨(量价背离)"
-    if pct_change <= -1.5 and vol_ratio >= 1.3:
+        return "缩量温和收阳"
+    if pct_change <= -2.0 and vol_ratio >= 1.3:
         return "放量杀跌"
     if pct_change < 0 and vol_ratio >= 1.1:
         return "放量下跌"
     if pct_change < 0 and vol_ratio < 0.8:
-        return "缩量回调(惜售)"
+        return "缩量回调"
     return "量价平稳"
 
 

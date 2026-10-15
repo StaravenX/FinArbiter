@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Generated charts
+charts/
+.env
+
+# Documentation (local design and manual docs)
+docs/

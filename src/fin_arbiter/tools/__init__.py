@@ -1,5 +1,6 @@
 """行情获取与指标量化工具库。"""
 
+from fin_arbiter.tools.chart import generate_candlestick_chart
 from fin_arbiter.tools.indicators import calculate_technical_indicators
 from fin_arbiter.tools.market_data import (
     fetch_daily_kline,
@@ -12,7 +13,9 @@ __all__ = [
     "calculate_technical_indicators",
     "fetch_daily_kline",
     "fetch_intraday_kline",
+    "generate_candlestick_chart",
     "normalize_stock_code",
     "to_market_symbol",
 ]
+
 

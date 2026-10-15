@@ -55,11 +55,12 @@ def test_calculate_technical_indicators_mock_uptrend():
     assert fact.current_price == round(float(df["close"].iloc[-1]), 2)
     assert fact.trade_date == df["date"].iloc[-1]
 
-    # 上升趋势均线多头排列: ma5 > ma20 > ma60
+    # 上升趋势均线多头排列: ma5 > ma10 > ma20 > ma60
     assert fact.ma5 is not None
+    assert fact.ma10 is not None
     assert fact.ma20 is not None
     assert fact.ma60 is not None
-    assert fact.ma5 > fact.ma20 > fact.ma60
+    assert fact.ma5 > fact.ma10 > fact.ma20 > fact.ma60
     assert "多头排列" in fact.ma_trend
     assert fact.bias_ma20 is not None and fact.bias_ma20 > 0
 

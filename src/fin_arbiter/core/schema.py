@@ -76,6 +76,7 @@ class TechnicalFact(BaseModel):
 
     # 均线系统
     ma5: float = Field(description="5日均线")
+    ma10: float | None = Field(default=None, description="10日均线")
     ma20: float = Field(description="20日均线")
     ma60: float | None = Field(default=None, description="60日均线")
     bias_ma20: float | None = Field(default=None, description="MA20乖离率(%)")
@@ -99,6 +100,25 @@ class TechnicalFact(BaseModel):
     # 图表与总结
     chart_path: str | None = Field(default=None, description="K线图本地路径")
     summary: str = Field(description="客观量化技术形态总结")
+
+
+class TechnicalInterpretation(BaseModel):
+    """技术面分析师形态深度解读报告。提供客观分析，交易决策由综合评估环节给出。"""
+
+    stock_code: str = Field(description="股票代码")
+    trade_date: str = Field(description="基准交易日")
+    trend_state: str = Field(description="客观趋势形态定位(如: 下跌后修复性反弹/震荡筑底/多头排列)")
+    volume_price_analysis: str = Field(description="量价配合与量能健康度客观剖析")
+    bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
+    bearish_signals: list[str] = Field(description="客观偏空特征列表(供空方辩论参考)")
+    key_supports: list[float] = Field(default_factory=list, description="关键客观支撑价位列表")
+    key_resistances: list[float] = Field(default_factory=list, description="关键客观阻力价位列表")
+    breakdown_level: float | None = Field(default=None, description="形态破位关键警戒线")
+    summary: str = Field(description="技术面形态与量化特征专业解读详述")
+
+
+# 别名兼容
+TechnicalReport = TechnicalInterpretation
 
 
 class SentimentFact(BaseModel):
