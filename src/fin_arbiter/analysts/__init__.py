@@ -5,6 +5,11 @@ from fin_arbiter.analysts.fundamental import (
     FundamentalAnalystAgent,
     analyze_fundamental,
 )
+from fin_arbiter.analysts.news import (
+    NewsAnalyst,
+    NewsAnalystAgent,
+    analyze_news,
+)
 from fin_arbiter.analysts.sentiment import (
     SentimentAnalyst,
     SentimentAnalystAgent,
@@ -19,11 +24,14 @@ from fin_arbiter.analysts.technical import (
 __all__ = [
     "FundamentalAnalyst",
     "FundamentalAnalystAgent",
+    "NewsAnalyst",
+    "NewsAnalystAgent",
     "SentimentAnalyst",
     "SentimentAnalystAgent",
     "TechnicalAnalyst",
     "TechnicalAnalystAgent",
     "analyze_fundamental",
+    "analyze_news",
     "analyze_sentiment",
     "analyze_technical",
 ]

@@ -205,6 +205,23 @@ class NewsFact(BaseModel):
     summary: str = Field(description="客观消息面与政策总结")
 
 
+class NewsInterpretation(BaseModel):
+    """消息与宏观政策分析师深度解读报告。提供客观分析，交易决策由综合评估环节给出。"""
+
+    stock_code: str = Field(description="股票代码")
+    as_of_date: str = Field(description="基准交易日")
+    macro_policy_impact: str = Field(description="宏观环境与行业政策导向影响评估(产业支持、周期定位等)")
+    company_announcement_impact: str = Field(description="公司核心公告与动态事件实质影响剖析(经营协同、资产运作等)")
+    catalysts_and_risks: str = Field(description="短期催化剂落地与中长期潜在排雷隐患剖析")
+    bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
+    bearish_signals: list[str] = Field(description="客观偏空风险特征列表(供空方辩论分析风险)")
+    summary: str = Field(description="消息面与宏观政策综合客观研判详述")
+
+
+# 类型别名
+NewsReport = NewsInterpretation
+
+
 class DebateMemo(BaseModel):
     """多空分析备忘录。记录多空观点、共识、分歧焦点与胜负倾向。"""
 

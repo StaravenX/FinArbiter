@@ -8,6 +8,12 @@ from fin_arbiter.tools.market_data import (
     normalize_stock_code,
     to_market_symbol,
 )
+from fin_arbiter.tools.news_data import (
+    fetch_news_fact,
+    fetch_stock_news,
+    fetch_stock_notices,
+    fetch_stock_researches,
+)
 from fin_arbiter.tools.sentiment_data import (
     fetch_lhb_statistic,
     fetch_sentiment_fact,
@@ -21,9 +27,13 @@ __all__ = [
     "fetch_fundamental_fact",
     "fetch_intraday_kline",
     "fetch_lhb_statistic",
+    "fetch_news_fact",
     "fetch_sentiment_fact",
     "fetch_stock_fund_flow",
     "fetch_stock_hot_rank",
+    "fetch_stock_news",
+    "fetch_stock_notices",
+    "fetch_stock_researches",
     "generate_candlestick_chart",
     "normalize_stock_code",
     "to_market_symbol",
