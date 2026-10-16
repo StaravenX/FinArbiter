@@ -1,10 +1,8 @@
 """基本面财务数据采掘与指标量化工具。"""
 
-import re
 from typing import Any
 
 import akshare as ak
-import numpy as np
 import pandas as pd
 
 from fin_arbiter.core.schema import FundamentalFact

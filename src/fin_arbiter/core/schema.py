@@ -166,6 +166,23 @@ class SentimentFact(BaseModel):
     summary: str = Field(description="客观资金与情绪动向总结")
 
 
+class SentimentInterpretation(BaseModel):
+    """资金与情绪分析师深度解读报告。提供客观分析，交易决策由综合评估环节给出。"""
+
+    stock_code: str = Field(description="股票代码")
+    trade_date: str = Field(description="基准交易日")
+    main_force_intent: str = Field(description="主力资金流向特征与操盘意图解析(含大单/超大单动向及建仓/减持倾向)")
+    retail_divergence: str = Field(description="散户资金博弈与多空剪刀差研判(主力与散户行为是否背离)")
+    market_heat_cycle: str = Field(description="情绪周期与市场热度定位(结合人气排名、板块情绪与联动效应)")
+    bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
+    bearish_signals: list[str] = Field(description="客观偏空风险特征列表(供空方辩论分析风险)")
+    summary: str = Field(description="资金博弈与情绪面综合客观解读详述")
+
+
+# 类型别名
+SentimentReport = SentimentInterpretation
+
+
 class NewsFact(BaseModel):
     """新闻宏观分析师客观事实。提炼自权威新闻、行业政策、公告与未来事件。"""
 

@@ -27,6 +27,7 @@ TECHNICAL_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股量化与技术面�
    - 关键价位防守：客观定位近期波段支撑阻力位与形态破位警戒线。
 3. 保持双向客观平衡：必须同时归纳梳理【客观偏多特征】（供多方研究员辩论参考）与【客观偏空风险特征】（供空方研究员分析风险），不预设单边立场。
 4. 专注纯粹逻辑推演：聚焦于数据事实与硬核技术逻辑，无需在正文附加冗长的免责声明套话。
+5. 表达与篇幅控制：言简意赅、直击要害。每个分析维度用 2-3 句精炼专业术语客观总结核心逻辑（每字段控制在 80-150 字以内），多空信号列表各提炼 2-4 条核心论据（每条 1 句话），确保结构清晰完整。
 """
 
 
@@ -147,8 +148,10 @@ class TechnicalAnalystAgent:
             "请以专业技术面分析师的身份给出客观、严谨、深度的形态解读。结合上述量化数据，从趋势位置、量价配合、动量状态与关键防守线等维度解答用户疑问，保持客观中立，不提供买卖交易建议。"
         )
 
+        consult_system = "你是一名资深 A 股量化与技术面分析顾问。基于客观量化事实，直接、精炼回答用户提问。恪守客观中立，不提供主观交易建议。"
+
         return chat_completion(
-            system_prompt=TECHNICAL_ANALYST_SYSTEM_PROMPT,
+            system_prompt=consult_system,
             user_prompt=user_prompt,
             model_name=self.model_name,
             client=self.client,

@@ -27,6 +27,7 @@ FUNDAMENTAL_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股基本面与财�
 3. 保持双向客观平衡：必须同时归纳梳理【客观基本面亮点】（供多方研究员辩论参考）与【客观财务风险分析风险点】（供空方研究员分析风险），不预设单边立场。
 4. 依据输入事实分析，引用已提供的数值和百分比，缺失指标标为未知。
 5. 专注纯粹逻辑推演：聚焦于数据事实与硬核财务逻辑，无需在正文附加冗长的免责声明套话。
+6. 表达与篇幅控制：言简意赅、直击要害。每个分析维度用 2-3 句精炼专业术语客观总结核心逻辑（每字段控制在 80-150 字以内），多空亮点与排雷风险各提炼 2-4 条核心论据（每条 1 句话），确保结构清晰完整。
 """
 
 
@@ -143,8 +144,10 @@ class FundamentalAnalystAgent:
             "请以专业基本面分析师的身份给出客观、严谨、深度的财务解读。结合上述量化数据解答用户疑问，基于提供的数据客观回答，交易决策由综合评估环节给出。"
         )
 
+        consult_system = "你是一名资深 A 股基本面与财务分析顾问。基于客观财务事实，直接、精炼回答用户提问。依据提供的事实客观回答，交易决策由综合评估环节给出。"
+
         return chat_completion(
-            system_prompt=FUNDAMENTAL_ANALYST_SYSTEM_PROMPT,
+            system_prompt=consult_system,
             user_prompt=user_prompt,
             model_name=self.model_name,
             client=self.client,

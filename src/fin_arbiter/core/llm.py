@@ -36,6 +36,7 @@ def generate_structured_output[T: BaseModel](
     model_name: str | None = None,
     client: OpenAI | None = None,
     temperature: float = 0.2,
+    max_tokens: int = 4096,
 ) -> T:
     """调用 LLM 并结构化反序列化为指定 Pydantic 模型。"""
     cli = client or get_llm_client()
@@ -44,16 +45,20 @@ def generate_structured_output[T: BaseModel](
         raise ValueError("未指定模型名称，请在 .env 中配置 QUICK_MODEL_NAME 或在调用时显式指定")
 
     schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+    fields_list = list(response_model.model_fields.keys())
     enforced_system = (
         f"{system_prompt}\n\n"
         "【输出契约要求】\n"
-        "按以下 JSON Schema 输出纯 JSON 对象:\n"
-        f"{schema_json}"
+        "输出纯 JSON 对象。\n"
+        f"根对象直接包含以下字段: {json.dumps(fields_list, ensure_ascii=False)}。\n"
+        f"完整 Schema 规范如下:\n{schema_json}"
     )
 
     resp = cli.chat.completions.create(
         model=mdl,
         temperature=temperature,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": enforced_system},
             {"role": "user", "content": user_prompt},
@@ -61,7 +66,12 @@ def generate_structured_output[T: BaseModel](
     )
     content = resp.choices[0].message.content or "{}"
     cleaned = extract_json_block(content)
-    return response_model.model_validate_json(cleaned)
+
+    data = json.loads(cleaned)
+    if isinstance(data, dict) and "properties" in data and isinstance(data["properties"], dict):
+        data = data["properties"]
+
+    return response_model.model_validate(data)
 
 
 def chat_completion(
@@ -70,6 +80,7 @@ def chat_completion(
     model_name: str | None = None,
     client: OpenAI | None = None,
     temperature: float = 0.3,
+    max_tokens: int = 8192,
 ) -> str:
     """调用 LLM 进行自由文本生成。"""
     cli = client or get_llm_client()
@@ -80,6 +91,7 @@ def chat_completion(
     resp = cli.chat.completions.create(
         model=mdl,
         temperature=temperature,
+        max_tokens=max_tokens,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
