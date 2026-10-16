@@ -1,0 +1,403 @@
+"""多空分析模块。
+
+实现多方研究员与空方研究员的两轮多空分析，
+基于四大分析师客观研报事实暴露风险盲区与预期差，产出结构化多空博弈备忘录。
+"""
+
+from typing import Any
+
+from openai import OpenAI
+from pydantic import BaseModel
+
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
+from fin_arbiter.core.schema import (
+    DebateMemo,
+    DebateRound,
+    FullDebateRecord,
+    FundamentalInterpretation,
+    NewsInterpretation,
+    SentimentInterpretation,
+    StockHoldingContext,
+    TechnicalInterpretation,
+)
+
+BULL_RESEARCHER_SYSTEM = """你是一名资深买方多头策略首席研究员。
+你的核心职责是基于给定的客观研报事实底稿，深度挖掘标的向上重估的投资动能与确定性逻辑。
+
+【工作准则】
+1. 论据基于分析师提供的技术、财务、资金和资讯事实。
+2. 重视催化剂的确定性与向上弹性空间，阐明为什么市场当前可能低估了该标的。
+3. 聚焦支持因素和证伪条件；交易评级、价格与仓位由综合评估环节给出。
+4. 保持逻辑严密、专业客观，条理清晰。
+"""
+
+BEAR_RESEARCHER_SYSTEM = """你是一名风险研究员。
+你的核心职责是检查多方假设，识别底稿支持的下行风险。
+
+【工作准则】
+1. 财务、估值和技术测算以事实底稿中的当期数据为准。
+2. 严厉审查基本面风险（如应收账款与存货异动、现金流承压、估值透支）、技术面高位出货或主跌浪特征（放量滞涨、顶背离、破位下行）、资金流向分歧与政策监管风险。
+3. 证据要求：第一轮列出主要风险，第二轮依据第一轮和事实底稿分析多方回应。
+4. 聚焦风险、对方论据和压力情景；交易评级、价格与仓位由综合评估环节给出。
+5. 依据事实客观评估风险。
+"""
+
+DEBATE_SYNTHESIS_SYSTEM = """你是一名客观中立的投资研究汇总人员。
+你的职责是全面审视多头研究员与空头研究员的两轮交锋实录与客观研报底稿，
+提炼总结出公正、客观、结构化的《多空博弈备忘录》（DebateMemo）。
+
+【证据核验要求】
+1. 证据核验与底稿溯源：多空双方的所有核心论据必须严格基于客观研报底稿（基本面、技术面、资金情绪、政策消息）。
+2. 证据核验：依据第一轮观点和事实底稿评价多方回应。
+3. 数据基准校对：所有承压测算必须以底稿当期数据为基准，脱离底稿篡改基础财务数据的测算视为无效论据。
+
+【胜负倾向判定准绳（dominant_side）】
+综合双方证据和多项指标判定倾向。
+dominant_side 必须综合基本面（盈利质量/估值赔率）、技术面（趋势形态/量价承接）、资金情绪面（主力动向/筹码分歧）与政策消息面（宏观产业/外部环境）四大维度的客观事实，以“主导标的当前定价的核心矛盾归属”为最终判定标准：
+
+- BULL_DOMINANT（多方占优）：
+  多方论述的做多驱动力（如基本面高确定性增长/深厚护城河、极佳估值安全边际、强劲政策催化或量价资金共振）构成了标的当前定价的主要驱动力；且面对空方指出的风险，多方能够以底稿确凿事实有力化解，空方提及的风险多属于已被市场充分计价的次要隐患或已被事实推翻的过度悲观假设。
+
+- BEAR_DOMINANT（空方占优）：
+  空方挖掘出的下行隐患与分析风险（如基本面风险/盈利失速、估值透支泡沫、政策监管与外部环境重大阻力、主力持续流出或关键形态破位）直击标的当前无法回避的关键风险；多方的防守未能给出有效的事实依据来化解主要风险（如过度依赖未来无法确证的主观假设或避重就轻），做多逻辑的底层假设被实质性动摇，当前做多盈亏比严重恶化。
+
+- BALANCED（力量平衡）：
+  仅当多空双方各自抓住了标的在不同维度上的实质性核心事实，且两股力量在当前时点旗鼓相当、互不相让。例如：标的基本面极其过硬且估值处于低位（多方绝对底气），但行业短期面临重大政策不确定性或周期下行压力（空方绝对实锤）；又如高成长性赛道景气度爆发，但当期估值已处于历史极高分位透支未来数年业绩。双方各自的核心论据均真实成立且未能被对方完全推翻，标的客观上处于多空剧烈博弈、分歧巨大、赔率与风险高度对称的平衡胶着状态。
+"""
+
+
+def format_facts_summary(
+    technical: TechnicalInterpretation | dict[str, Any] | str,
+    fundamental: FundamentalInterpretation | dict[str, Any] | str,
+    sentiment: SentimentInterpretation | dict[str, Any] | str,
+    news: NewsInterpretation | dict[str, Any] | str,
+    holding_context: StockHoldingContext | None = None,
+) -> str:
+    """整合四大分析师客观研报底稿与持仓上下文。"""
+
+    def _to_text(obj: Any, name: str) -> str:
+        if isinstance(obj, BaseModel):
+            data = obj.model_dump()
+            lines = [f"=== {name}客观研报 ==="]
+            for k, v in data.items():
+                if isinstance(v, list):
+                    lines.append(f"- {k}: {', '.join(str(item) for item in v)}")
+                else:
+                    lines.append(f"- {k}: {v}")
+            return "\n".join(lines)
+        if isinstance(obj, dict):
+            lines = [f"=== {name}客观研报 ==="]
+            for k, v in obj.items():
+                if isinstance(v, list):
+                    lines.append(f"- {k}: {', '.join(str(item) for item in v)}")
+                else:
+                    lines.append(f"- {k}: {v}")
+            return "\n".join(lines)
+        return f"=== {name}客观研报 ===\n{obj}"
+
+    tech_text = _to_text(technical, "技术面量化")
+    fund_text = _to_text(fundamental, "基本面与财报")
+    sent_text = _to_text(sentiment, "资金与情绪")
+    news_text = _to_text(news, "消息与宏观政策")
+
+    holding_text = ""
+    if holding_context:
+        holding_text = (
+            f"=== 账户持仓上下文 ===\n"
+            f"- 标的代码: {holding_context.stock_code}\n"
+            f"- 标的简称: {holding_context.stock_name or '未知'}\n"
+            f"- 是否为现有持仓: {'是' if holding_context.is_holding else '否 (空仓候选)'}\n"
+            f"- 持仓成本均价: {holding_context.cost_price} 元\n"
+            f"- 当前持仓股数: {holding_context.holding_shares} 股\n"
+            f"- 浮动盈亏比例: {holding_context.unrealized_pnl_pct:.2f}%\n"
+        )
+
+    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}".strip()
+
+
+class BullResearcher:
+    """多头研究员。负责发掘做多动力、向上弹性并进行回应。"""
+
+    def __init__(
+        self,
+        client: OpenAI | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        self.client = client
+        self.model_name = model_name or settings.quick_model
+
+    def present_argument(
+        self,
+        stock_code: str,
+        facts_summary: str,
+    ) -> str:
+        """第一轮立论：系统阐述做多核心逻辑与重估催化剂。"""
+        user_prompt = (
+            f"【标的代码】: {stock_code}\n\n"
+            f"【客观事实底稿】:\n{facts_summary}\n\n"
+            "【第一轮多头发言要求】:\n"
+            "请基于事实底稿，全面阐述本标的的做多逻辑。按以下维度结构化陈述:\n"
+            "1. 核心增长逻辑与行业景气度重估\n"
+            "2. 技术突破形态与量能健康度\n"
+            "3. 主力资金与市场情绪认可度\n"
+            "4. 近期确定性催化剂与预期向上弹性\n"
+            "【讨论范围】聚焦支持因素，交易决策由综合评估环节给出。\n"
+            "（字数控制在 400~600 字，重点突出，切中要害）"
+        )
+        return chat_completion(
+            system_prompt=BULL_RESEARCHER_SYSTEM,
+            user_prompt=user_prompt,
+            model_name=self.model_name,
+            client=self.client,
+            temperature=0.3,
+        )
+
+    def rebut_and_defend(
+        self,
+        stock_code: str,
+        facts_summary: str,
+        round1_bull: str,
+        round1_bear: str,
+    ) -> str:
+        """第二轮答辩：针对空方的质询进行防守，并给出核心逻辑证伪边界。"""
+        user_prompt = (
+            f"【标的代码】: {stock_code}\n\n"
+            f"【客观事实底稿】:\n{facts_summary}\n\n"
+            f"【第一轮你的做多陈述】:\n{round1_bull}\n\n"
+            f"【空头第一轮观点】:\n{round1_bear}\n\n"
+            "【第二轮多头回应要求】:\n"
+            "逐项回应空方指出的下行风险：\n"
+            "1. 说明空方列举的哪些风险已经被市场充分预期（Priced In），为何不足以颠覆整体向好趋势\n"
+            "2. 针对技术与资金面瑕疵进行合理解释（如洗盘震荡与换手承接力）\n"
+            "3. 诚实给出本做多逻辑的核心证伪边界（即在何种具体情况发生时必须承认逻辑被破坏）\n"
+            "【讨论范围】围绕事实和证伪条件展开，交易决策由综合评估环节给出。\n"
+            "（字数控制在 350~500 字，条理清晰）"
+        )
+        return chat_completion(
+            system_prompt=BULL_RESEARCHER_SYSTEM,
+            user_prompt=user_prompt,
+            model_name=self.model_name,
+            client=self.client,
+            temperature=0.3,
+        )
+
+
+class BearResearcher:
+    """空头研究员。负责质询多方假设、分析风险并进行压力测试。"""
+
+    def __init__(
+        self,
+        client: OpenAI | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        self.client = client
+        self.model_name = model_name or settings.quick_model
+
+    def cross_examine(
+        self,
+        stock_code: str,
+        facts_summary: str,
+        round1_bull: str,
+    ) -> str:
+        """第一轮分析：检查多方观点，说明主要风险。"""
+        user_prompt = (
+            f"【标的代码】: {stock_code}\n\n"
+            f"【客观事实底稿】:\n{facts_summary}\n\n"
+            f"【多头第一轮做多主张】:\n{round1_bull}\n\n"
+            "【第一轮空头质询与反驳要求】:\n"
+            "请针对多头的陈述分析可能的风险和不同观点：\n"
+            "1. 拆解多方论据中经不起推敲的乐观假设（如估值泡沫、成长性不可持续）\n"
+            "2. 指出技术面与资金面的高位派发、顶背离或破位等滞涨隐患\n"
+            "3. 揭示公告、政策或基本面暗藏的排雷点与下行下坠风险\n"
+            "4. 指出当前盈亏比不对称的风险\n"
+            "【分析要求】\n"
+            "- 一辩全面列出观点原则：第一轮列出底稿支持的主要风险，第二轮针对已有观点回应。\n"
+            "- 论据使用事实底稿提供的数据与事件。\n"
+            "- 聚焦风险分析，交易决策由综合评估环节给出。\n"
+            "（字数控制在 400~600 字，表达清晰，突出重点）"
+        )
+        return chat_completion(
+            system_prompt=BEAR_RESEARCHER_SYSTEM,
+            user_prompt=user_prompt,
+            model_name=self.model_name,
+            client=self.client,
+            temperature=0.3,
+        )
+
+    def final_pushback(
+        self,
+        stock_code: str,
+        facts_summary: str,
+        round1_bull: str,
+        round1_bear: str,
+        round2_bull: str,
+    ) -> str:
+        """第二轮终局质询：针对多头的防守进行最终施压与下行空间定性。"""
+        user_prompt = (
+            f"【标的代码】: {stock_code}\n\n"
+            f"【客观事实底稿】:\n{facts_summary}\n\n"
+            f"【多方第一轮观点】:\n{round1_bull}\n\n"
+            f"【空头一辩已列出观点要点（辩论范围界限）】:\n{round1_bear}\n\n"
+            f"【多头第二轮最新回应】:\n{round2_bull}\n\n"
+            "【第二轮空头终局质询任务】:\n"
+            "请针对多头的第二轮最新防守分析多方回应并评估下行情景：\n"
+            "1. 检查论证：直击多头第二轮答辩中自相矛盾之处（如避重就轻美化缩量阴跌、把预期未落空美化为免费期权）\n"
+            "2. 压力情景测算：以事实底稿中的当期财务、估值和价格数据为基准。\n"
+            "3. 证据范围：依据第一轮观点和事实底稿分析多方回应\n"
+            "4. 最终定性：从风险收益比视角指出为何当前做多赔率严重受限\n"
+            "【表达要求】直接阐述压力测算与风险依据，控制在 350—450 字；交易决策由综合评估环节给出。"
+        )
+        return chat_completion(
+            system_prompt=BEAR_RESEARCHER_SYSTEM,
+            user_prompt=user_prompt,
+            model_name=self.model_name,
+            client=self.client,
+            temperature=0.3,
+        )
+
+
+class DebateArena:
+    """多空分析。汇总双方的两轮观点。"""
+
+    def __init__(
+        self,
+        client: OpenAI | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        self.client = client or get_llm_client()
+        self.model_name = model_name or settings.quick_model
+        self.bull_researcher = BullResearcher(client=self.client, model_name=self.model_name)
+        self.bear_researcher = BearResearcher(client=self.client, model_name=self.model_name)
+
+    def conduct_debate(
+        self,
+        stock_code: str,
+        technical_report: TechnicalInterpretation | dict[str, Any] | str,
+        fundamental_report: FundamentalInterpretation | dict[str, Any] | str,
+        sentiment_report: SentimentInterpretation | dict[str, Any] | str,
+        news_report: NewsInterpretation | dict[str, Any] | str,
+        holding_context: StockHoldingContext | None = None,
+    ) -> FullDebateRecord:
+        """执行两轮标准多空分析流水线，并生成结构化备忘录。"""
+        facts_summary = format_facts_summary(
+            technical=technical_report,
+            fundamental=fundamental_report,
+            sentiment=sentiment_report,
+            news=news_report,
+            holding_context=holding_context,
+        )
+
+        # 第一轮分析：多头立论与空头质询
+        round1_bull = self.bull_researcher.present_argument(
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+        )
+        round1_bear = self.bear_researcher.cross_examine(
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            round1_bull=round1_bull,
+        )
+        round1 = DebateRound(
+            round_num=1,
+            bull_statement=round1_bull,
+            bear_statement=round1_bear,
+        )
+
+        # 第二轮分析：多头答辩与空头施压
+        round2_bull = self.bull_researcher.rebut_and_defend(
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            round1_bull=round1_bull,
+            round1_bear=round1_bear,
+        )
+        round2_bear = self.bear_researcher.final_pushback(
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            round1_bull=round1_bull,
+            round1_bear=round1_bear,
+            round2_bull=round2_bull,
+        )
+        round2 = DebateRound(
+            round_num=2,
+            bull_statement=round2_bull,
+            bear_statement=round2_bear,
+        )
+
+        # 提炼结构化多空博弈备忘录
+        memo = self.synthesize_memo(
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            rounds=[round1, round2],
+        )
+
+        return FullDebateRecord(
+            stock_code=stock_code,
+            rounds=[round1, round2],
+            memo=memo,
+        )
+
+    def synthesize_memo(
+        self,
+        stock_code: str,
+        facts_summary: str,
+        rounds: list[DebateRound],
+    ) -> DebateMemo:
+        """将两轮辩论实录综合提炼为结构化 DebateMemo。"""
+        rounds_transcript_lines = []
+        for r in rounds:
+            rounds_transcript_lines.append(
+                f"=== 第 {r.round_num} 轮分析 ===\n"
+                f"【多头方】:\n{r.bull_statement}\n\n"
+                f"【空头方】:\n{r.bear_statement}\n"
+            )
+        transcript = "\n".join(rounds_transcript_lines)
+
+        user_prompt = (
+            f"【标的代码】: {stock_code}\n\n"
+            f"【客观事实底稿】:\n{facts_summary}\n\n"
+            f"【两轮多空分析记录】:\n{transcript}\n\n"
+            "请根据客观事实底稿与上述两轮分析记录，客观提炼总结出结构化的《多空博弈备忘录》（DebateMemo）。\n"
+            "必须输出纯 JSON 对象，字段要求如下:\n"
+            f"1. stock_code: 字符串，固定取值为 '{stock_code}'\n"
+            "2. bullish_arguments: 字符串列表，多方真正立得住的核心做多论据 (不少于2条)\n"
+            "3. bearish_arguments: 字符串列表，空方直击要害的核心风险与分析风险论据 (不少于2条)\n"
+            "4. consensus_strengths: 字符串列表，多空双方公认的核心优势与亮点\n"
+            "5. consensus_risk_factors: 字符串列表，多空双方公认的核心风险点\n"
+            "6. key_disagreements: 字符串列表，多空博弈的核心分歧焦点\n"
+            "7. dominant_side: 字符串，严格按照主导权归属判定准绳从 'BULL_DOMINANT'、'BEAR_DOMINANT'、'BALANCED' 中三选一\n"
+            "8. invalidation_triggers: 字符串列表，多头核心逻辑的证伪触发条件 (如跌破关键线、业绩不及预期等)\n"
+            "9. debate_verdict: 字符串，研究汇总人员对整场辩论胜负倾向与当前交易时点主导权的客观判词"
+        )
+
+        return generate_structured_output(
+            system_prompt=DEBATE_SYNTHESIS_SYSTEM,
+            user_prompt=user_prompt,
+            response_model=DebateMemo,
+            model_name=self.model_name,
+            client=self.client,
+            temperature=0.2,
+            max_tokens=8192,
+        )
+
+
+def run_debate(
+    stock_code: str,
+    technical_report: TechnicalInterpretation | dict[str, Any] | str,
+    fundamental_report: FundamentalInterpretation | dict[str, Any] | str,
+    sentiment_report: SentimentInterpretation | dict[str, Any] | str,
+    news_report: NewsInterpretation | dict[str, Any] | str,
+    holding_context: StockHoldingContext | None = None,
+    client: OpenAI | None = None,
+    model_name: str | None = None,
+) -> FullDebateRecord:
+    """运行多空分析流水线便捷函数。"""
+    arena = DebateArena(client=client, model_name=model_name)
+    return arena.conduct_debate(
+        stock_code=stock_code,
+        technical_report=technical_report,
+        fundamental_report=fundamental_report,
+        sentiment_report=sentiment_report,
+        news_report=news_report,
+        holding_context=holding_context,
+    )

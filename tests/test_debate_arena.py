@@ -1,0 +1,186 @@
+"""多空分析竞技场单元测试。
+
+验证事实整合、两轮多空分析流程与 DebateMemo 结构化输出。
+"""
+
+import json
+from unittest.mock import MagicMock
+
+from fin_arbiter.core.schema import (
+    DebateMemo,
+    FullDebateRecord,
+    FundamentalInterpretation,
+    NewsInterpretation,
+    SentimentInterpretation,
+    StockHoldingContext,
+    TechnicalInterpretation,
+)
+from fin_arbiter.debate.arena import DebateArena, format_facts_summary, run_debate
+
+
+def test_format_facts_summary_with_models() -> None:
+    """验证使用结构化 Pydantic 研报模型整合事实底稿。"""
+    tech = TechnicalInterpretation(
+        stock_code="600519",
+        trade_date="2026-10-15",
+        trend_state="多头排列稳步走强",
+        volume_price_analysis="温和放量突破，换手健康",
+        bullish_signals=["站上所有均线", "MACD水上金叉"],
+        bearish_signals=["接近前高强阻力区"],
+        key_supports=[1750.0, 1720.0],
+        key_resistances=[1850.0],
+        breakdown_level=1720.0,
+        summary="技术面均线多头排列，量价稳步配合。",
+    )
+    fund = FundamentalInterpretation(
+        stock_code="600519",
+        report_period="2026年中报",
+        valuation_assessment="当前估值处于历史中位数偏下",
+        profitability_analysis="ROE 保持在 30% 以上水平",
+        growth_and_cash_flow="净利润同比增长 15%，经营现金流极其充沛",
+        solvency_and_debt="资产负债率不足 15%，无有息负债",
+        fundamental_strengths=["高端白酒绝对护城河", "极高净利率与自由现金流"],
+        fundamental_risks=["行业商务消费复苏节奏较缓"],
+        summary="基本面极度扎实",
+    )
+    sent = SentimentInterpretation(
+        stock_code="600519",
+        trade_date="2026-10-15",
+        main_force_intent="近 5 日主力资金持续净流入 15 亿元，呈震荡建仓特征",
+        retail_divergence="散户筹码加速向主力集中，多空剪刀差走阔",
+        market_heat_cycle="全市场人气排名升至第 12 位，板块联动性增强",
+        bullish_signals=["主力持续大单净买入", "北向资金重回净买入"],
+        bearish_signals=["短期关注度较高面临跟风盘兑现压力"],
+        summary="情绪与资金共振偏多",
+    )
+    news = NewsInterpretation(
+        stock_code="600519",
+        as_of_date="2026-10-15",
+        macro_policy_impact="消费刺激政策有望改善高端白酒需求",
+        company_announcement_impact="特别分红预案落地",
+        catalysts_and_risks="催化剂为四季度旺季备货",
+        bullish_signals=["拟推特别分红方案", "券商一致给予买入评级"],
+        bearish_signals=["中高端商务宴请需求复苏弱于预期"],
+        summary="消息面偏正面催化",
+    )
+    holding = StockHoldingContext(
+        stock_code="600519",
+        stock_name="贵州茅台",
+        is_holding=True,
+        cost_price=1650.0,
+        holding_shares=200,
+        unrealized_pnl_pct=7.88,
+    )
+
+    facts = format_facts_summary(
+        technical=tech,
+        fundamental=fund,
+        sentiment=sent,
+        news=news,
+        holding_context=holding,
+    )
+
+    assert "贵州茅台" in facts
+    assert "持仓成本均价: 1650.0" in facts
+    assert "=== 技术面量化客观研报 ===" in facts
+    assert "=== 基本面与财报客观研报 ===" in facts
+    assert "=== 资金与情绪客观研报 ===" in facts
+    assert "=== 消息与宏观政策客观研报 ===" in facts
+    assert "特别分红方案" in facts
+
+
+def test_debate_arena_mock_flow() -> None:
+    """使用 Mock 验证两轮完整分析交锋与辩论备忘录结构。"""
+    mock_memo_dict = {
+        "stock_code": "000001",
+        "bullish_arguments": [
+            "零售银行业务转型企稳，净息差收窄放缓",
+            "主力资金连续净流入，底部放量站上 60 日均线",
+        ],
+        "bearish_arguments": [
+            "房地产对公信贷资产质量仍有暴露风险",
+            "宏观经济复苏节奏较缓压制信贷需求",
+        ],
+        "consensus_strengths": ["拨备覆盖率充足，抗风险底线扎实"],
+        "consensus_risk_factors": ["宏观息差收窄与信用成本压力"],
+        "key_disagreements": ["估值是否已经充分反映了资产质量包袱"],
+        "dominant_side": "BULL_DOMINANT",
+        "invalidation_triggers": [
+            "跌破 MA60 防守均线",
+            "下季度不良贷款率反弹超过 15 个基点",
+        ],
+        "debate_verdict": "多方在低估值与资金托底上论据更充分，空方提示了房地产敞口风险但已有充分计提，综合判定多方占优。",
+    }
+
+    mock_client = MagicMock()
+
+    # 模拟 4 次 chat_completion 响应（Round1 Bull, Round1 Bear, Round2 Bull, Round2 Bear）
+    # 模拟 1 次 generate_structured_output 响应（提炼 DebateMemo）
+    r1_bull_choice = MagicMock()
+    r1_bull_choice.message.content = "【多方立论】银行估值历史底部，PB 仅 0.5 倍，主力资金持续净买入。"
+
+    r1_bear_choice = MagicMock()
+    r1_bear_choice.message.content = "【空方质询】房地产敞口不良尚未完全出清，息差收窄趋势未逆转。"
+
+    r2_bull_choice = MagicMock()
+    r2_bull_choice.message.content = "【多方答辩】拨备充足已完全吸收不良冲击，证伪条件为破 60 日均线。"
+
+    r2_bear_choice = MagicMock()
+    r2_bear_choice.message.content = "【空方施压】若经济复苏不及预期，下行仍有 15% 估值下探空间。"
+
+    memo_choice = MagicMock()
+    memo_choice.message.content = json.dumps(mock_memo_dict, ensure_ascii=False)
+
+    mock_client.chat.completions.create.side_effect = [
+        MagicMock(choices=[r1_bull_choice]),
+        MagicMock(choices=[r1_bear_choice]),
+        MagicMock(choices=[r2_bull_choice]),
+        MagicMock(choices=[r2_bear_choice]),
+        MagicMock(choices=[memo_choice]),
+    ]
+
+    arena = DebateArena(client=mock_client, model_name="mock-model")
+
+    record = arena.conduct_debate(
+        stock_code="000001",
+        technical_report={"trend": "uptrend", "signal": "BUY"},
+        fundamental_report={"pe": 6.2, "roe": 11.5},
+        sentiment_report={"net_inflow": 50000000},
+        news_report={"notices": ["分红公告"]},
+    )
+
+    assert isinstance(record, FullDebateRecord)
+    assert record.stock_code == "000001"
+    assert len(record.rounds) == 2
+    assert record.rounds[0].round_num == 1
+    assert "多方立论" in record.rounds[0].bull_statement
+    assert "空方质询" in record.rounds[0].bear_statement
+    assert record.rounds[1].round_num == 2
+    assert "多方答辩" in record.rounds[1].bull_statement
+    assert "空方施压" in record.rounds[1].bear_statement
+
+    assert isinstance(record.memo, DebateMemo)
+    assert record.memo.dominant_side == "BULL_DOMINANT"
+    assert len(record.memo.bullish_arguments) == 2
+    assert len(record.memo.bearish_arguments) == 2
+    assert len(record.memo.invalidation_triggers) == 2
+
+    # 验证 run_debate 便捷包装函数调用
+    mock_client.chat.completions.create.side_effect = [
+        MagicMock(choices=[r1_bull_choice]),
+        MagicMock(choices=[r1_bear_choice]),
+        MagicMock(choices=[r2_bull_choice]),
+        MagicMock(choices=[r2_bear_choice]),
+        MagicMock(choices=[memo_choice]),
+    ]
+    convenience_record = run_debate(
+        stock_code="000001",
+        technical_report="技术面研报",
+        fundamental_report="基本面研报",
+        sentiment_report="资金面研报",
+        news_report="消息面研报",
+        client=mock_client,
+        model_name="mock-model",
+    )
+    assert convenience_record.stock_code == "000001"
+    assert convenience_record.memo.dominant_side == "BULL_DOMINANT"

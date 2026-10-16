@@ -75,7 +75,7 @@ class FundamentalInterpretation(BaseModel):
     solvency_and_debt: str = Field(description="偿债能力与负债结构评估")
     fundamental_strengths: list[str] = Field(description="基本面核心优势亮点列表(供多头辩论参考)")
     fundamental_risks: list[str] = Field(description="基本面瑕疵与财务风险分析风险点列表(供空头辩论分析风险)")
-    summary: str = Field(description="基本面综合客观研判与质地定性总结")
+    summary: str = Field(default="", description="基本面综合客观研判与质地定性总结")
 
 
 FundamentalReport = FundamentalInterpretation
@@ -134,7 +134,7 @@ class TechnicalInterpretation(BaseModel):
     key_supports: list[float] = Field(default_factory=list, description="关键客观支撑价位列表")
     key_resistances: list[float] = Field(default_factory=list, description="关键客观阻力价位列表")
     breakdown_level: float | None = Field(default=None, description="形态破位关键警戒线")
-    summary: str = Field(description="技术面形态与量化特征专业解读详述")
+    summary: str = Field(default="", description="技术面形态与量化特征专业解读详述")
 
 
 # 类型别名
@@ -176,7 +176,7 @@ class SentimentInterpretation(BaseModel):
     market_heat_cycle: str = Field(description="情绪周期与市场热度定位(结合人气排名、板块情绪与联动效应)")
     bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
     bearish_signals: list[str] = Field(description="客观偏空风险特征列表(供空方辩论分析风险)")
-    summary: str = Field(description="资金博弈与情绪面综合客观解读详述")
+    summary: str = Field(default="", description="资金博弈与情绪面综合客观解读详述")
 
 
 # 类型别名
@@ -215,7 +215,7 @@ class NewsInterpretation(BaseModel):
     catalysts_and_risks: str = Field(description="短期催化剂落地与中长期潜在排雷隐患剖析")
     bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
     bearish_signals: list[str] = Field(description="客观偏空风险特征列表(供空方辩论分析风险)")
-    summary: str = Field(description="消息面与宏观政策综合客观研判详述")
+    summary: str = Field(default="", description="消息面与宏观政策综合客观研判详述")
 
 
 # 类型别名
@@ -234,6 +234,33 @@ class DebateMemo(BaseModel):
     dominant_side: str = Field(description="论据更占优的一方: BULL_DOMINANT / BEAR_DOMINANT / BALANCED")
     invalidation_triggers: list[str] = Field(default_factory=list, description="核心逻辑证伪条件")
     debate_verdict: str = Field(description="辩论总结与胜负判定")
+
+
+class DebateRound(BaseModel):
+    """单轮多空对话记录。"""
+
+    round_num: int = Field(description="辩论轮次")
+    bull_statement: str = Field(description="多方立论或答辩")
+    bear_statement: str = Field(description="空方分析风险或反驳")
+
+
+class FullDebateRecord(BaseModel):
+    """多空分析记录。包含全轮次交锋与结构化备忘录。"""
+
+    stock_code: str = Field(description="股票代码")
+    rounds: list[DebateRound] = Field(default_factory=list, description="多轮交锋对话列表")
+    memo: DebateMemo = Field(description="结构化辩论备忘录")
+
+
+class StockHoldingContext(BaseModel):
+    """个股持仓与账户上下文。"""
+
+    stock_code: str = Field(description="股票代码")
+    stock_name: str | None = Field(default=None, description="股票名称")
+    is_holding: bool = Field(default=False, description="是否为存量持仓标的")
+    cost_price: float = Field(default=0.0, description="持仓成本均价")
+    holding_shares: int = Field(default=0, description="持仓股数")
+    unrealized_pnl_pct: float = Field(default=0.0, description="当前浮动盈亏百分比")
 
 
 class FinalArbitrationDecision(BaseModel):
