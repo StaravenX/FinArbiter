@@ -350,4 +350,16 @@ class AnalystReportsBundle(BaseModel):
     news_fact: NewsFact = Field(description="消息舆情事实")
     news_report: NewsInterpretation = Field(description="消息舆情解读报告")
     elapsed_times: dict[str, float] = Field(default_factory=dict, description="各分析师执行耗时(秒)")
-    total_elapsed: float = Field(default=0.0, description="并发执行总耗时(秒)")
+    total_elapsed: float = Field(default=0.0, description="并发执行总耗时(秒)")
+
+
+class ArbitrationResult(BaseModel):
+    """投资研究全流程综合评估结果。涵盖初审事实底稿、多空分析辩论实录与综合评估结果。"""
+
+    stock_code: str = Field(description="股票代码")
+    bundle: AnalystReportsBundle = Field(description="四维分析师研报聚合底稿")
+    debate_record: FullDebateRecord = Field(description="多空分析实录与备忘录")
+    decision: FinalArbitrationDecision = Field(description="投资与风险评估结果")
+    holding_context: StockHoldingContext = Field(description="标的账户持仓上下文")
+    stage_elapsed: dict[str, float] = Field(default_factory=dict, description="各审级阶段耗时(秒)")
+    total_elapsed: float = Field(default=0.0, description="全流程执行总耗时(秒)")
