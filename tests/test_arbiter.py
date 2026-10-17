@@ -176,7 +176,7 @@ def test_fin_arbiter_sync_pipeline(mock_pipeline_data):
     assert "judgement" in result.stage_elapsed
     assert result.total_elapsed >= 0.0
 
-    mock_team.run_parallel.assert_called_once_with(stock_code="600519", include_chart=False)
+    mock_team.run_parallel.assert_called_once_with(stock_code="600519", technical_kwargs=None)
     mock_arena.conduct_debate.assert_called_once()
     mock_judge.judge.assert_called_once()
 
@@ -209,7 +209,7 @@ async def test_fin_arbiter_async_pipeline(mock_pipeline_data):
     assert "debate" in result.stage_elapsed
     assert "judgement" in result.stage_elapsed
 
-    mock_team.run_async.assert_awaited_once_with(stock_code="600519", include_chart=False)
+    mock_team.run_async.assert_awaited_once_with(stock_code="600519", technical_kwargs=None)
 
 
 def test_arbitrate_stock_convenience_function(mock_pipeline_data):

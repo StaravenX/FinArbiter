@@ -41,8 +41,7 @@ class FinArbiter:
 
         self.analyst_team = analyst_team or AnalystTeam(
             client=self.client,
-            deep_model=self.deep_model,
-            quick_model=self.quick_model,
+            model_name=self.quick_model,
         )
         self.debate_arena = debate_arena or DebateArena(
             client=self.client,
@@ -66,9 +65,10 @@ class FinArbiter:
 
         # 阶段一：四大分析师并发初审
         t0 = time.perf_counter()
+        tech_kwargs = {"include_chart": include_chart} if include_chart else None
         bundle: AnalystReportsBundle = self.analyst_team.run_parallel(
             stock_code=stock_code,
-            include_chart=include_chart,
+            technical_kwargs=tech_kwargs,
         )
         stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
 
@@ -117,9 +117,10 @@ class FinArbiter:
 
         # 阶段一：四大分析师异步初审
         t0 = time.perf_counter()
+        tech_kwargs = {"include_chart": include_chart} if include_chart else None
         bundle: AnalystReportsBundle = await self.analyst_team.run_async(
             stock_code=stock_code,
-            include_chart=include_chart,
+            technical_kwargs=tech_kwargs,
         )
         stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
 
