@@ -69,4 +69,4 @@ def test_technical_analyst_live(sample_stock_code, tmp_path):
     assert fact.current_price > 0
     assert fact.chart_path is not None
     assert Path(fact.chart_path).exists()
-    assert "支撑位" in fact.summary
+    assert "价格区间" in fact.summary

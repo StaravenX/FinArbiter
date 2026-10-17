@@ -46,8 +46,8 @@ def mock_facts_and_reports():
         rsi_14=42.0,
         macd_signal="零轴下方死叉",
         bollinger_status="下轨运行",
-        support_price=272.0,
-        resistance_price=290.0,
+        recent_20d_low=272.0,
+        recent_20d_high=290.0,
         atr_14_pct=2.5,
         summary="技术面空头排列",
     )

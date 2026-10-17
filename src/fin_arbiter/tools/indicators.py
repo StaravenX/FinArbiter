@@ -86,10 +86,10 @@ def calculate_technical_indicators(
     # 6. 布林带 (20, 2)
     bollinger_status = _evaluate_bollinger_status(close, ma20)
 
-    # 7. 支撑与阻力位（近20日极值）
+    # 7. 近20日价格波动区间（客观统计）
     recent_20 = df.tail(20)
-    support_price = round(float(recent_20["low"].min()), 2)
-    resistance_price = round(float(recent_20["high"].max()), 2)
+    recent_20d_low = round(float(recent_20["low"].min()), 2)
+    recent_20d_high = round(float(recent_20["high"].max()), 2)
 
     # 8. ATR-14 波动率
     atr_14_pct = _calculate_atr_14_pct(high, low, close, current_price)
@@ -103,8 +103,8 @@ def calculate_technical_indicators(
         macd_signal=macd_signal,
         volume_price_pattern=volume_price_pattern,
         vol_ratio_5d=vol_ratio_5d,
-        support_price=support_price,
-        resistance_price=resistance_price,
+        recent_20d_low=recent_20d_low,
+        recent_20d_high=recent_20d_high,
         atr_14_pct=atr_14_pct,
     )
 
@@ -127,8 +127,8 @@ def calculate_technical_indicators(
         rsi_14=rsi_14,
         macd_signal=macd_signal,
         bollinger_status=bollinger_status,
-        support_price=support_price,
-        resistance_price=resistance_price,
+        recent_20d_low=recent_20d_low,
+        recent_20d_high=recent_20d_high,
         atr_14_pct=atr_14_pct,
         chart_path=chart_path,
         summary=summary,
@@ -266,8 +266,8 @@ def _generate_technical_summary(
     macd_signal: str,
     volume_price_pattern: str,
     vol_ratio_5d: float | None,
-    support_price: float | None,
-    resistance_price: float | None,
+    recent_20d_low: float | None,
+    recent_20d_high: float | None,
     atr_14_pct: float | None,
 ) -> str:
     bias_str = f"偏离MA20乖离率{bias_ma20:+.2f}%" if bias_ma20 is not None else "均线数据不足"
@@ -278,5 +278,5 @@ def _generate_technical_summary(
         f"{ma_trend}，现价{current_price}元({bias_str})；"
         f"RSI(14)={rsi_14:.1f}，MACD呈{macd_signal}；"
         f"量价形态为{volume_price_pattern}{vol_str}；"
-        f"近20日支撑位{support_price}元，阻力位{resistance_price}元{atr_str}。"
+        f"近20日价格区间[{recent_20d_low}, {recent_20d_high}]元{atr_str}。"
     )

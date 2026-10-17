@@ -112,10 +112,18 @@ class TechnicalFact(BaseModel):
     macd_signal: str = Field(description="MACD信号")
     bollinger_status: str | None = Field(default=None, description="布林带位置与开口状态")
 
-    # 支撑阻力与波动
-    support_price: float | None = Field(default=None, description="支撑位价格")
-    resistance_price: float | None = Field(default=None, description="阻力位价格")
+    # 价格区间与波动
+    recent_20d_low: float | None = Field(default=None, description="近20日最低价")
+    recent_20d_high: float | None = Field(default=None, description="近20日最高价")
     atr_14_pct: float | None = Field(default=None, description="14日ATR占现价百分比(%)")
+
+    @property
+    def support_price(self) -> float | None:
+        return self.recent_20d_low
+
+    @property
+    def resistance_price(self) -> float | None:
+        return self.recent_20d_high
 
     # 图表与总结
     chart_path: str | None = Field(default=None, description="K线图本地路径")

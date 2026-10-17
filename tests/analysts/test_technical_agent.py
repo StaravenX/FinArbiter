@@ -29,11 +29,11 @@ def sample_fact() -> TechnicalFact:
         rsi_14=58.5,
         macd_signal="零轴上方金叉",
         bollinger_status="中轨与上轨间运行",
-        support_price=1620.0,
-        resistance_price=1710.0,
+        recent_20d_low=1620.0,
+        recent_20d_high=1710.0,
         atr_14_pct=2.1,
         chart_path=None,
-        summary="短期多头(依托10日线)，现价1680.0元；RSI=58.5，MACD金叉；近20日支撑1620元，阻力1710元。",
+        summary="短期多头(依托10日线)，现价1680.0元；RSI=58.5，MACD金叉；近20日价格区间[1620.0, 1710.0]元。",
     )
 
 

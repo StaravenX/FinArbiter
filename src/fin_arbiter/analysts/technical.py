@@ -118,9 +118,9 @@ class TechnicalAnalystAgent:
             f"均线形态定性: {fact.ma_trend}\n"
             f"成交量配合: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%, 量价特征={fact.volume_price_pattern}\n"
             f"震荡与动量指标: RSI-14={fact.rsi_14}, MACD信号={fact.macd_signal}, 布林带状态={fact.bollinger_status}\n"
-            f"关键位置: 近20日支撑位={fact.support_price}元, 近20日阻力位={fact.resistance_price}元, ATR波动率={fact.atr_14_pct}%\n"
+            f"价格区间与波动: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元, ATR波动率={fact.atr_14_pct}%\n"
             f"客观总结: {fact.summary}\n\n"
-            "依据提供的事实分析技术形态、量价关系和关键位置；交易决策由综合评估环节给出。"
+            "依据技术事实分析均线、量价和近20日波动，给出支撑位、阻力位与破位线；交易决策由综合评估环节给出。"
         )
 
         return generate_structured_output(
@@ -141,7 +141,7 @@ class TechnicalAnalystAgent:
             f"量能与换手: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%, 量价特征: {fact.volume_price_pattern}\n"
             f"通道与波动率: 布林带状态={fact.bollinger_status}, 14日ATR波动率={fact.atr_14_pct}%\n"
             f"动量指标: RSI(14)={fact.rsi_14}, MACD={fact.macd_signal}\n"
-            f"关键位置: 近20日支撑位={fact.support_price}元, 阻力位={fact.resistance_price}元\n"
+            f"价格区间: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元\n"
             f"客观特征概括: {fact.summary}\n\n"
             f"【用户定向咨询提问】\n"
             f"{query}\n\n"

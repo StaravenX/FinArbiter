@@ -75,10 +75,10 @@ def test_calculate_technical_indicators_mock_uptrend():
     assert fact.macd_signal != ""
     assert fact.bollinger_status is not None
 
-    # 支撑与阻力位
-    assert fact.support_price is not None
-    assert fact.resistance_price is not None
-    assert fact.support_price <= fact.current_price <= fact.resistance_price
+    # 价格区间与波动
+    assert fact.recent_20d_low is not None
+    assert fact.recent_20d_high is not None
+    assert fact.recent_20d_low <= fact.current_price <= fact.recent_20d_high
     assert fact.atr_14_pct is not None and fact.atr_14_pct > 0
 
     # 总结文本完整
@@ -96,7 +96,7 @@ def test_calculate_technical_indicators_short_history():
     assert fact.ma5 is not None
     assert fact.ma20 is not None
     assert fact.pct_change_20d is not None
-    assert fact.support_price is not None
+    assert fact.recent_20d_low is not None
 
 
 def test_calculate_technical_indicators_live(sample_stock_code):
