@@ -3,7 +3,11 @@
 包含跨子域共享上下文实体，并作为领域模型的统一兼容门面向后导出。
 """
 
+from datetime import datetime
+from typing import Any
+
 from pydantic import BaseModel, Field
+
 
 # 1. 跨子域共享上下文实体 (Shared Kernel)
 class StockHoldingContext(BaseModel):
@@ -15,6 +19,16 @@ class StockHoldingContext(BaseModel):
     cost_price: float = Field(default=0.0, description="持仓成本均价")
     holding_shares: int = Field(default=0, description="持仓股数")
     unrealized_pnl_pct: float = Field(default=0.0, description="当前浮动盈亏百分比")
+
+
+class ArbitrateStreamEvent(BaseModel):
+    """综合评估推演流式事件帧。"""
+
+    event: str = Field(..., description="事件类型标识")
+    stage: str = Field(..., description="当前审级阶段名称")
+    message: str = Field(..., description="面向前端或终端的推演描述")
+    data: dict[str, Any] | None = Field(default=None, description="当前阶段产出的结构化载荷")
+    timestamp: str = Field(default_factory=lambda: datetime.now().isoformat(), description="事件发生时间戳")
 
 
 # 2. 从各领域子包导入并统一向外暴露，保持向后兼容
@@ -50,6 +64,7 @@ ArbitrationResult.model_rebuild()
 __all__ = [
     # 共享上下文
     "StockHoldingContext",
+    "ArbitrateStreamEvent",
     # 研究分析师
     "FundamentalFact",
     "FundamentalInterpretation",

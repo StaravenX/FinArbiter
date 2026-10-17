@@ -146,39 +146,6 @@ def mock_pipeline_data():
     return bundle, debate_record, decision
 
 
-def test_fin_arbiter_sync_pipeline(mock_pipeline_data):
-    bundle, debate_record, decision = mock_pipeline_data
-
-    mock_team = MagicMock()
-    mock_team.run_parallel.return_value = bundle
-
-    mock_arena = MagicMock()
-    mock_arena.conduct_debate.return_value = debate_record
-
-    mock_judge = MagicMock()
-    mock_judge.judge.return_value = decision
-
-    arbiter = FinArbiter(
-        analyst_team=mock_team,
-        debate_arena=mock_arena,
-        judge=mock_judge,
-    )
-
-    result = arbiter.arbitrate(stock_code="600519")
-
-    assert isinstance(result, ArbitrationResult)
-    assert result.stock_code == "600519"
-    assert result.bundle == bundle
-    assert result.debate_record == debate_record
-    assert result.decision.rating == RatingAction.BUY
-    assert "analysts" in result.stage_elapsed
-    assert "debate" in result.stage_elapsed
-    assert "judgement" in result.stage_elapsed
-    assert result.total_elapsed >= 0.0
-
-    mock_team.run_parallel.assert_called_once_with(stock_code="600519", technical_kwargs=None)
-    mock_arena.conduct_debate.assert_called_once()
-    mock_judge.judge.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -212,11 +179,12 @@ async def test_fin_arbiter_async_pipeline(mock_pipeline_data):
     mock_team.run_async.assert_awaited_once_with(stock_code="600519", technical_kwargs=None)
 
 
-def test_arbitrate_stock_convenience_function(mock_pipeline_data):
+@pytest.mark.asyncio
+async def test_arbitrate_stock_convenience_function(mock_pipeline_data):
     bundle, debate_record, decision = mock_pipeline_data
 
     mock_team = MagicMock()
-    mock_team.run_parallel.return_value = bundle
+    mock_team.run_async = AsyncMock(return_value=bundle)
     mock_arena = MagicMock()
     mock_arena.conduct_debate.return_value = debate_record
     mock_judge = MagicMock()
@@ -228,5 +196,38 @@ def test_arbitrate_stock_convenience_function(mock_pipeline_data):
         debate_arena=mock_arena,
         judge=mock_judge,
     )
-    result = arbiter.arbitrate("600519", holding_context=StockHoldingContext(stock_code="600519", is_holding=True))
+    result = await arbiter.arbitrate_async("600519", holding_context=StockHoldingContext(stock_code="600519", is_holding=True))
     assert result.holding_context.is_holding is True
+
+
+@pytest.mark.asyncio
+async def test_fin_arbiter_stream_pipeline(mock_pipeline_data):
+    """测试 FinArbiter 流式综合评估推演生成器。"""
+    bundle, debate_record, decision = mock_pipeline_data
+
+    mock_team = MagicMock()
+    mock_team.run_async = AsyncMock(return_value=bundle)
+    mock_arena = MagicMock()
+    mock_arena.conduct_debate = MagicMock(return_value=debate_record)
+    mock_judge = MagicMock()
+    mock_judge.judge = MagicMock(return_value=decision)
+
+    arbiter = FinArbiter(
+        analyst_team=mock_team,
+        debate_arena=mock_arena,
+        judge=mock_judge,
+    )
+
+    events = []
+    async for event in arbiter.stream_arbitrate(stock_code="600519"):
+        events.append(event)
+
+    assert len(events) == 6
+    assert events[0].event == "stage_start"
+    assert events[1].event == "analyst_ready"
+    assert events[2].event == "debate_update"
+    assert events[3].event == "debate_update"
+    assert events[4].event == "judgement_ready"
+    assert events[5].event == "complete"
+    assert events[5].data["rating"] == "BUY"
+

@@ -1,0 +1,6 @@
+"""API 路由模块。"""
+
+from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
+from fin_arbiter.api.routes.health import router as health_router
+
+__all__ = ["arbitrate_router", "health_router"]

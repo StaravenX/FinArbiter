@@ -1,0 +1,46 @@
+"""FastAPI 应用程序初始化与工厂模块。"""
+
+from fastapi import FastAPI, APIRouter
+from fastapi.middleware.cors import CORSMiddleware
+
+from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
+from fin_arbiter.api.routes.health import router as health_router
+
+
+def create_app() -> FastAPI:
+    """创建并配置 FastAPI 应用实例。"""
+    app = FastAPI(
+        title="FinArbiter API",
+        description="多智能体股票深度投研与决策评估结果系统 Web 服务接口",
+        version="0.1.0",
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+
+    # 1. 跨域 CORS 中间件配置
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # 2. 根路由挂载存活探针
+    app.include_router(health_router)
+
+    # 3. v1 版本业务 API 路由分组挂载
+    api_v1_router = APIRouter(prefix="/api/v1")
+    api_v1_router.include_router(arbitrate_router)
+
+    app.include_router(api_v1_router)
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("fin_arbiter.api.app:app", host="127.0.0.1", port=8000, reload=True)
