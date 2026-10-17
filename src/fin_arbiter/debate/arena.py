@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
 from fin_arbiter.core.schema import (
+    AnalystReportsBundle,
     DebateMemo,
     DebateRound,
     FullDebateRecord,
@@ -273,18 +274,28 @@ class DebateArena:
     def conduct_debate(
         self,
         stock_code: str,
-        technical_report: TechnicalInterpretation | dict[str, Any] | str,
-        fundamental_report: FundamentalInterpretation | dict[str, Any] | str,
-        sentiment_report: SentimentInterpretation | dict[str, Any] | str,
-        news_report: NewsInterpretation | dict[str, Any] | str,
+        technical_report: TechnicalInterpretation | dict[str, Any] | str | None = None,
+        fundamental_report: FundamentalInterpretation | dict[str, Any] | str | None = None,
+        sentiment_report: SentimentInterpretation | dict[str, Any] | str | None = None,
+        news_report: NewsInterpretation | dict[str, Any] | str | None = None,
+        bundle: AnalystReportsBundle | None = None,
         holding_context: StockHoldingContext | None = None,
     ) -> FullDebateRecord:
         """执行两轮标准多空分析流水线，并生成结构化备忘录。"""
+        if bundle is not None:
+            technical_report = technical_report or bundle.technical_report
+            fundamental_report = fundamental_report or bundle.fundamental_report
+            sentiment_report = sentiment_report or bundle.sentiment_report
+            news_report = news_report or bundle.news_report
+
+        if any(r is None for r in (technical_report, fundamental_report, sentiment_report, news_report)):
+            raise ValueError("必须完整提供四大分析师研报或传入 AnalystReportsBundle")
+
         facts_summary = format_facts_summary(
-            technical=technical_report,
-            fundamental=fundamental_report,
-            sentiment=sentiment_report,
-            news=news_report,
+            technical=technical_report,  # type: ignore[arg-type]
+            fundamental=fundamental_report,  # type: ignore[arg-type]
+            sentiment=sentiment_report,  # type: ignore[arg-type]
+            news=news_report,  # type: ignore[arg-type]
             holding_context=holding_context,
         )
 

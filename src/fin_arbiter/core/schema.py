@@ -327,3 +327,19 @@ class FinalArbitrationDecision(BaseModel):
                 self.exit_price_low,
             )
         return self
+
+
+class AnalystReportsBundle(BaseModel):
+    """四大分析师事实与研报聚合体。包含初审全景底稿与各分析师耗时统计。"""
+
+    stock_code: str = Field(description="股票代码")
+    technical_fact: TechnicalFact = Field(description="技术面量化事实")
+    technical_report: TechnicalInterpretation = Field(description="技术面解读报告")
+    fundamental_fact: FundamentalFact = Field(description="基本面财务事实")
+    fundamental_report: FundamentalInterpretation = Field(description="基本面解读报告")
+    sentiment_fact: SentimentFact = Field(description="资金情绪事实")
+    sentiment_report: SentimentInterpretation = Field(description="资金情绪解读报告")
+    news_fact: NewsFact = Field(description="消息舆情事实")
+    news_report: NewsInterpretation = Field(description="消息舆情解读报告")
+    elapsed_times: dict[str, float] = Field(default_factory=dict, description="各分析师执行耗时(秒)")
+    total_elapsed: float = Field(default=0.0, description="并发执行总耗时(秒)")

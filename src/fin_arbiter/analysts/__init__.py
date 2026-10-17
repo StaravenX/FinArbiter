@@ -15,6 +15,12 @@ from fin_arbiter.analysts.sentiment import (
     SentimentAnalystAgent,
     analyze_sentiment,
 )
+from fin_arbiter.analysts.team import (
+    AnalystReportsBundle,
+    AnalystTeam,
+    run_analysts_async,
+    run_analysts_parallel,
+)
 from fin_arbiter.analysts.technical import (
     TechnicalAnalyst,
     TechnicalAnalystAgent,
@@ -22,6 +28,8 @@ from fin_arbiter.analysts.technical import (
 )
 
 __all__ = [
+    "AnalystReportsBundle",
+    "AnalystTeam",
     "FundamentalAnalyst",
     "FundamentalAnalystAgent",
     "NewsAnalyst",
@@ -34,4 +42,7 @@ __all__ = [
     "analyze_news",
     "analyze_sentiment",
     "analyze_technical",
+    "run_analysts_async",
+    "run_analysts_parallel",
 ]
+
