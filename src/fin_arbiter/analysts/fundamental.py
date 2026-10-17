@@ -34,9 +34,9 @@ FUNDAMENTAL_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股基本面与财�
 class FundamentalAnalyst:
     """基本面数据采掘工作者。负责财务指标提取与清洗。"""
 
+    @staticmethod
     def analyze(
-        self,
-        stock_code: str,
+            stock_code: str,
         df_abstract: pd.DataFrame | None = None,
         df_value: pd.DataFrame | None = None,
         df_debt: pd.DataFrame | None = None,

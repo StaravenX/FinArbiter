@@ -1,5 +1,5 @@
 """行情获取与指标量化工具库。"""
-
+from fin_arbiter.tools.chart import generate_candlestick_chart
 from fin_arbiter.tools.financial_data import fetch_fundamental_fact
 from fin_arbiter.tools.indicators import calculate_technical_indicators
 from fin_arbiter.tools.market_data import (

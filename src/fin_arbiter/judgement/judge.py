@@ -4,7 +4,6 @@
 执行风控一票否决与投资评级评估结果，输出量化交易计划与结构化最终投资决议。
 """
 
-import re
 from typing import Any
 
 from openai import OpenAI
@@ -18,7 +17,6 @@ from fin_arbiter.core.schema import (
     FullDebateRecord,
     FundamentalInterpretation,
     NewsInterpretation,
-    RatingAction,
     SentimentInterpretation,
     StockHoldingContext,
     TechnicalInterpretation,
@@ -138,7 +136,8 @@ class JudgementJudge:
 
         return decision
 
-    def _format_memo(self, memo: DebateMemo | dict[str, Any] | str) -> str:
+    @staticmethod
+    def _format_memo(memo: DebateMemo | dict[str, Any] | str) -> str:
         if isinstance(memo, str):
             return memo
         if isinstance(memo, dict):

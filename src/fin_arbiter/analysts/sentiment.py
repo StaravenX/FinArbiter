@@ -34,9 +34,9 @@ SENTIMENT_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股资金流向与市�
 class SentimentAnalyst:
     """资金与情绪数据采掘工作者。负责主力散户资金与情绪指标提炼。"""
 
+    @staticmethod
     def analyze(
-        self,
-        stock_code: str,
+            stock_code: str,
         flow_data: list[dict[str, Any]] | pd.DataFrame | None = None,
         df_lhb: pd.DataFrame | None = None,
         hot_rank: int | None = None,

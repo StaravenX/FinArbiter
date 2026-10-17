@@ -33,9 +33,9 @@ NEWS_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股消息、公告与宏观
 class NewsAnalyst:
     """消息与宏观数据采掘工作者。负责新闻、公告与研报指标提炼。"""
 
+    @staticmethod
     def analyze(
-        self,
-        stock_code: str,
+            stock_code: str,
         df_news: pd.DataFrame | list[dict[str, Any]] | None = None,
         df_notices: pd.DataFrame | list[dict[str, Any]] | None = None,
         df_researches: pd.DataFrame | list[dict[str, Any]] | None = None,

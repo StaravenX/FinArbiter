@@ -150,7 +150,7 @@ def _evaluate_ma_trend(
 
         # 价格受制于中期 MA60 之下
         if price < ma60:
-            if ma10 is not None and ma5 > ma20 and ma10 < ma20:
+            if ma10 is not None and ma5 > ma20 > ma10:
                 return "中期受制MA60，短线站上MA5/MA20但MA10与MA20仍缠绕"
             if ma10 is not None and ma5 > ma10 > ma20:
                 return "中期受制MA60，短线多头反弹修复"
