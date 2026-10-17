@@ -11,16 +11,18 @@ from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
-from fin_arbiter.core.schema import (
+from fin_arbiter.analysts.schema import (
     AnalystReportsBundle,
-    DebateMemo,
-    DebateRound,
-    FullDebateRecord,
     FundamentalInterpretation,
     NewsInterpretation,
     SentimentInterpretation,
-    StockHoldingContext,
     TechnicalInterpretation,
+)
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.debate.schema import (
+    DebateMemo,
+    DebateRound,
+    FullDebateRecord,
 )
 
 BULL_RESEARCHER_SYSTEM = """你是一名资深买方多头策略首席研究员。

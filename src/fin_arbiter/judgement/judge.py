@@ -10,17 +10,16 @@ from openai import OpenAI
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.llm import generate_structured_output, get_llm_client
-from fin_arbiter.core.schema import (
+from fin_arbiter.analysts.schema import (
     AnalystReportsBundle,
-    DebateMemo,
-    FinalArbitrationDecision,
-    FullDebateRecord,
     FundamentalInterpretation,
     NewsInterpretation,
     SentimentInterpretation,
-    StockHoldingContext,
     TechnicalInterpretation,
 )
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.debate.schema import DebateMemo, FullDebateRecord
+from fin_arbiter.judgement.schema import FinalArbitrationDecision
 from fin_arbiter.debate.arena import format_facts_summary
 
 JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究投资研究与风险评估人员。

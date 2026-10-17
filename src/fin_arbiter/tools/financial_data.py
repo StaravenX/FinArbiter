@@ -5,7 +5,7 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 
-from fin_arbiter.core.schema import FundamentalFact
+from fin_arbiter.analysts.schema import FundamentalFact
 from fin_arbiter.tools.market_data import normalize_stock_code
 
 

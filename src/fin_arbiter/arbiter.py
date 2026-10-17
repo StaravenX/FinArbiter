@@ -11,12 +11,12 @@ from openai import OpenAI
 
 from fin_arbiter.analysts.team import AnalystTeam
 from fin_arbiter.core.config import settings
-from fin_arbiter.core.schema import (
-    AnalystReportsBundle,
+from fin_arbiter.analysts.schema import AnalystReportsBundle
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.debate.schema import FullDebateRecord
+from fin_arbiter.judgement.schema import (
     ArbitrationResult,
     FinalArbitrationDecision,
-    FullDebateRecord,
-    StockHoldingContext,
 )
 from fin_arbiter.debate.arena import DebateArena
 from fin_arbiter.judgement.judge import JudgementJudge

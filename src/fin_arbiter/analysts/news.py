@@ -6,7 +6,7 @@ import pandas as pd
 from openai import OpenAI
 
 from fin_arbiter.core.llm import chat_completion, generate_structured_output
-from fin_arbiter.core.schema import (
+from fin_arbiter.analysts.schema import (
     NewsFact,
     NewsInterpretation,
     NewsReport,

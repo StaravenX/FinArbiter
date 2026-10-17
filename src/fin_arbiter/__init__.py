@@ -2,13 +2,13 @@
 
 from fin_arbiter.analysts.team import AnalystTeam
 from fin_arbiter.arbiter import FinArbiter, arbitrate_stock
-from fin_arbiter.core.schema import (
-    AnalystReportsBundle,
+from fin_arbiter.analysts.schema import AnalystReportsBundle
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.debate.schema import FullDebateRecord
+from fin_arbiter.judgement.schema import (
     ArbitrationResult,
     FinalArbitrationDecision,
-    FullDebateRecord,
     RatingAction,
-    StockHoldingContext,
 )
 from fin_arbiter.debate.arena import DebateArena
 from fin_arbiter.judgement.judge import JudgementJudge

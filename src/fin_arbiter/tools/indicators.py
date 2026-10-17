@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from fin_arbiter.core.schema import TechnicalFact
+from fin_arbiter.analysts.schema import TechnicalFact
 
 
 def calculate_technical_indicators(

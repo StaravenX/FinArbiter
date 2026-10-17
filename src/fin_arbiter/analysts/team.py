@@ -15,7 +15,7 @@ from fin_arbiter.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.analysts.news import NewsAnalystAgent
 from fin_arbiter.analysts.sentiment import SentimentAnalystAgent
 from fin_arbiter.analysts.technical import TechnicalAnalystAgent
-from fin_arbiter.core.schema import (
+from fin_arbiter.analysts.schema import (
     AnalystReportsBundle,
     FundamentalFact,
     FundamentalInterpretation,
