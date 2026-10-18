@@ -1,5 +1,6 @@
 """LLM 统一客户端与结构化生成模块。"""
 
+import contextlib
 import json
 import re
 from typing import Any
@@ -22,11 +23,97 @@ def get_llm_client() -> OpenAI:
 
 def extract_json_block(text: str) -> str:
     """从大模型回复中提取 JSON 代码块或纯 JSON 文本。"""
-    text = text.strip()
-    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
+    cleaned = text.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
     if match:
         return match.group(1).strip()
-    return text
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    start = cleaned.find("{")
+    if start != -1:
+        end = cleaned.rfind("}")
+        if end != -1 and end > start:
+            return cleaned[start : end + 1].strip()
+        return cleaned[start:].strip()
+    return cleaned
+
+
+def repair_json(text: str) -> str:
+    """修复截断或语法不完整的 JSON 文本。"""
+    cleaned = extract_json_block(text)
+    start = cleaned.find("{")
+    if start == -1:
+        return cleaned
+    cand = cleaned[start:].strip()
+
+    end = cand.rfind("}")
+    if end != -1:
+        attempt = cand[: end + 1]
+        cleaned_attempt = re.sub(r",\s*([\]}])", r"\1", attempt)
+        with contextlib.suppress(Exception):
+            json.loads(cleaned_attempt, strict=False)
+            return cleaned_attempt
+
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    chars: list[str] = []
+
+    for ch in cand:
+        if escape:
+            escape = False
+            chars.append(ch)
+            continue
+        if ch == "\\":
+            escape = True
+            chars.append(ch)
+            continue
+        if ch == '"':
+            in_string = not in_string
+            chars.append(ch)
+            continue
+        if in_string:
+            chars.append(ch)
+            continue
+
+        if ch in "{[":
+            stack.append(ch)
+            chars.append(ch)
+        elif ch in "}]":
+            if stack:
+                top = stack[-1]
+                if (ch == "}" and top == "{") or (ch == "]" and top == "["):
+                    stack.pop()
+                    chars.append(ch)
+        else:
+            chars.append(ch)
+
+    repaired = "".join(chars).rstrip()
+    if in_string:
+        repaired += '"'
+
+    if re.search(r':\s*"?[^"]*$', repaired):
+        repaired = re.sub(r',?\s*"[^"]*"\s*:\s*"?[^"]*$', "", repaired)
+
+    repaired = re.sub(r"[,:\s]+$", "", repaired)
+
+    closing_map = {"{": "}", "[": "]"}
+    while stack:
+        open_bracket = stack.pop()
+        repaired = re.sub(r",\s*$", "", repaired)
+        repaired += closing_map[open_bracket]
+
+    return re.sub(r",\s*([\]}])", r"\1", repaired)
+
+
+def _safe_parse_json(text: str) -> dict[str, Any] | None:
+    """尝试以标准和自动修复两种方式反序列化 JSON。"""
+    for candidate in (extract_json_block(text), repair_json(text)):
+        with contextlib.suppress(Exception):
+            res = json.loads(candidate, strict=False)
+            if isinstance(res, dict):
+                return res
+    return None
 
 
 def generate_structured_output[T: BaseModel](
@@ -65,62 +152,74 @@ def generate_structured_output[T: BaseModel](
         ],
     )
     content = resp.choices[0].message.content or ""
-    cleaned = extract_json_block(content)
 
-    # 若首次响应为空或非有效对象，进行一次容错重试
-    if not cleaned or cleaned.strip() in ("", "{}"):
-        retry_prompt = (
-            f"{user_prompt}\n\n"
-            "【注意】请务必直接输出完整的 JSON 结果，以花括号 '{' 开头，以 '}' 结尾。"
-        )
-        retry_resp = cli.chat.completions.create(
-            model=mdl,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": enforced_system},
-                {"role": "user", "content": retry_prompt},
-            ],
-        )
-        content = retry_resp.choices[0].message.content or "{}"
-        cleaned = extract_json_block(content)
+    def _prepare_and_validate(raw_content: str) -> tuple[T | None, Any]:
+        parsed = _safe_parse_json(raw_content)
+        if not parsed or not isinstance(parsed, dict):
+            return None, "JSON 解析失败或内容非有效字典"
 
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"大模型返回内容无法解析为有效 JSON: {content[:300]}") from e
-
-    if isinstance(data, dict):
-        if "properties" in data and isinstance(data["properties"], dict):
-            data = data["properties"]
-        elif response_model.__name__ in data and isinstance(data[response_model.__name__], dict):
-            data = data[response_model.__name__]
-        elif not any(f in data for f in fields_list):
-            for val in data.values():
+        if "properties" in parsed and isinstance(parsed["properties"], dict):
+            parsed = parsed["properties"]
+        elif response_model.__name__ in parsed and isinstance(parsed[response_model.__name__], dict):
+            parsed = parsed[response_model.__name__]
+        elif not any(f in parsed for f in fields_list):
+            for val in parsed.values():
                 if isinstance(val, dict) and any(f in val for f in fields_list):
-                    data = val
+                    parsed = val
                     break
 
-        # 字段命名与嵌套平铺兼容
-        if "stock_code" in fields_list and "stock_code" not in data:
+        if "stock_code" in fields_list and "stock_code" not in parsed:
             code_match = re.search(r"【标的代码】[:：\s]*(\w+)", user_prompt)
             if code_match:
-                data["stock_code"] = code_match.group(1)
+                parsed["stock_code"] = code_match.group(1)
 
-        if "summary" in fields_list and ("summary" not in data or not data["summary"]):
+        if "summary" in fields_list and ("summary" not in parsed or not parsed["summary"]):
             for cand in ("overall_summary", "conclusion", "analysis_summary", "verdict"):
-                if cand in data and data[cand]:
-                    data["summary"] = data[cand]
+                if parsed.get(cand):
+                    parsed["summary"] = parsed[cand]
                     break
-            if "summary" not in data or not data["summary"]:
+            if "summary" not in parsed or not parsed["summary"]:
                 text_vals = [
                     str(v)
-                    for k, v in data.items()
+                    for k, v in parsed.items()
                     if isinstance(v, str) and len(v) > 10 and k not in ("stock_code", "trade_date", "as_of_date")
                 ]
-                data["summary"] = text_vals[0] if text_vals else "研报客观解读综合总结"
+                parsed["summary"] = text_vals[0] if text_vals else "研报客观解读综合总结"
 
-    return response_model.model_validate(data)
+        try:
+            return response_model.model_validate(parsed), None
+        except Exception as exc:
+            return None, exc
+
+    model_obj, err = _prepare_and_validate(content)
+    if model_obj is not None:
+        return model_obj
+
+    # 首次响应无法解析、截断缺字段或校验失败时进行二次重试
+    retry_prompt = (
+        f"{user_prompt}\n\n"
+        f"【输出格式错误反馈】\n"
+        f"上一次生成未通过校验，错误原因: {err}。\n"
+        "请务必输出完整且合法的纯 JSON 对象，以 '{' 开头，以 '}' 结尾。\n"
+        f"必须直接包含全部必需字段: {json.dumps(fields_list, ensure_ascii=False)}。\n"
+        "每条论据控制在 50—80 字，完整输出所有字段。"
+    )
+    retry_resp = cli.chat.completions.create(
+        model=mdl,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": enforced_system},
+            {"role": "user", "content": retry_prompt},
+        ],
+    )
+    content = retry_resp.choices[0].message.content or "{}"
+    model_obj, err = _prepare_and_validate(content)
+    if model_obj is not None:
+        return model_obj
+
+    raise ValueError(f"大模型返回内容未能通过 {response_model.__name__} 结构化校验 ({err}): {content[:300]}")
 
 
 def chat_completion(

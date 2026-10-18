@@ -9,8 +9,6 @@ from typing import Any
 from openai import OpenAI
 from pydantic import BaseModel
 
-from fin_arbiter.core.config import settings
-from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
 from fin_arbiter.analysts.schema import (
     AnalystReportsBundle,
     FundamentalInterpretation,
@@ -18,6 +16,8 @@ from fin_arbiter.analysts.schema import (
     SentimentInterpretation,
     TechnicalInterpretation,
 )
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.debate.schema import (
     DebateMemo,
@@ -373,14 +373,15 @@ class DebateArena:
             "请根据客观事实底稿与上述两轮分析记录，客观提炼总结出结构化的《多空博弈备忘录》（DebateMemo）。\n"
             "必须输出纯 JSON 对象，字段要求如下:\n"
             f"1. stock_code: 字符串，固定取值为 '{stock_code}'\n"
-            "2. bullish_arguments: 字符串列表，多方真正立得住的核心做多论据 (不少于2条)\n"
-            "3. bearish_arguments: 字符串列表，空方直击要害的核心风险与分析风险论据 (不少于2条)\n"
-            "4. consensus_strengths: 字符串列表，多空双方公认的核心优势与亮点\n"
-            "5. consensus_risk_factors: 字符串列表，多空双方公认的核心风险点\n"
-            "6. key_disagreements: 字符串列表，多空博弈的核心分歧焦点\n"
-            "7. dominant_side: 字符串，严格按照主导权归属判定准绳从 'BULL_DOMINANT'、'BEAR_DOMINANT'、'BALANCED' 中三选一\n"
-            "8. invalidation_triggers: 字符串列表，多头核心逻辑的证伪触发条件 (如跌破关键线、业绩不及预期等)\n"
-            "9. debate_verdict: 字符串，研究汇总人员对整场辩论胜负倾向与当前交易时点主导权的客观判词"
+            "2. bullish_arguments: 字符串列表，多方核心做多论据 (最多2条短句，每条50字以内)\n"
+            "3. bearish_arguments: 字符串列表，空方核心风险论据 (最多2条短句，每条50字以内)\n"
+            "4. consensus_strengths: 字符串列表，双方公认的核心优势 (最多2条短句)\n"
+            "5. consensus_risk_factors: 字符串列表，双方公认的核心风险 (最多2条短句)\n"
+            "6. key_disagreements: 字符串列表，多空博弈核心焦点 (最多2条短句)\n"
+            "7. dominant_side: 字符串，从 'BULL_DOMINANT'、'BEAR_DOMINANT'、'BALANCED' 中三选一\n"
+            "8. invalidation_triggers: 字符串列表，多头核心逻辑证伪条件 (最多2条短句)\n"
+            "9. debate_verdict: 字符串，多空观点总结 (60字以内短评)\n"
+            "【输出要求】每项列表最多2条，输出完整合法的 JSON。"
         )
 
         return generate_structured_output(

@@ -106,9 +106,12 @@ def test_analyze_sentiment_convenience_function():
             "cate_ra": "0.0",
         }
     ]
+    import pandas as pd
+
     fact = analyze_sentiment(
         stock_code="600000",
         flow_data=mock_flows,
+        df_lhb=pd.DataFrame(),
     )
     assert fact.stock_code == "600000"
     assert fact.main_net_inflow_1d == 1000.0

@@ -1,6 +1,6 @@
 """FastAPI 应用程序初始化与工厂模块。"""
 
-from fastapi import FastAPI, APIRouter
+from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
@@ -43,4 +43,4 @@ app = create_app()
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("fin_arbiter.api.app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("fin_arbiter.api.app:app", host="127.0.0.1", port=8000, reload=True, reload_dirs=["src"])
