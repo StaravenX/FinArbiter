@@ -1,0 +1,170 @@
+"""策略规划智能体 PlannerAgent 与阈值校验单元测试。"""
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from fin_arbiter.research.screener.planner import ScreenerPlannerAgent
+from fin_arbiter.research.screener.schema import (
+    FactorOperator,
+    FactorPriority,
+    ScreenerFactorCriteria,
+    ScreenerStrategy,
+)
+
+
+def test_factor_criteria_threshold_validation():
+    """验证多因子阈值规则的区间顺序、有限数值及字符串特例校验。"""
+    assert (
+        ScreenerFactorCriteria(
+            factor_name="industry",
+            operator=FactorOperator.EQ,
+            value="半导体",
+        ).value
+        == "半导体"
+    )
+    assert (
+        ScreenerFactorCriteria(
+            factor_name="pe_ttm",
+            operator=FactorOperator.BETWEEN,
+            value=[10.0, 30.0],
+        ).value
+        == [10.0, 30.0]
+    )
+
+    with pytest.raises(ValueError, match="between 区间下限"):
+        ScreenerFactorCriteria(
+            factor_name="pe_ttm",
+            operator=FactorOperator.BETWEEN,
+            value=[30.0, 10.0],
+        )
+
+    with pytest.raises(ValueError, match="有限数值"):
+        ScreenerFactorCriteria(
+            factor_name="pe_ttm",
+            operator=FactorOperator.GTE,
+            value=float("nan"),
+        )
+
+    with pytest.raises(ValueError, match="between 需要两个数值"):
+        ScreenerFactorCriteria(
+            factor_name="pe_ttm",
+            operator=FactorOperator.GTE,
+            value=[1.0, 2.0],
+        )
+
+
+def test_adjustment_preserves_relaxation_and_trend_policy(monkeypatch):
+    """验证调参后强制保留原有的 allow_relaxation 与 trend_filter 策略边界。"""
+    strategy = ScreenerStrategy(
+        strategy_name="严格条件",
+        trend_filter=True,
+        allow_relaxation=False,
+    )
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.planner.generate_structured_output",
+        lambda **kwargs: ScreenerStrategy(
+            strategy_name="加严条件",
+            trend_filter=False,
+            allow_relaxation=True,
+        ),
+    )
+    planner = ScreenerPlannerAgent(model=MagicMock())
+
+    adjusted = planner.adjust_strategy(strategy, 20, action="TIGHTEN")
+
+    assert adjusted.allow_relaxation is False
+    assert adjusted.trend_filter is True
+
+
+def test_compile_strategy_mock_and_forbid_keywords(monkeypatch):
+    """验证 compile_strategy 结构化输出及显式/关键词禁放宽约束覆盖。"""
+    expected = ScreenerStrategy(
+        strategy_name="半导体放量突破策略",
+        target_industry="半导体",
+        market_sentiment="BULLISH",
+        macro_reasoning="科技成长赛道处于反弹主升浪",
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_1d",
+                operator=FactorOperator.GTE,
+                value=3.0,
+                priority=FactorPriority.MANDATORY,
+                description="当日涨幅大于等于3%",
+            ),
+            ScreenerFactorCriteria(
+                factor_name="amount",
+                operator=FactorOperator.GTE,
+                value=100000000.0,
+                priority=FactorPriority.MANDATORY,
+                description="成交额超1亿元",
+            ),
+        ],
+        exclude_st=True,
+        min_candidates=3,
+        max_candidates=8,
+        allow_relaxation=True,
+    )
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.planner.generate_structured_output",
+        lambda **kwargs: expected.model_copy(deep=True),
+    )
+
+    planner = ScreenerPlannerAgent(model=MagicMock())
+    strategy = planner.compile_strategy("半导体行业放量突破标的")
+    assert strategy.strategy_name == "半导体放量突破策略"
+    assert strategy.target_industry == "半导体"
+    assert len(strategy.criteria) == 2
+
+    explicit_forbid = planner.compile_strategy("半导体行业", allow_relaxation=False)
+    assert explicit_forbid.allow_relaxation is False
+
+    keyword_forbid = planner.compile_strategy("半导体行业，严禁放宽条件")
+    assert keyword_forbid.allow_relaxation is False
+
+
+def test_fallback_strategy_on_error():
+    """验证 LLM 调用失败时触发确定性规则策略生成。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.side_effect = RuntimeError("API down")
+    mock_model.with_structured_output.return_value = structured
+
+    planner = ScreenerPlannerAgent(model=mock_model)
+    strategy = planner.compile_strategy("白酒板块绩优股，禁止放宽")
+
+    assert strategy.target_industry == "白酒"
+    assert strategy.exclude_st is False
+    assert strategy.trend_filter is False
+    assert strategy.allow_relaxation is False
+    assert len(strategy.criteria) >= 2
+
+
+def test_rule_based_adjustment():
+    """验证规则级加严与放宽微调逻辑。"""
+    planner = ScreenerPlannerAgent(model=MagicMock())
+    initial_strategy = ScreenerStrategy(
+        strategy_name="测试策略",
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="amount",
+                operator=FactorOperator.GTE,
+                value=10000000.0,
+                priority=FactorPriority.MANDATORY,
+            ),
+            ScreenerFactorCriteria(
+                factor_name="turnover_rate",
+                operator=FactorOperator.GTE,
+                value=5.0,
+                priority=FactorPriority.SECONDARY,
+            ),
+        ],
+    )
+
+    tightened = planner._apply_rule_based_adjustment(initial_strategy, action="TIGHTEN")
+    amount_crit = next(c for c in tightened.criteria if c.factor_name == "amount")
+    assert amount_crit.value == 15000000.0
+
+    loosened = planner._apply_rule_based_adjustment(initial_strategy, action="LOOSEN")
+    assert len(loosened.criteria) == 1
+    assert loosened.criteria[0].factor_name == "amount"
