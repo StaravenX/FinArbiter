@@ -135,7 +135,7 @@ class BullResearcher:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
     def present_argument(
@@ -203,7 +203,7 @@ class BearResearcher:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
     def cross_examine(

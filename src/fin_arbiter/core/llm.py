@@ -87,13 +87,21 @@ def _validate_structured_result[T: BaseModel](
     """校验 with_structured_output 返回结果并透传 validation_context。"""
     parsed = result
     if isinstance(result, dict) and {"raw", "parsed", "parsing_error"} <= result.keys():
-        raw_args = _extract_raw_tool_args(result.get("raw"))
+        raw_msg = result.get("raw")
+        raw_args = _extract_raw_tool_args(raw_msg)
         if raw_args is not None:
             payload = _fill_missing_defaults(raw_args, response_model, user_prompt)
             return response_model.model_validate(payload, context=validation_context)
         parsed = result.get("parsed")
         if result.get("parsing_error") is not None:
             raise ValueError(result["parsing_error"])
+        if parsed is None:
+            meta = getattr(raw_msg, "response_metadata", None) or {}
+            finish_reason = meta.get("finish_reason") if isinstance(meta, dict) else None
+            has_invalid = bool(getattr(raw_msg, "invalid_tool_calls", None))
+            raise ValueError(
+                f"模型未返回有效结构化工具调用 (finish_reason={finish_reason}, invalid_tool_calls={has_invalid})，请精简字段内容后重试"
+            )
 
     payload: dict[str, Any] | None = None
     if isinstance(parsed, BaseModel):

@@ -88,7 +88,7 @@ class FundamentalAnalystAgent:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.2,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
     def audit(

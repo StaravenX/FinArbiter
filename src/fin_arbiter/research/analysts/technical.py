@@ -95,7 +95,7 @@ class TechnicalAnalystAgent:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.1,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
     def audit(

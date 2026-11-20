@@ -169,3 +169,55 @@ def test_chat_completion_retries_on_empty_content():
     result = chat_completion("sys", "usr", model=mock_model)
     assert result == "分析文本结果"
     assert mock_model.invoke.call_count == 2
+
+
+def test_generate_structured_output_reports_truncated_tool_call_and_retries():
+    """验证 tool_calls 截断且 parsing_error 为空时反馈明确错误并重试。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.side_effect = [
+        {
+            "raw": AIMessage(
+                content="",
+                invalid_tool_calls=[{"name": "DebateMemo", "args": "{truncated", "id": "c1", "error": "EOF"}],
+                response_metadata={"finish_reason": "length"},
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+        {
+            "raw": AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "DebateMemo",
+                        "args": {
+                            "stock_code": "600036",
+                            "bullish_arguments": ["盈利稳健"],
+                            "bearish_arguments": ["估值波动"],
+                            "dominant_side": "BALANCED",
+                            "debate_verdict": "多空均衡。",
+                        },
+                        "id": "c2",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+    ]
+    mock_model.with_structured_output.return_value = structured
+
+    memo = generate_structured_output(
+        system_prompt="sys",
+        user_prompt="【标的代码】: 600036",
+        response_model=DebateMemo,
+        model=mock_model,
+    )
+
+    assert memo.dominant_side == "BALANCED"
+    assert structured.invoke.call_count == 2
+    retry_prompt = structured.invoke.call_args_list[1].args[0][1].content
+    assert "finish_reason=length" in retry_prompt
+    assert "invalid_tool_calls=True" in retry_prompt
