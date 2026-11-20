@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from fin_arbiter.analysts.technical import TechnicalAnalyst, analyze_technical
 from fin_arbiter.core.schema import TechnicalFact
+from fin_arbiter.research.analysts.technical import TechnicalAnalyst
 
 
 def _make_mock_kline(num_days: int = 50) -> pd.DataFrame:
@@ -32,7 +32,7 @@ def _make_mock_kline(num_days: int = 50) -> pd.DataFrame:
 
 def test_technical_analyst_mock_without_chart():
     df = _make_mock_kline(40)
-    fact = analyze_technical("600519", df=df, generate_chart=False)
+    fact = TechnicalAnalyst().analyze("600519", df=df, generate_chart=False)
 
     assert isinstance(fact, TechnicalFact)
     assert fact.stock_code == "600519"
@@ -57,11 +57,10 @@ def test_technical_analyst_mock_with_chart(tmp_path):
 
 
 def test_technical_analyst_live(sample_stock_code, tmp_path):
-    fact = analyze_technical(
+    fact = TechnicalAnalyst(chart_dir=tmp_path).analyze(
         stock_code=sample_stock_code,
         days=90,
         generate_chart=True,
-        chart_dir=tmp_path,
     )
 
     assert isinstance(fact, TechnicalFact)

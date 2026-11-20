@@ -3,17 +3,22 @@
 from pathlib import Path
 
 import pandas as pd
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
-from fin_arbiter.core.llm import chat_completion, generate_structured_output
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import (
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.research.analysts.schema import (
     TechnicalFact,
     TechnicalInterpretation,
     TechnicalReport,
 )
-from fin_arbiter.tools.chart import generate_candlestick_chart
-from fin_arbiter.tools.indicators import calculate_technical_indicators
-from fin_arbiter.tools.market_data import fetch_daily_kline, normalize_stock_code
+from fin_arbiter.research.data.chart import generate_candlestick_chart
+from fin_arbiter.research.data.indicators import calculate_technical_indicators
+from fin_arbiter.research.data.market_data import fetch_daily_kline, normalize_stock_code
 
 TECHNICAL_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股量化与技术面分析师（Technical Analyst Agent）。
 你的职责是基于系统传入的客观量化事实，输出严谨、中立、专业的形态与量价深度解读。
@@ -83,12 +88,15 @@ class TechnicalAnalystAgent:
     def __init__(
         self,
         worker: TechnicalAnalyst | None = None,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
         self.worker = worker or TechnicalAnalyst()
-        self.client = client
-        self.model_name = model_name
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.quick_model,
+            temperature=0.1,
+            max_tokens=2048,
+        )
 
     def audit(
         self,
@@ -127,49 +135,5 @@ class TechnicalAnalystAgent:
             system_prompt=TECHNICAL_ANALYST_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_model=TechnicalInterpretation,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
         )
-
-    def consult(self, fact: TechnicalFact, query: str) -> str:
-        """单维度定向咨询：结合已有的客观事实快照，回答用户针对性技术面提问。"""
-        user_prompt = (
-            f"【标的客观技术事实】\n"
-            f"标的代码: {fact.stock_code}，最新价: {fact.current_price} 元，形态: {fact.ma_trend}\n"
-            f"涨跌幅: 1日 {fact.pct_change_1d:+g}%, 5日 {fact.pct_change_5d}%, 20日 {fact.pct_change_20d}%\n"
-            f"均线系统: MA5={fact.ma5}, MA10={fact.ma10}, MA20={fact.ma20}, MA60={fact.ma60}, 偏离MA20乖离率={fact.bias_ma20}%\n"
-            f"量能与换手: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%, 量价特征: {fact.volume_price_pattern}\n"
-            f"通道与波动率: 布林带状态={fact.bollinger_status}, 14日ATR波动率={fact.atr_14_pct}%\n"
-            f"动量指标: RSI(14)={fact.rsi_14}, MACD={fact.macd_signal}\n"
-            f"价格区间: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元\n"
-            f"客观特征概括: {fact.summary}\n\n"
-            f"【用户定向咨询提问】\n"
-            f"{query}\n\n"
-            "请以专业技术面分析师的身份给出客观、严谨、深度的形态解读。结合上述量化数据，从趋势位置、量价配合、动量状态与关键防守线等维度解答用户疑问，保持客观中立，不提供买卖交易建议。"
-        )
-
-        consult_system = "你是一名资深 A 股量化与技术面分析顾问。基于客观量化事实，直接、精炼回答用户提问。恪守客观中立，不提供主观交易建议。"
-
-        return chat_completion(
-            system_prompt=consult_system,
-            user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
-        )
-
-
-def analyze_technical(
-    stock_code: str,
-    days: int = 180,
-    df: pd.DataFrame | None = None,
-    generate_chart: bool = False,
-    chart_dir: str | Path = "charts",
-) -> TechnicalFact:
-    """技术面分析独立入口函数。"""
-    analyst = TechnicalAnalyst(chart_dir=chart_dir)
-    return analyst.analyze(
-        stock_code=stock_code,
-        days=days,
-        df=df,
-        generate_chart=generate_chart,
-    )

@@ -6,20 +6,25 @@
 
 from typing import Any
 
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import (
+    chat_completion,
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.research.analysts.schema import (
     AnalystReportsBundle,
     FundamentalInterpretation,
     NewsInterpretation,
     SentimentInterpretation,
     TechnicalInterpretation,
 )
-from fin_arbiter.core.config import settings
-from fin_arbiter.core.llm import chat_completion, generate_structured_output, get_llm_client
-from fin_arbiter.core.schema import StockHoldingContext
-from fin_arbiter.debate.schema import (
+from fin_arbiter.research.debate.schema import (
     DebateMemo,
     DebateRound,
     FullDebateRecord,
@@ -124,11 +129,14 @@ class BullResearcher:
 
     def __init__(
         self,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
-        self.client = client
-        self.model_name = model_name or settings.quick_model
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.quick_model,
+            temperature=0.3,
+            max_tokens=2048,
+        )
 
     def present_argument(
         self,
@@ -151,8 +159,7 @@ class BullResearcher:
         return chat_completion(
             system_prompt=BULL_RESEARCHER_SYSTEM,
             user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
             temperature=0.3,
         )
 
@@ -180,8 +187,7 @@ class BullResearcher:
         return chat_completion(
             system_prompt=BULL_RESEARCHER_SYSTEM,
             user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
             temperature=0.3,
         )
 
@@ -191,11 +197,14 @@ class BearResearcher:
 
     def __init__(
         self,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
-        self.client = client
-        self.model_name = model_name or settings.quick_model
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.quick_model,
+            temperature=0.3,
+            max_tokens=2048,
+        )
 
     def cross_examine(
         self,
@@ -223,8 +232,7 @@ class BearResearcher:
         return chat_completion(
             system_prompt=BEAR_RESEARCHER_SYSTEM,
             user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
             temperature=0.3,
         )
 
@@ -254,8 +262,7 @@ class BearResearcher:
         return chat_completion(
             system_prompt=BEAR_RESEARCHER_SYSTEM,
             user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
             temperature=0.3,
         )
 
@@ -265,13 +272,16 @@ class DebateArena:
 
     def __init__(
         self,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
-        self.client = client or get_llm_client()
-        self.model_name = model_name or settings.quick_model
-        self.bull_researcher = BullResearcher(client=self.client, model_name=self.model_name)
-        self.bear_researcher = BearResearcher(client=self.client, model_name=self.model_name)
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.deep_model,
+            temperature=0.2,
+            max_tokens=4096,
+        )
+        self.bull_researcher = BullResearcher(model=self.model)
+        self.bear_researcher = BearResearcher(model=self.model)
 
     def conduct_debate(
         self,
@@ -388,30 +398,7 @@ class DebateArena:
             system_prompt=DEBATE_SYNTHESIS_SYSTEM,
             user_prompt=user_prompt,
             response_model=DebateMemo,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
             temperature=0.2,
             max_tokens=8192,
         )
-
-
-def run_debate(
-    stock_code: str,
-    technical_report: TechnicalInterpretation | dict[str, Any] | str,
-    fundamental_report: FundamentalInterpretation | dict[str, Any] | str,
-    sentiment_report: SentimentInterpretation | dict[str, Any] | str,
-    news_report: NewsInterpretation | dict[str, Any] | str,
-    holding_context: StockHoldingContext | None = None,
-    client: OpenAI | None = None,
-    model_name: str | None = None,
-) -> FullDebateRecord:
-    """运行多空分析流水线便捷函数。"""
-    arena = DebateArena(client=client, model_name=model_name)
-    return arena.conduct_debate(
-        stock_code=stock_code,
-        technical_report=technical_report,
-        fundamental_report=fundamental_report,
-        sentiment_report=sentiment_report,
-        news_report=news_report,
-        holding_context=holding_context,
-    )

@@ -21,7 +21,8 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "requests>=2.32.0",
     "matplotlib>=3.10.0",
-    "openai>=1.50.0",
+    "langchain>=1.4.8",
+    "langchain-openai>=1.7.3",
 ]
 
 [project.optional-dependencies]

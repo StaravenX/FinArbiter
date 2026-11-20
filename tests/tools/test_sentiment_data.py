@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from fin_arbiter.core.schema import SentimentFact
-from fin_arbiter.tools.sentiment_data import (
+from fin_arbiter.research.data.sentiment_data import (
     fetch_sentiment_fact,
 )
 

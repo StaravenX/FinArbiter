@@ -3,16 +3,21 @@
 from typing import Any
 
 import pandas as pd
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
-from fin_arbiter.core.llm import chat_completion, generate_structured_output
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import (
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.research.analysts.schema import (
     SentimentFact,
     SentimentInterpretation,
     SentimentReport,
 )
-from fin_arbiter.tools.market_data import normalize_stock_code
-from fin_arbiter.tools.sentiment_data import fetch_sentiment_fact
+from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.data.sentiment_data import fetch_sentiment_fact
 
 SENTIMENT_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股资金流向与市场情绪分析师（Sentiment Analyst Agent）。
 你的职责是基于系统传入的客观资金与情绪事实，输出严谨、中立、客观的资金博弈深度解读报告。
@@ -70,12 +75,15 @@ class SentimentAnalystAgent:
     def __init__(
         self,
         worker: SentimentAnalyst | None = None,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
         self.worker = worker or SentimentAnalyst()
-        self.client = client
-        self.model_name = model_name
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.quick_model,
+            temperature=0.2,
+            max_tokens=2048,
+        )
 
     def audit(
         self,
@@ -131,52 +139,5 @@ class SentimentAnalystAgent:
             system_prompt=SENTIMENT_ANALYST_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_model=SentimentInterpretation,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
         )
-
-    def consult(
-        self,
-        fact: SentimentFact,
-        query: str,
-    ) -> str:
-        """单维度定向资金情绪咨询：结合已有的客观事实快照，回答用户针对性博弈提问。"""
-        user_prompt = (
-            f"【标的客观资金与情绪事实】\n"
-            f"标的: {fact.stock_code}，基准交易日: {fact.trade_date}\n"
-            f"主力流向: 当日净流入={fact.main_net_inflow_1d}万元, 近3日累计净流入={fact.main_net_inflow_3d}万元, 近3日主力净占比={fact.main_inflow_pct_3d}%\n"
-            f"散户与博弈: 近3日散户净流入={fact.retail_net_inflow_3d}万元, 两融3日净买入={fact.margin_net_buy_3d}万元\n"
-            f"市场与板块: 市场情绪倾向={fact.market_sentiment}, 板块情绪={fact.sector_sentiment}\n"
-            f"热度与席位: 全市场人气排名={fact.hot_rank}, 排名变动={fact.hot_rank_change}, 龙虎榜特征={fact.lhb_summary}\n"
-            f"事实概括: {fact.summary}\n\n"
-            f"【用户定向咨询提问】\n"
-            f"{query}\n\n"
-            "请以专业资金与情绪分析师的身份给出客观、严谨、深度的博弈解读。结合上述量化数据解答用户疑问，基于提供的数据客观回答，交易决策由综合评估环节给出。"
-        )
-
-        consult_system = "你是一名资深 A 股资金与情绪分析顾问。基于客观量化事实，直接、精炼回答用户提问。依据提供的事实客观回答，交易决策由综合评估环节给出。"
-
-        return chat_completion(
-            system_prompt=consult_system,
-            user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
-        )
-
-
-def analyze_sentiment(
-    stock_code: str,
-    flow_data: list[dict[str, Any]] | pd.DataFrame | None = None,
-    df_lhb: pd.DataFrame | None = None,
-    hot_rank: int | None = None,
-    hot_rank_change: int | None = None,
-) -> SentimentFact:
-    """资金与情绪分析独立入口函数。"""
-    analyst = SentimentAnalyst()
-    return analyst.analyze(
-        stock_code=stock_code,
-        flow_data=flow_data,
-        df_lhb=df_lhb,
-        hot_rank=hot_rank,
-        hot_rank_change=hot_rank_change,
-    )

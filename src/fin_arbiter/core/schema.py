@@ -32,7 +32,7 @@ class ArbitrateStreamEvent(BaseModel):
 
 
 # 2. 从各领域子包导入并统一向外暴露，保持向后兼容
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.research.analysts.schema import (
     AnalystReportsBundle,
     FundamentalFact,
     FundamentalInterpretation,
@@ -47,13 +47,14 @@ from fin_arbiter.analysts.schema import (
     TechnicalInterpretation,
     TechnicalReport,
 )
-from fin_arbiter.debate.schema import (
+from fin_arbiter.research.debate.schema import (
     DebateMemo,
     DebateRound,
     FullDebateRecord,
 )
-from fin_arbiter.judgement.schema import (
+from fin_arbiter.research.judgement.schema import (
     ArbitrationResult,
+    EntryTranche,
     FinalArbitrationDecision,
     RatingAction,
 )
@@ -62,29 +63,26 @@ from fin_arbiter.judgement.schema import (
 ArbitrationResult.model_rebuild()
 
 __all__ = [
-    # 共享上下文
-    "StockHoldingContext",
+    "AnalystReportsBundle",
     "ArbitrateStreamEvent",
-    # 研究分析师
+    "ArbitrationResult",
+    "DebateMemo",
+    "DebateRound",
+    "EntryTranche",
+    "FinalArbitrationDecision",
+    "FullDebateRecord",
     "FundamentalFact",
     "FundamentalInterpretation",
     "FundamentalReport",
-    "TechnicalFact",
-    "TechnicalInterpretation",
-    "TechnicalReport",
-    "SentimentFact",
-    "SentimentInterpretation",
-    "SentimentReport",
     "NewsFact",
     "NewsInterpretation",
     "NewsReport",
-    "AnalystReportsBundle",
-    # 多空分析博弈
-    "DebateRound",
-    "DebateMemo",
-    "FullDebateRecord",
-    # 综合评估
     "RatingAction",
-    "FinalArbitrationDecision",
-    "ArbitrationResult",
+    "SentimentFact",
+    "SentimentInterpretation",
+    "SentimentReport",
+    "StockHoldingContext",
+    "TechnicalFact",
+    "TechnicalInterpretation",
+    "TechnicalReport",
 ]

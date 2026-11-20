@@ -1,119 +1,113 @@
-"""LLM 统一客户端与结构化生成模块。"""
+"""LLM 统一模型配置与结构化生成模块。"""
 
-import contextlib
-import json
+from __future__ import annotations
+
 import re
 from typing import Any
 
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
 
+DEFAULT_LLM_TIMEOUT = 300.0
 
-def get_llm_client() -> OpenAI:
-    """获取 OpenAI 兼容 API 客户端。"""
-    kwargs: dict[str, Any] = {"timeout": 300.0}
-    if settings.openai_api_key:
-        kwargs["api_key"] = settings.openai_api_key
+
+def get_chat_model(
+    model_name: str | None = None,
+    *,
+    temperature: float = 0.2,
+    max_tokens: int | None = 8192,
+    timeout: float = DEFAULT_LLM_TIMEOUT,
+) -> ChatOpenAI:
+    """构造统一超时与凭证的 ChatOpenAI 实例。"""
+    mdl = model_name or settings.quick_model
+    if not mdl:
+        raise ValueError("未指定模型名称，请在 .env 中配置 QUICK_MODEL_NAME 或在调用时显式指定")
+
+    kwargs: dict[str, Any] = {
+        "model": mdl,
+        "api_key": settings.openai_api_key or "EMPTY_API_KEY",
+        "temperature": temperature,
+        "timeout": timeout,
+    }
     if settings.openai_api_base:
         kwargs["base_url"] = settings.openai_api_base
-    return OpenAI(**kwargs)
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    return ChatOpenAI(**kwargs)
 
 
-def extract_json_block(text: str) -> str:
-    """从大模型回复中提取 JSON 代码块或纯 JSON 文本。"""
-    cleaned = text.strip()
-    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
-    if match:
-        return match.group(1).strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-    start = cleaned.find("{")
-    if start != -1:
-        end = cleaned.rfind("}")
-        if end != -1 and end > start:
-            return cleaned[start : end + 1].strip()
-        return cleaned[start:].strip()
-    return cleaned
-
-
-def repair_json(text: str) -> str:
-    """修复截断或语法不完整的 JSON 文本。"""
-    cleaned = extract_json_block(text)
-    start = cleaned.find("{")
-    if start == -1:
-        return cleaned
-    cand = cleaned[start:].strip()
-
-    end = cand.rfind("}")
-    if end != -1:
-        attempt = cand[: end + 1]
-        cleaned_attempt = re.sub(r",\s*([\]}])", r"\1", attempt)
-        with contextlib.suppress(Exception):
-            json.loads(cleaned_attempt, strict=False)
-            return cleaned_attempt
-
-    in_string = False
-    escape = False
-    stack: list[str] = []
-    chars: list[str] = []
-
-    for ch in cand:
-        if escape:
-            escape = False
-            chars.append(ch)
-            continue
-        if ch == "\\":
-            escape = True
-            chars.append(ch)
-            continue
-        if ch == '"':
-            in_string = not in_string
-            chars.append(ch)
-            continue
-        if in_string:
-            chars.append(ch)
-            continue
-
-        if ch in "{[":
-            stack.append(ch)
-            chars.append(ch)
-        elif ch in "}]":
-            if stack:
-                top = stack[-1]
-                if (ch == "}" and top == "{") or (ch == "]" and top == "["):
-                    stack.pop()
-                    chars.append(ch)
-        else:
-            chars.append(ch)
-
-    repaired = "".join(chars).rstrip()
-    if in_string:
-        repaired += '"'
-
-    if re.search(r':\s*"?[^"]*$', repaired):
-        repaired = re.sub(r',?\s*"[^"]*"\s*:\s*"?[^"]*$', "", repaired)
-
-    repaired = re.sub(r"[,:\s]+$", "", repaired)
-
-    closing_map = {"{": "}", "[": "]"}
-    while stack:
-        open_bracket = stack.pop()
-        repaired = re.sub(r",\s*$", "", repaired)
-        repaired += closing_map[open_bracket]
-
-    return re.sub(r",\s*([\]}])", r"\1", repaired)
-
-
-def _safe_parse_json(text: str) -> dict[str, Any] | None:
-    """尝试以标准和自动修复两种方式反序列化 JSON。"""
-    for candidate in (extract_json_block(text), repair_json(text)):
-        with contextlib.suppress(Exception):
-            res = json.loads(candidate, strict=False)
-            if isinstance(res, dict):
-                return res
+def _extract_raw_tool_args(raw_msg: Any) -> dict[str, Any] | None:
+    """从 AIMessage.tool_calls 中提取原始参数字典。"""
+    tool_calls = getattr(raw_msg, "tool_calls", None)
+    if isinstance(tool_calls, list) and tool_calls:
+        args = tool_calls[0].get("args") if isinstance(tool_calls[0], dict) else None
+        if isinstance(args, dict):
+            return dict(args)
     return None
+
+
+def _fill_missing_defaults(
+    data: dict[str, Any],
+    response_model: type[BaseModel],
+    user_prompt: str,
+) -> dict[str, Any]:
+    """为缺失的标的代码或摘要字段补充兜底值，减少模型遗漏导致的校验波动。"""
+    filled = dict(data)
+    fields = response_model.model_fields
+    if "stock_code" in fields and not filled.get("stock_code"):
+        code_match = re.search(r"【标的代码】[:：\s]*(\w+)", user_prompt)
+        filled["stock_code"] = code_match.group(1) if code_match else "UNKNOWN"
+    if "summary" in fields and not filled.get("summary"):
+        for cand in ("overall_summary", "conclusion", "analysis_summary", "verdict"):
+            if filled.get(cand):
+                filled["summary"] = filled[cand]
+                break
+        if not filled.get("summary"):
+            text_vals = [
+                str(v)
+                for k, v in filled.items()
+                if isinstance(v, str)
+                and len(v) > 10
+                and k not in ("stock_code", "trade_date", "as_of_date")
+            ]
+            filled["summary"] = text_vals[0] if text_vals else "基于量化指标生成的结构化解析结果。"
+    return filled
+
+
+def _validate_structured_result[T: BaseModel](
+    result: Any,
+    response_model: type[T],
+    user_prompt: str,
+    validation_context: dict[str, Any] | None,
+) -> T:
+    """校验 with_structured_output 返回结果并透传 validation_context。"""
+    parsed = result
+    if isinstance(result, dict) and {"raw", "parsed", "parsing_error"} <= result.keys():
+        raw_args = _extract_raw_tool_args(result.get("raw"))
+        if raw_args is not None:
+            payload = _fill_missing_defaults(raw_args, response_model, user_prompt)
+            return response_model.model_validate(payload, context=validation_context)
+        parsed = result.get("parsed")
+        if result.get("parsing_error") is not None:
+            raise ValueError(result["parsing_error"])
+
+    payload: dict[str, Any] | None = None
+    if isinstance(parsed, BaseModel):
+        if isinstance(parsed, response_model) and validation_context is None:
+            return parsed
+        payload = parsed.model_dump()
+    elif isinstance(parsed, dict):
+        payload = parsed
+
+    if payload is not None:
+        filled = _fill_missing_defaults(payload, response_model, user_prompt)
+        return response_model.model_validate(filled, context=validation_context)
+
+    raise ValueError(f"结构化输出返回类型不受支持: {type(result).__name__}")
 
 
 def generate_structured_output[T: BaseModel](
@@ -121,144 +115,92 @@ def generate_structured_output[T: BaseModel](
     user_prompt: str,
     response_model: type[T],
     model_name: str | None = None,
-    client: OpenAI | None = None,
     temperature: float = 0.2,
     max_tokens: int = 8192,
+    model: BaseChatModel | ChatOpenAI | Any | None = None,
+    validation_context: dict[str, Any] | None = None,
 ) -> T:
-    """调用 LLM 并结构化反序列化为指定 Pydantic 模型。"""
-    cli = client or get_llm_client()
-    mdl = model_name or settings.quick_model
-    if not mdl:
-        raise ValueError("未指定模型名称，请在 .env 中配置 QUICK_MODEL_NAME 或在调用时显式指定")
-
-    schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
-    fields_list = list(response_model.model_fields.keys())
-    enforced_system = (
-        f"{system_prompt}\n\n"
-        "【输出契约要求】\n"
-        "输出纯 JSON 对象。\n"
-        f"根对象直接包含以下字段: {json.dumps(fields_list, ensure_ascii=False)}。\n"
-        f"完整 Schema 规范如下:\n{schema_json}"
-    )
-
-    resp = cli.chat.completions.create(
-        model=mdl,
+    """使用 function calling 生成并校验 Pydantic 结构化输出，失败时反馈错误重试一次。"""
+    llm = model or get_chat_model(
+        model_name=model_name or settings.quick_model,
         temperature=temperature,
         max_tokens=max_tokens,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": enforced_system},
-            {"role": "user", "content": user_prompt},
-        ],
     )
-    content = resp.choices[0].message.content or ""
+    structured_llm = llm.with_structured_output(
+        response_model,
+        method="function_calling",
+        include_raw=True,
+    )
+    messages: list[BaseMessage] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt),
+    ]
 
-    def _prepare_and_validate(raw_content: str) -> tuple[T | None, Any]:
-        parsed = _safe_parse_json(raw_content)
-        if not parsed or not isinstance(parsed, dict):
-            return None, "JSON 解析失败或内容非有效字典"
-
-        if "properties" in parsed and isinstance(parsed["properties"], dict):
-            parsed = parsed["properties"]
-        elif response_model.__name__ in parsed and isinstance(parsed[response_model.__name__], dict):
-            parsed = parsed[response_model.__name__]
-        elif not any(f in parsed for f in fields_list):
-            for val in parsed.values():
-                if isinstance(val, dict) and any(f in val for f in fields_list):
-                    parsed = val
-                    break
-
-        if "stock_code" in fields_list and "stock_code" not in parsed:
-            code_match = re.search(r"【标的代码】[:：\s]*(\w+)", user_prompt)
-            if code_match:
-                parsed["stock_code"] = code_match.group(1)
-
-        if "summary" in fields_list and ("summary" not in parsed or not parsed["summary"]):
-            for cand in ("overall_summary", "conclusion", "analysis_summary", "verdict"):
-                if parsed.get(cand):
-                    parsed["summary"] = parsed[cand]
-                    break
-            if "summary" not in parsed or not parsed["summary"]:
-                text_vals = [
-                    str(v)
-                    for k, v in parsed.items()
-                    if isinstance(v, str) and len(v) > 10 and k not in ("stock_code", "trade_date", "as_of_date")
-                ]
-                parsed["summary"] = text_vals[0] if text_vals else "研报客观解读综合总结"
-
+    last_error: Exception | None = None
+    for attempt in range(2):
         try:
-            return response_model.model_validate(parsed), None
+            result = structured_llm.invoke(messages)
+            return _validate_structured_result(
+                result,
+                response_model=response_model,
+                user_prompt=user_prompt,
+                validation_context=validation_context,
+            )
         except Exception as exc:
-            return None, exc
+            last_error = exc
+            if attempt == 0:
+                messages = [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(
+                        content=(
+                            f"{user_prompt}\n\n"
+                            f"【输出格式校验错误反馈】\n"
+                            f"上一次生成未通过校验: {exc}。\n"
+                            "请严格遵循结构化输出字段类型与约束重新生成完整结果。"
+                        )
+                    ),
+                ]
 
-    model_obj, err = _prepare_and_validate(content)
-    if model_obj is not None:
-        return model_obj
+    raise ValueError(f"LLM 结构化输出经过重试后仍无法通过校验 ({response_model.__name__}): {last_error}")
 
-    # 首次响应无法解析、截断缺字段或校验失败时进行二次重试
-    retry_prompt = (
-        f"{user_prompt}\n\n"
-        f"【输出格式错误反馈】\n"
-        f"上一次生成未通过校验，错误原因: {err}。\n"
-        "请务必输出完整且合法的纯 JSON 对象，以 '{' 开头，以 '}' 结尾。\n"
-        f"必须直接包含全部必需字段: {json.dumps(fields_list, ensure_ascii=False)}。\n"
-        "每条论据控制在 50—80 字，完整输出所有字段。"
-    )
-    retry_resp = cli.chat.completions.create(
-        model=mdl,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": enforced_system},
-            {"role": "user", "content": retry_prompt},
-        ],
-    )
-    content = retry_resp.choices[0].message.content or "{}"
-    model_obj, err = _prepare_and_validate(content)
-    if model_obj is not None:
-        return model_obj
 
-    raise ValueError(f"大模型返回内容未能通过 {response_model.__name__} 结构化校验 ({err}): {content[:300]}")
+def _extract_message_text(response: Any) -> str:
+    """从 ChatOpenAI 响应中提取纯文本内容。"""
+    if isinstance(response, str):
+        return response
+    if isinstance(response, AIMessage) or hasattr(response, "content"):
+        content = getattr(response, "content", "")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                item if isinstance(item, str) else item.get("text", "")
+                for item in content
+                if isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("text"), str))
+            ]
+            return "\n".join(parts)
+    return str(response or "")
 
 
 def chat_completion(
     system_prompt: str,
     user_prompt: str,
     model_name: str | None = None,
-    client: OpenAI | None = None,
     temperature: float = 0.3,
-    max_tokens: int = 8192,
+    max_tokens: int = 4096,
+    model: BaseChatModel | ChatOpenAI | Any | None = None,
 ) -> str:
-    """调用 LLM 进行自由文本生成。"""
-    cli = client or get_llm_client()
-    mdl = model_name or settings.quick_model
-    if not mdl:
-        raise ValueError("未指定模型名称，请在 .env 中配置 QUICK_MODEL_NAME 或在调用时显式指定")
-
-    resp = cli.chat.completions.create(
-        model=mdl,
+    """通过 ChatOpenAI 进行文本对话生成，空输出时自动重试一次。"""
+    llm = model or get_chat_model(
+        model_name=model_name or settings.quick_model,
         temperature=temperature,
         max_tokens=max_tokens,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
     )
-    content = resp.choices[0].message.content or ""
-
-    # 若响应内容为空，进行一次自动重试
+    messages: list[BaseMessage] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt),
+    ]
+    content = _extract_message_text(llm.invoke(messages))
     if not content.strip():
-        retry_resp = cli.chat.completions.create(
-            model=mdl,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
-        content = retry_resp.choices[0].message.content or ""
-
+        content = _extract_message_text(llm.invoke(messages))
     return content
-

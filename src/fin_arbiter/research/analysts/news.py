@@ -3,16 +3,21 @@
 from typing import Any
 
 import pandas as pd
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
-from fin_arbiter.core.llm import chat_completion, generate_structured_output
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import (
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.research.analysts.schema import (
     NewsFact,
     NewsInterpretation,
     NewsReport,
 )
-from fin_arbiter.tools.market_data import normalize_stock_code
-from fin_arbiter.tools.news_data import fetch_news_fact
+from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.data.news_data import fetch_news_fact
 
 NEWS_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股消息、公告与宏观政策分析师（News & Macro Analyst Agent）。
 你的职责是基于系统传入的客观资讯、官方公告与宏观政策事实，输出严谨、中立、客观的消息面深度解读报告。
@@ -69,12 +74,15 @@ class NewsAnalystAgent:
     def __init__(
         self,
         worker: NewsAnalyst | None = None,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
         self.worker = worker or NewsAnalyst()
-        self.client = client
-        self.model_name = model_name
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.quick_model,
+            temperature=0.2,
+            max_tokens=2048,
+        )
 
     def audit(
         self,
@@ -133,60 +141,5 @@ class NewsAnalystAgent:
             system_prompt=NEWS_ANALYST_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_model=NewsInterpretation,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
         )
-
-    def consult(
-        self,
-        fact: NewsFact,
-        query: str,
-    ) -> str:
-        """单维度定向消息面咨询：结合已有的客观事实快照，回答用户针对性提问。"""
-        context_parts = [
-            f"股票代码: {fact.stock_code}",
-            f"基准交易日: {fact.as_of_date}",
-            f"权威新闻数量: {len(fact.headline_summaries)} 条",
-            f"官方公告数量: {len(fact.official_announcements)} 条",
-            f"券商研报数量: {len(fact.industry_macro_events)} 条",
-            f"正面催化数: {len(fact.positive_catalysts)}, 潜在排雷数: {len(fact.risk_warnings)}",
-            f"事实概括: {fact.summary}",
-        ]
-        if fact.headline_summaries:
-            context_parts.append(f"最新新闻: {fact.headline_summaries[0]}")
-        if fact.official_announcements:
-            context_parts.append(f"最新公告: {fact.official_announcements[0]}")
-
-        user_prompt = (
-            "【标的客观消息与政策事实】\n"
-            + "\n".join(context_parts)
-            + f"\n\n【用户定向咨询提问】\n{query}\n\n"
-            "依据提供的资讯和公告事实回答用户疑问，交易决策由综合评估环节给出。"
-        )
-
-        consult_system = "你是一名资深 A 股消息与宏观政策分析顾问。基于客观资讯与公告事实，直接、精炼回答用户提问。依据提供的事实客观回答，交易决策由综合评估环节给出。"
-
-        return chat_completion(
-            system_prompt=consult_system,
-            user_prompt=user_prompt,
-            model_name=self.model_name,
-            client=self.client,
-        )
-
-
-def analyze_news(
-    stock_code: str,
-    df_news: pd.DataFrame | list[dict[str, Any]] | None = None,
-    df_notices: pd.DataFrame | list[dict[str, Any]] | None = None,
-    df_researches: pd.DataFrame | list[dict[str, Any]] | None = None,
-    as_of_date: str | None = None,
-) -> NewsFact:
-    """消息与宏观政策分析独立入口函数。"""
-    analyst = NewsAnalyst()
-    return analyst.analyze(
-        stock_code=stock_code,
-        df_news=df_news,
-        df_notices=df_notices,
-        df_researches=df_researches,
-        as_of_date=as_of_date,
-    )

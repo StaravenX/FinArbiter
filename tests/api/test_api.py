@@ -2,12 +2,12 @@
 
 import json
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from fastapi.testclient import TestClient
 
 from fin_arbiter.api.app import app
 from fin_arbiter.api.routes.arbitrate import get_arbiter
-from fin_arbiter.arbiter import FinArbiter
 from fin_arbiter.core.schema import (
     AnalystReportsBundle,
     ArbitrationResult,
@@ -25,6 +25,7 @@ from fin_arbiter.core.schema import (
     TechnicalFact,
     TechnicalInterpretation,
 )
+from fin_arbiter.research.workflow import FinArbiter
 
 
 @pytest.fixture
@@ -137,7 +138,6 @@ def sample_result() -> ArbitrationResult:
     decision = FinalArbitrationDecision(
         stock_code="002475",
         current_price=64.8,
-        is_vetoed=False,
         rating=RatingAction.BUY,
         holding_horizon="MEDIUM_TERM",
         confidence_score=85,
@@ -145,7 +145,6 @@ def sample_result() -> ArbitrationResult:
         entry_price_high=65.0,
         target_profit_price=72.0,
         stop_loss_price=58.5,
-        risk_reward_ratio=2.5,
         recommended_position_pct=20.0,
         position_sizing_rationale="分批建仓底仓20%",
         executive_summary="估值低位叠加主升浪动能，给予 BUY 评级",

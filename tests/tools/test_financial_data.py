@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from fin_arbiter.core.schema import FundamentalFact
-from fin_arbiter.tools.financial_data import (
+from fin_arbiter.research.data.financial_data import (
     _parse_amount_bn,
     _parse_percentage,
     fetch_fundamental_fact,

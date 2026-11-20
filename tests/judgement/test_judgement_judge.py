@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from fin_arbiter.core.schema import (
     AnalystReportsBundle,
@@ -19,7 +20,7 @@ from fin_arbiter.core.schema import (
     TechnicalFact,
     TechnicalInterpretation,
 )
-from fin_arbiter.judgement.judge import JudgementJudge, judge_investment_decision
+from fin_arbiter.research.judgement.judge import JudgementJudge
 
 
 @pytest.fixture
@@ -129,6 +130,21 @@ def mock_bundle():
     )
 
 
+def _make_mock_judge_model(args: dict) -> MagicMock:
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[{"name": "FinalArbitrationDecision", "args": args, "id": "call_judge", "type": "tool_call"}],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
+    return mock_model
+
+
 def test_judge_bull_dominant_buy(mock_bundle):
     memo = DebateMemo(
         stock_code="600519",
@@ -141,40 +157,26 @@ def test_judge_bull_dominant_buy(mock_bundle):
         debate_verdict="多方全面占优，具备做多胜率与赔率",
     )
 
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="""
-```json
-{
-    "stock_code": "600519",
-    "current_price": 1680.0,
-    "is_vetoed": false,
-    "veto_reason": null,
-    "rating": "BUY",
-    "holding_horizon": "MEDIUM_TERM",
-    "confidence_score": 85,
-    "entry_price_low": 1660.0,
-    "entry_price_high": 1675.0,
-    "target_profit_price": 1750.0,
-    "exit_price_low": null,
-    "exit_price_high": null,
-    "stop_loss_price": 1635.0,
-    "risk_reward_ratio": 2.2,
-    "recommended_position_pct": 20.0,
-    "position_sizing_rationale": "标的基本面质地极高，均线多头回踩依托，给予20%建仓配置仓位",
-    "executive_summary": "本庭裁定维持 BUY 评级，依托1660-1675元逢低建仓，止损设在1635元。"
-}
-```
-"""
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "999999",
+            "current_price": 1.0,
+            "rating": "BUY",
+            "holding_horizon": "MEDIUM_TERM",
+            "confidence_score": 85,
+            "entry_price_low": 1660.0,
+            "entry_price_high": 1675.0,
+            "target_profit_price": 1750.0,
+            "exit_price_low": None,
+            "exit_price_high": None,
+            "stop_loss_price": 1635.0,
+            "recommended_position_pct": 20.0,
+            "position_sizing_rationale": "标的基本面质地极高，均线多头回踩依托，给予20%建仓配置仓位",
+            "executive_summary": "综合评估维持 BUY 评级，依托1660-1675元逢低建仓，止损设在1635元。",
+        }
+    )
 
-    judge = JudgementJudge(client=mock_client)
+    judge = JudgementJudge(model=mock_model)
     decision = judge.judge(
         stock_code="600519",
         bundle=mock_bundle,
@@ -183,13 +185,14 @@ def test_judge_bull_dominant_buy(mock_bundle):
 
     assert isinstance(decision, FinalArbitrationDecision)
     assert decision.stock_code == "600519"
+    assert decision.current_price == 1680.0
     assert decision.rating == RatingAction.BUY
-    assert not decision.is_vetoed
     assert decision.recommended_position_pct == 20.0
     assert decision.entry_price_low == 1660.0
     assert decision.entry_price_high == 1675.0
     assert decision.stop_loss_price == 1635.0
     assert decision.target_profit_price == 1750.0
+    assert decision.risk_reward_ratio == 2.54
 
 
 def test_judge_bear_dominant_watch(mock_bundle):
@@ -204,40 +207,27 @@ def test_judge_bear_dominant_watch(mock_bundle):
         debate_verdict="空方质询占据主导，赔率恶化",
     )
 
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="""
-```json
-{
-    "stock_code": "600519",
-    "current_price": 1680.0,
-    "is_vetoed": false,
-    "veto_reason": null,
-    "rating": "WATCH",
-    "holding_horizon": "SHORT_TERM",
-    "confidence_score": 75,
-    "entry_price_low": null,
-    "entry_price_high": null,
-    "target_profit_price": null,
-    "exit_price_low": null,
-    "exit_price_high": null,
-    "stop_loss_price": 1640.0,
-    "risk_reward_ratio": null,
-    "recommended_position_pct": 0.0,
-    "position_sizing_rationale": "空方占优且赔率受限，空仓保持观望，不配置任何仓位",
-    "executive_summary": "本庭判定空方占优，维持 WATCH 评级，等待企稳信号。"
-}
-```
-"""
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "WATCH",
+            "holding_horizon": "SHORT_TERM",
+            "confidence_score": 75,
+            "entry_price_low": None,
+            "entry_price_high": None,
+            "target_profit_price": None,
+            "exit_price_low": None,
+            "exit_price_high": None,
+            "stop_loss_price": 1640.0,
+            "recommended_position_pct": 0.0,
+            "position_sizing_rationale": "空方占优且赔率受限，空仓保持观望，不配置任何仓位",
+            "executive_summary": "判定空方占优，维持 WATCH 评级，等待企稳信号。",
+            "review_conditions": ["放量站稳1700元且主力净流出收窄"],
+        }
+    )
 
-    judge = JudgementJudge(client=mock_client)
+    judge = JudgementJudge(model=mock_model)
     decision = judge.judge(
         stock_code="600519",
         bundle=mock_bundle,
@@ -248,9 +238,10 @@ def test_judge_bear_dominant_watch(mock_bundle):
     assert decision.rating == RatingAction.WATCH
     assert decision.recommended_position_pct == 0.0
     assert decision.entry_price_low is None
+    assert len(decision.review_conditions) == 1
 
 
-def test_judge_veto_gate(mock_bundle):
+def test_judge_high_risk_avoid(mock_bundle):
     memo = DebateMemo(
         stock_code="600519",
         bullish_arguments=["表面业绩"],
@@ -262,47 +253,32 @@ def test_judge_veto_gate(mock_bundle):
         debate_verdict="触发严重违规风控",
     )
 
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="""
-```json
-{
-    "stock_code": "600519",
-    "current_price": 1680.0,
-    "is_vetoed": true,
-    "veto_reason": "公司涉嫌重大财务造假与监管立案调查，触发风控一票否决",
-    "rating": "HIGH_RISK_AVOID",
-    "holding_horizon": "SHORT_TERM",
-    "confidence_score": 99,
-    "entry_price_low": null,
-    "entry_price_high": null,
-    "target_profit_price": null,
-    "exit_price_low": null,
-    "exit_price_high": null,
-    "stop_loss_price": null,
-    "risk_reward_ratio": null,
-    "recommended_position_pct": 0.0,
-    "position_sizing_rationale": "一票否决，坚决规避",
-    "executive_summary": "触发重大合规与退市风险，裁定一票否决，评级 HIGH_RISK_AVOID。"
-}
-```
-"""
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "HIGH_RISK_AVOID",
+            "holding_horizon": "SHORT_TERM",
+            "confidence_score": 99,
+            "entry_price_low": None,
+            "entry_price_high": None,
+            "target_profit_price": None,
+            "exit_price_low": None,
+            "exit_price_high": None,
+            "stop_loss_price": None,
+            "recommended_position_pct": 0.0,
+            "position_sizing_rationale": "存在重大合规风险，坚决规避",
+            "executive_summary": "触发重大合规与退市风险，评级 HIGH_RISK_AVOID。",
+            "review_conditions": ["监管调查澄清并出具无保留审计意见"],
+        }
+    )
 
-    decision = judge_investment_decision(
+    decision = JudgementJudge(model=mock_model).judge(
         stock_code="600519",
         bundle=mock_bundle,
         debate_memo=memo,
-        client=mock_client,
     )
 
-    assert decision.is_vetoed
     assert decision.rating == RatingAction.HIGH_RISK_AVOID
     assert decision.recommended_position_pct == 0.0
     assert decision.entry_price_low is None
@@ -328,40 +304,26 @@ def test_judge_holding_reduce(mock_bundle):
         unrealized_pnl_pct=-4.0,
     )
 
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="""
-```json
-{
-    "stock_code": "600519",
-    "current_price": 1680.0,
-    "is_vetoed": false,
-    "veto_reason": null,
-    "rating": "REDUCE",
-    "holding_horizon": "SHORT_TERM",
-    "confidence_score": 80,
-    "entry_price_low": null,
-    "entry_price_high": null,
-    "target_profit_price": null,
-    "exit_price_low": 1680.0,
-    "exit_price_high": 1700.0,
-    "stop_loss_price": 1640.0,
-    "risk_reward_ratio": null,
-    "recommended_position_pct": 0.0,
-    "position_sizing_rationale": "存量持仓已破位，逢反抽1680-1700元坚决减持止损",
-    "executive_summary": "裁定 REDUCE 评级，现有持仓逢反抽减持止损。"
-}
-```
-"""
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "REDUCE",
+            "holding_horizon": "SHORT_TERM",
+            "confidence_score": 80,
+            "entry_price_low": None,
+            "entry_price_high": None,
+            "target_profit_price": None,
+            "exit_price_low": 1680.0,
+            "exit_price_high": 1700.0,
+            "stop_loss_price": 1640.0,
+            "recommended_position_pct": 0.0,
+            "position_sizing_rationale": "存量持仓已破位，逢反抽1680-1700元坚决减持止损",
+            "executive_summary": "裁定 REDUCE 评级，现有持仓逢反抽减持止损。",
+        }
+    )
 
-    judge = JudgementJudge(client=mock_client)
+    judge = JudgementJudge(model=mock_model)
     decision = judge.judge(
         stock_code="600519",
         bundle=mock_bundle,
@@ -372,3 +334,39 @@ def test_judge_holding_reduce(mock_bundle):
     assert decision.rating == RatingAction.REDUCE
     assert decision.exit_price_low == 1680.0
     assert decision.exit_price_high == 1700.0
+
+
+def test_decision_buy_price_order_guard():
+    with pytest.raises(ValueError, match="止损价 < 建仓下沿 <= 建仓上沿 < 目标价"):
+        FinalArbitrationDecision(
+            stock_code="600519",
+            current_price=1680.0,
+            rating=RatingAction.BUY,
+            entry_price_low=1660.0,
+            entry_price_high=1675.0,
+            target_profit_price=1750.0,
+            stop_loss_price=1670.0,
+            recommended_position_pct=15.0,
+            executive_summary="价格区间倒挂校验",
+        )
+
+
+def test_decision_entry_tranches_weighted_risk_reward():
+    decision = FinalArbitrationDecision(
+        stock_code="600519",
+        current_price=100.0,
+        rating=RatingAction.BUY,
+        entry_price_low=96.0,
+        entry_price_high=100.0,
+        entry_tranches=[
+            {"price": 100.0, "weight": 1.0},
+            {"price": 96.0, "weight": 3.0},
+        ],
+        target_profit_price=117.0,
+        stop_loss_price=92.0,
+        recommended_position_pct=20.0,
+        executive_summary="分批建仓测试",
+    )
+    assert decision.entry_reference_basis == "分批比例加权均价"
+    assert decision.entry_reference_price == 97.0
+    assert decision.risk_reward_ratio == 4.0

@@ -5,12 +5,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fin_arbiter.analysts.team import (
-    AnalystReportsBundle,
-    AnalystTeam,
-    run_analysts_async,
-    run_analysts_parallel,
-)
 from fin_arbiter.core.schema import (
     DebateMemo,
     FundamentalFact,
@@ -22,7 +16,11 @@ from fin_arbiter.core.schema import (
     TechnicalFact,
     TechnicalInterpretation,
 )
-from fin_arbiter.debate.arena import DebateArena
+from fin_arbiter.research.analysts.team import (
+    AnalystReportsBundle,
+    AnalystTeam,
+)
+from fin_arbiter.research.debate.arena import DebateArena
 
 
 @pytest.fixture
@@ -257,8 +255,8 @@ def test_debate_arena_accepts_bundle(mock_facts_and_reports):
         stock_code="300750",
         bullish_arguments=["基本面稳固"],
         bearish_arguments=["短期破位风险"],
-        consensus_points=["龙头地位毋庸置疑"],
-        disputed_foci=["下行空间是否见底"],
+        consensus_strengths=["龙头地位毋庸置疑"],
+        key_disagreements=["下行空间是否见底"],
         dominant_side="BEAR_DOMINANT",
         debate_verdict="空方质询占优，短线防守优先",
     )

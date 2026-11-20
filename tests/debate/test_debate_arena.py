@@ -3,8 +3,9 @@
 验证事实整合、两轮多空分析流程与 DebateMemo 结构化输出。
 """
 
-import json
 from unittest.mock import MagicMock
+
+from langchain_core.messages import AIMessage
 
 from fin_arbiter.core.schema import (
     DebateMemo,
@@ -15,7 +16,7 @@ from fin_arbiter.core.schema import (
     StockHoldingContext,
     TechnicalInterpretation,
 )
-from fin_arbiter.debate.arena import DebateArena, format_facts_summary, run_debate
+from fin_arbiter.research.debate.arena import DebateArena, format_facts_summary
 
 
 def test_format_facts_summary_with_models() -> None:
@@ -112,34 +113,25 @@ def test_debate_arena_mock_flow() -> None:
         "debate_verdict": "多方在低估值与资金托底上论据更充分，空方提示了房地产敞口风险但已有充分计提，综合判定多方占优。",
     }
 
-    mock_client = MagicMock()
+    mock_model = MagicMock()
+    r1_bull = AIMessage(content="【多方立论】银行估值历史底部，PB 仅 0.5 倍，主力资金持续净买入。")
+    r1_bear = AIMessage(content="【空方质询】房地产敞口不良尚未完全出清，息差收窄趋势未逆转。")
+    r2_bull = AIMessage(content="【多方答辩】拨备充足已完全吸收不良冲击，证伪条件为破 60 日均线。")
+    r2_bear = AIMessage(content="【空方施压】若经济复苏不及预期，下行仍有 15% 估值下探空间。")
 
-    # 模拟 4 次 chat_completion 响应（Round1 Bull, Round1 Bear, Round2 Bull, Round2 Bear）
-    # 模拟 1 次 generate_structured_output 响应（提炼 DebateMemo）
-    r1_bull_choice = MagicMock()
-    r1_bull_choice.message.content = "【多方立论】银行估值历史底部，PB 仅 0.5 倍，主力资金持续净买入。"
+    mock_model.invoke.side_effect = [r1_bull, r1_bear, r2_bull, r2_bear]
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[{"name": "DebateMemo", "args": mock_memo_dict, "id": "call_memo", "type": "tool_call"}],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
 
-    r1_bear_choice = MagicMock()
-    r1_bear_choice.message.content = "【空方质询】房地产敞口不良尚未完全出清，息差收窄趋势未逆转。"
-
-    r2_bull_choice = MagicMock()
-    r2_bull_choice.message.content = "【多方答辩】拨备充足已完全吸收不良冲击，证伪条件为破 60 日均线。"
-
-    r2_bear_choice = MagicMock()
-    r2_bear_choice.message.content = "【空方施压】若经济复苏不及预期，下行仍有 15% 估值下探空间。"
-
-    memo_choice = MagicMock()
-    memo_choice.message.content = json.dumps(mock_memo_dict, ensure_ascii=False)
-
-    mock_client.chat.completions.create.side_effect = [
-        MagicMock(choices=[r1_bull_choice]),
-        MagicMock(choices=[r1_bear_choice]),
-        MagicMock(choices=[r2_bull_choice]),
-        MagicMock(choices=[r2_bear_choice]),
-        MagicMock(choices=[memo_choice]),
-    ]
-
-    arena = DebateArena(client=mock_client, model_name="mock-model")
+    arena = DebateArena(model=mock_model, model_name="mock-model")
 
     record = arena.conduct_debate(
         stock_code="000001",
@@ -164,23 +156,3 @@ def test_debate_arena_mock_flow() -> None:
     assert len(record.memo.bullish_arguments) == 2
     assert len(record.memo.bearish_arguments) == 2
     assert len(record.memo.invalidation_triggers) == 2
-
-    # 验证 run_debate 便捷包装函数调用
-    mock_client.chat.completions.create.side_effect = [
-        MagicMock(choices=[r1_bull_choice]),
-        MagicMock(choices=[r1_bear_choice]),
-        MagicMock(choices=[r2_bull_choice]),
-        MagicMock(choices=[r2_bear_choice]),
-        MagicMock(choices=[memo_choice]),
-    ]
-    convenience_record = run_debate(
-        stock_code="000001",
-        technical_report="技术面研报",
-        fundamental_report="基本面研报",
-        sentiment_report="资金面研报",
-        news_report="消息面研报",
-        client=mock_client,
-        model_name="mock-model",
-    )
-    assert convenience_record.stock_code == "000001"
-    assert convenience_record.memo.dominant_side == "BULL_DOMINANT"

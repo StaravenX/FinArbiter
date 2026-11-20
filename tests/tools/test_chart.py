@@ -3,7 +3,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from fin_arbiter.tools.chart import generate_candlestick_chart
+from fin_arbiter.research.data.chart import generate_candlestick_chart
 
 
 def _make_mock_kline(num_days: int = 40) -> pd.DataFrame:

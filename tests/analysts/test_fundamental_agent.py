@@ -3,9 +3,10 @@
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
 
-from fin_arbiter.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.core.schema import FundamentalFact, FundamentalInterpretation
+from fin_arbiter.research.analysts.fundamental import FundamentalAnalystAgent
 
 
 @pytest.fixture
@@ -44,32 +45,40 @@ def sample_fundamental_fact() -> FundamentalFact:
 
 
 def test_fundamental_agent_reason_mock(sample_fundamental_fact):
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="""
-```json
-{
-    "stock_code": "600519 贵州茅台",
-    "report_period": "2026-06-30",
-    "valuation_assessment": "PE(TTM)为21.5倍，处于近5年18.5%历史估值分位数，安全边际较为充足。",
-    "profitability_analysis": "ROE高达32.5%，销售毛利率91.8%，杜邦分析显示主要由极高产品溢价与净利率驱动。",
-    "growth_and_cash_flow": "营收与扣非净利保持约11%稳健增长，净现比1.15表明盈利全部转化为真实经营现金流。",
-    "solvency_and_debt": "资产负债率仅15.2%，流动比率4.2，无有息负债，偿债风险极低。",
-    "fundamental_strengths": ["高ROE与90%+毛利率构建坚固护城河", "净现比1.15现金流极其充沛", "历史估值处于20%以下相对低位"],
-    "fundamental_risks": ["高端白酒商务消费场景增速有所放缓", "存货周转天数较长"],
-    "summary": "标的企业质地极其优异，资产负债表与现金流高度健康，估值具备较高性价比。"
-}
-```
-"""
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "FundamentalInterpretation",
+                    "args": {
+                        "stock_code": "600519 贵州茅台",
+                        "report_period": "2026-06-30",
+                        "valuation_assessment": "PE(TTM)为21.5倍，处于近5年18.5%历史估值分位数，安全边际较为充足。",
+                        "profitability_analysis": "ROE高达32.5%，销售毛利率91.8%，杜邦分析显示主要由极高产品溢价与净利率驱动。",
+                        "growth_and_cash_flow": "营收与扣非净利保持约11%稳健增长，净现比1.15表明盈利全部转化为真实经营现金流。",
+                        "solvency_and_debt": "资产负债率仅15.2%，流动比率4.2，无有息负债，偿债风险极低。",
+                        "fundamental_strengths": [
+                            "高ROE与90%+毛利率构建坚固护城河",
+                            "净现比1.15现金流极其充沛",
+                            "历史估值处于20%以下相对低位",
+                        ],
+                        "fundamental_risks": ["高端白酒商务消费场景增速有所放缓", "存货周转天数较长"],
+                        "summary": "标的企业质地极其优异，资产负债表与现金流高度健康，估值具备较高性价比。",
+                    },
+                    "id": "call_fund",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
 
-    agent = FundamentalAnalystAgent(client=mock_client)
+    agent = FundamentalAnalystAgent(model=mock_model)
     report = agent.reason(sample_fundamental_fact)
 
     assert isinstance(report, FundamentalInterpretation)
@@ -78,22 +87,3 @@ def test_fundamental_agent_reason_mock(sample_fundamental_fact):
     assert len(report.fundamental_strengths) == 3
     assert len(report.fundamental_risks) == 2
     assert not hasattr(report, "trading_action")
-
-
-def test_fundamental_agent_consult_mock(sample_fundamental_fact):
-    mock_client = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.choices = [
-        MagicMock(
-            message=MagicMock(
-                content="茅台当前净现比为 1.15，经营现金流净额 450 亿元，回款状况优异，不存在虚假应收账款风险。"
-            )
-        )
-    ]
-    mock_client.chat.completions.create.return_value = mock_resp
-
-    agent = FundamentalAnalystAgent(client=mock_client)
-    ans = agent.consult(sample_fundamental_fact, "茅台现金流质量怎么样？净现比正常吗？")
-
-    assert "1.15" in ans
-    assert "现金流" in ans

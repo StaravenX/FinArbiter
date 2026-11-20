@@ -11,12 +11,12 @@ from fastapi.responses import StreamingResponse
 
 from fin_arbiter.api.dto.arbitrate import ArbitrateRequest
 from fin_arbiter.api.dto.base import ApiResponse
-from fin_arbiter.arbiter import FinArbiter
 from fin_arbiter.core.schema import (
     ArbitrateStreamEvent,
     ArbitrationResult,
     StockHoldingContext,
 )
+from fin_arbiter.research.workflow import FinArbiter
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,8 @@ async def arbitrate_stock_sync(
 
 
 async def _sse_stream_adapter(
-    event_generator: AsyncGenerator[ArbitrateStreamEvent, None],
-) -> AsyncGenerator[str, None]:
+    event_generator: AsyncGenerator[ArbitrateStreamEvent],
+) -> AsyncGenerator[str]:
     """将领域层流式事件帧转换为符合 SSE 协议的纯文本数据包。"""
     try:
         async for event in event_generator:

@@ -5,9 +5,8 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from fin_arbiter.tools.market_data import (
+from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
-    fetch_intraday_kline,
     normalize_stock_code,
     to_market_symbol,
 )
@@ -75,52 +74,3 @@ def test_fetch_daily_kline_live(sample_stock_code):
     assert df.iloc[-1]["close"] > 0
     assert "pct_change" in df.columns
     assert "turnover_rate" in df.columns
-
-
-def test_fetch_intraday_kline_mock():
-    with pytest.raises(ValueError, match="不支持的周期"):
-        fetch_intraday_kline("600519", period="10")
-
-    mock_raw = pd.DataFrame(
-        {
-            "day": [
-                "2026-10-13 14:59:00",
-                "2026-10-13 15:00:00",
-                "2026-10-14 09:31:00",
-                "2026-10-14 09:32:00",
-            ],
-            "open": ["10.0", "10.2", "10.1", "10.3"],
-            "high": ["10.3", "10.4", "10.4", "10.5"],
-            "low": ["9.9", "10.1", "10.0", "10.2"],
-            "close": ["10.2", "10.3", "10.2", "10.4"],
-            "volume": ["1000", "2000", "1000", "1000"],
-            "amount": ["10200", "20600", "10200", "10400"],
-        }
-    )
-
-    with patch("akshare.stock_zh_a_minute", return_value=mock_raw):
-        df = fetch_intraday_kline("600519", period="1", days=1)
-
-    assert len(df) == 2
-    assert list(df.columns) == [
-        "datetime",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "amount",
-        "vwap",
-    ]
-    # 第一分钟 vwap: 10200 / 1000 = 10.20
-    assert df.iloc[0]["vwap"] == 10.20
-    # 第二分钟 vwap: (10200 + 10400) / (1000 + 1000) = 10.30
-    assert df.iloc[1]["vwap"] == 10.30
-
-
-def test_fetch_intraday_kline_live(sample_stock_code):
-    df = fetch_intraday_kline(sample_stock_code, period="1", days=1)
-    assert not df.empty
-    assert "vwap" in df.columns
-    assert df.iloc[-1]["close"] > 0
-    assert df.iloc[-1]["vwap"] > 0

@@ -1,83 +1,171 @@
-"""LLM 模块 JSON 解析与截断修复能力测试。"""
+"""LLM 统一模型配置与结构化生成测试。"""
 
-from fin_arbiter.core.llm import _safe_parse_json, extract_json_block, repair_json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_openai import ChatOpenAI
 
-def test_extract_json_block():
-    """测试不同包装形式下的 JSON 代码块提取。"""
-    md_text = "```json\n{\"stock_code\": \"600036\"}\n```"
-    assert extract_json_block(md_text) == '{"stock_code": "600036"}'
-
-    surrounding_text = "分析如下：\n{\"stock_code\": \"600036\"}\n请查收。"
-    assert extract_json_block(surrounding_text) == '{"stock_code": "600036"}'
-
-
-def test_repair_json_truncated():
-    """测试对截断与语法未闭合的 JSON 进行自愈修复。"""
-    # 截断在字符串中
-    truncated_in_str = '{"stock_code": "600036", "bullish_arguments": ["论据A", "论据B'
-    fixed = repair_json(truncated_in_str)
-    parsed = _safe_parse_json(fixed)
-    assert parsed is not None
-    assert parsed["stock_code"] == "600036"
-    assert len(parsed["bullish_arguments"]) == 2
-
-    # 包含尾随逗号与悬空冒号
-    truncated_dangling = '{"stock_code": "600036", "score": 90, "note": '
-    fixed_dangling = repair_json(truncated_dangling)
-    parsed_dangling = _safe_parse_json(fixed_dangling)
-    assert parsed_dangling is not None
-    assert parsed_dangling["stock_code"] == "600036"
-    assert parsed_dangling["score"] == 90
+from fin_arbiter.core.llm import (
+    DEFAULT_LLM_TIMEOUT,
+    chat_completion,
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.research.debate.schema import DebateMemo
+from fin_arbiter.research.judgement.schema import FinalArbitrationDecision
 
 
-def test_safe_parse_json():
-    """测试统一安全解析函数。"""
-    valid = '{"a": 1, "b": [2, 3]}'
-    assert _safe_parse_json(valid) == {"a": 1, "b": [2, 3]}
+def test_get_chat_model_uses_centralized_settings(monkeypatch):
+    """验证集中模型构造使用配置中的凭证、Base URL 与统一超时。"""
+    from fin_arbiter.core import llm as llm_module
 
-    invalid = "This is not json at all."
-    assert _safe_parse_json(invalid) is None
+    monkeypatch.setattr(llm_module.settings, "openai_api_key", "test-api-key")
+    monkeypatch.setattr(llm_module.settings, "openai_api_base", "https://example.com/v1")
+    monkeypatch.setattr(llm_module.settings, "quick_model", "test-quick-model")
+
+    model = get_chat_model()
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "test-quick-model"
+    assert model.request_timeout == DEFAULT_LLM_TIMEOUT
 
 
 def test_generate_structured_output_retry_on_validation_error():
-    """测试首次输出截断缺失字段时，能够触发二次重试并成功反序列化。"""
-    from unittest.mock import MagicMock
+    """验证结构化校验失败时触发一次重试并透传 validation_context。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.side_effect = [
+        {
+            "raw": AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "FinalArbitrationDecision",
+                        "args": {
+                            "stock_code": "999999",
+                            "current_price": -10,
+                            "rating": "WATCH",
+                            "recommended_position_pct": 25.0,
+                            "executive_summary": "观望",
+                        },
+                        "id": "call_bad",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+        {
+            "raw": AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "FinalArbitrationDecision",
+                        "args": {
+                            "stock_code": "999999",
+                            "current_price": -10,
+                            "rating": "WATCH",
+                            "recommended_position_pct": 0.0,
+                            "executive_summary": "等待确认",
+                        },
+                        "id": "call_good",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+    ]
+    mock_model.with_structured_output.return_value = structured
 
-    from fin_arbiter.core.llm import generate_structured_output
-    from fin_arbiter.debate.schema import DebateMemo
+    decision = generate_structured_output(
+        system_prompt="sys",
+        user_prompt="【标的代码】: 600036",
+        response_model=FinalArbitrationDecision,
+        model=mock_model,
+        validation_context={"stock_code": "600036", "current_price": 40.0, "is_holding": False},
+    )
 
-    mock_client = MagicMock()
-    # 第一次输出被截断，只包含 stock_code 和 bullish_arguments
-    first_resp = MagicMock(
-        choices=[
-            MagicMock(
-                message=MagicMock(
-                    content='{"stock_code": "600036", "bullish_arguments": ["论据A", "论据B'
-                )
-            )
-        ]
+    mock_model.with_structured_output.assert_called_once_with(
+        FinalArbitrationDecision,
+        method="function_calling",
+        include_raw=True,
     )
-    # 第二次重试输出完整结构
-    second_resp = MagicMock(
-        choices=[
-            MagicMock(
-                message=MagicMock(
-                    content='{"stock_code": "600036", "bullish_arguments": ["论据A"], "bearish_arguments": ["风险A"], "dominant_side": "BULL_DOMINANT", "debate_verdict": "多方占优"}'
-                )
-            )
-        ]
-    )
-    mock_client.chat.completions.create.side_effect = [first_resp, second_resp]
+    assert structured.invoke.call_count == 2
+    assert decision.stock_code == "600036"
+    assert decision.current_price == 40.0
+    assert decision.recommended_position_pct == 0.0
+
+
+def test_generate_structured_output_fills_defaults_for_missing_fields():
+    """验证缺失 stock_code 或 summary 字段时能够自动补齐兜底值。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "DebateMemo",
+                    "args": {
+                        "bullish_arguments": ["现金流稳健"],
+                        "bearish_arguments": ["估值波动风险"],
+                        "dominant_side": "BULL_DOMINANT",
+                        "debate_verdict": "多方在估值安全边际上占优。",
+                    },
+                    "id": "call_memo",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
 
     memo = generate_structured_output(
         system_prompt="sys",
         user_prompt="【标的代码】: 600036",
         response_model=DebateMemo,
-        model_name="mock-model",
-        client=mock_client,
+        model=mock_model,
     )
+
     assert memo.stock_code == "600036"
     assert memo.dominant_side == "BULL_DOMINANT"
-    assert mock_client.chat.completions.create.call_count == 2
 
+
+def test_generate_structured_output_raises_after_two_failures():
+    """验证连续两次校验失败后抛出 ValueError。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(content="invalid"),
+        "parsed": None,
+        "parsing_error": ValueError("schema mismatch"),
+    }
+    mock_model.with_structured_output.return_value = structured
+
+    with pytest.raises(ValueError, match="LLM 结构化输出经过重试后仍无法通过校验"):
+        generate_structured_output(
+            system_prompt="sys",
+            user_prompt="prompt",
+            response_model=DebateMemo,
+            model=mock_model,
+        )
+    assert structured.invoke.call_count == 2
+
+
+def test_chat_completion_retries_on_empty_content():
+    """验证文本生成返回空串时自动重试一次。"""
+    mock_model = MagicMock()
+    mock_model.invoke.side_effect = [
+        SimpleNamespace(content=""),
+        SimpleNamespace(content="分析文本结果"),
+    ]
+
+    result = chat_completion("sys", "usr", model=mock_model)
+    assert result == "分析文本结果"
+    assert mock_model.invoke.call_count == 2

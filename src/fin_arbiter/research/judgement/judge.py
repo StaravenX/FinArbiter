@@ -1,54 +1,50 @@
 """综合评估人员与风控智能体模块。
 
 整合四大分析师客观研报底稿、多空分析辩论备忘录以及账户持仓上下文，
-执行风控一票否决与投资评级评估结果，输出量化交易计划与结构化最终投资决议。
+执行投资与风控综合评级评估，输出量化交易计划与结构化最终投资决议。
 """
 
 from typing import Any
 
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
 from fin_arbiter.core.config import settings
-from fin_arbiter.core.llm import generate_structured_output, get_llm_client
-from fin_arbiter.analysts.schema import (
+from fin_arbiter.core.llm import (
+    generate_structured_output,
+    get_chat_model,
+)
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.research.analysts.schema import (
     AnalystReportsBundle,
     FundamentalInterpretation,
     NewsInterpretation,
     SentimentInterpretation,
     TechnicalInterpretation,
 )
-from fin_arbiter.core.schema import StockHoldingContext
-from fin_arbiter.debate.schema import DebateMemo, FullDebateRecord
-from fin_arbiter.judgement.schema import FinalArbitrationDecision
-from fin_arbiter.debate.arena import format_facts_summary
+from fin_arbiter.research.debate.arena import format_facts_summary
+from fin_arbiter.research.debate.schema import DebateMemo, FullDebateRecord
+from fin_arbiter.research.judgement.schema import FinalArbitrationDecision
 
-JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究投资研究与风险评估人员。
-你的职责是全面审视四大分析师客观研报底稿、多空分析辩论备忘录以及账户持仓上下文，
-遵循最高标准风控原则与多目标效用函数，做出最终具备可执行力、量化交易计划的投资评估结果（FinalArbitrationDecision）。
+JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究与风险评估人员。
+你的职责是全面审视四大分析师客观研报底稿、多空博弈备忘录以及账户持仓上下文，
+权衡机会成本与下行风险，做出具备执行力与量化计划的最终投资评估决议（FinalArbitrationDecision）。
 
-【评估与风险控制要求】
-1. 风控一票否决权（Veto Gate）：
-   - 优先审查标的是否触发毁灭性风险：财务造假/重大非标审计警示、监管立案调查/退市风险、极端流动性枯竭或不可逆政策黑天鹅。
-   - 一旦触发一票否决：强制设置 is_vetoed=True，评级必须为 HIGH_RISK_AVOID，recommended_position_pct 强制归零，清空建仓价格区间。
+【评估与决策原则】
+1. 决策定位与权衡框架：
+   - 核心决策是对比“在当前价格买入执行”与“等待观望”，权衡机会成本与下行风险。
+   - BUY 评级代表当前时点执行买入动作；需结合现价、证据与等待成本判断。
 2. 投资评级准则（区分空仓与持仓场景）：
-   - 空仓标的（is_holding=False）：
-     * 若空方占优（dominant_side=BEAR_DOMINANT）或盈亏比不佳：评级为 WATCH 或 HIGH_RISK_AVOID，仓位为 0%；
-     * 若多方占优（dominant_side=BULL_DOMINANT）且赔率结构健康：评级为 BUY（稳健买入）或 STRONG_BUY（强烈买入），给出精确建仓区间与仓位；
-     * 若势均力敌（dominant_side=BALANCED）：通常裁定为 WATCH，保持观察。
-   - 存量持仓标的（is_holding=True）：
-     * 若空方占优、主跌破位或亏损扩大：评级为 REDUCE（减持/止损）；
-     * 若多方占优且趋势健康：评级为 HOLD（持股观望），动态上移防守止损线锁定利润。
+   - 空仓标的（is_holding=False）：可选 STRONG_BUY、BUY、WATCH、HIGH_RISK_AVOID。
+     * 下行风险突出、证据不足或等待更优时，裁定 WATCH（空仓观望）；
+     * 存在重大财务造假、监管立案或极端流动性枯竭等毁灭性风险时，裁定 HIGH_RISK_AVOID。
+   - 存量持仓标的（is_holding=True）：可选 HOLD、REDUCE、BUY、STRONG_BUY、HIGH_RISK_AVOID。
+     * 逻辑未破坏且走势健康时裁定 HOLD；逻辑破坏或破位下行时裁定 REDUCE 并给出退出区间。
 3. 交易计划与风控价格量化准则：
-   - 最新价格（current_price）：必须准确提取自底稿中的现价。
-   - 建仓区间（entry_price_low / entry_price_high）：仅在 BUY / STRONG_BUY 时提供，通常在当前支撑位附近或微幅回踩位（low <= high）。
-   - 止损防守价（stop_loss_price）：结合关键支撑（key_supports）、破位线（breakdown_level）与 ATR 波动率确定。
-   - 目标止盈价（target_profit_price）：结合上方阻力（key_resistances）与估值修复目标测算。
-   - 预期盈亏比（risk_reward_ratio）：严格按照 (目标止盈价 - 建仓均价) / (建仓均价 - 止损价) 计算；盈亏比通常需大于 1.5 方支持建仓。
-   - 建议仓位（recommended_position_pct）：
-     * STRONG_BUY: 20%~30%
-     * BUY: 10%~20%
-     * WATCH / HIGH_RISK_AVOID: 0.0%
-4. 语言风格：权威、审慎、客观严谨，表达清晰，突出结论与依据。
+   - 现价（current_price）必须准确提取自底稿；
+   - 买入评级（BUY / STRONG_BUY）必须满足：stop_loss_price < entry_price_low <= entry_price_high < target_profit_price，且 recommended_position_pct > 0；
+   - 观望或规避评级（WATCH / HIGH_RISK_AVOID）：recommended_position_pct 强制为 0.0，建仓区间为空，在 review_conditions 列出重新评估条件。
+4. 表达要求：保持简明平实的中文，依据输入数据推演，不编造缺失指标。
 """
 
 
@@ -57,11 +53,14 @@ class JudgementJudge:
 
     def __init__(
         self,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
     ) -> None:
-        self.client = client or get_llm_client()
-        self.model_name = model_name or settings.quick_model
+        self.model = model or get_chat_model(
+            model_name=model_name or settings.deep_model,
+            temperature=0.1,
+            max_tokens=4096,
+        )
 
     def judge(
         self,
@@ -94,7 +93,6 @@ class JudgementJudge:
             raise ValueError("必须提供辩论备忘录 DebateMemo 或辩论实录 FullDebateRecord")
 
         holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
-
         facts_summary = format_facts_summary(
             technical=technical_report,  # type: ignore[arg-type]
             fundamental=fundamental_report,  # type: ignore[arg-type]
@@ -105,35 +103,32 @@ class JudgementJudge:
 
         memo_str = self._format_memo(debate_memo)
         price_hint = f"当前基准价格: {current_price} 元\n" if current_price is not None else ""
-
         user_prompt = (
             f"【标的代码】: {stock_code}\n"
             f"{price_hint}\n"
             f"【四大分析师客观研报底稿】:\n{facts_summary}\n\n"
             f"【多空分析辩论备忘录】:\n{memo_str}\n\n"
-            "【评估结论任务】:\n"
-            "请依据上述客观事实与多空博弈备忘录，给出综合评估：\n"
-            "1. 审查是否触发风控一票否决；\n"
-            "2. 结合持仓上下文判定最终投资评级与建议持仓周期；\n"
-            "3. 制定精细的交易价格区间、止损价（结合支撑位与ATR）、目标价与预期盈亏比；\n"
-            "4. 裁定建议配置仓位百分比并阐明理由，输出综合评估摘要。"
+            "【评估决议任务】:\n"
+            "请依据客观事实研报底稿与多空博弈备忘录，做出最终投资决议：\n"
+            "1. 结合持仓上下文判定投资评级与建议持仓周期；\n"
+            "2. 基于底稿关键支撑、阻力与波动率制定量化交易价格；买入评级须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价；\n"
+            "3. 确定建议仓位百分比并阐明理由；WATCH 与 HIGH_RISK_AVOID 仓位为 0 且不设建仓区间。"
         )
 
-        decision = generate_structured_output(
+        validation_context: dict[str, Any] = {
+            "stock_code": stock_code,
+            "is_holding": holding_ctx.is_holding,
+        }
+        if current_price is not None:
+            validation_context["current_price"] = current_price
+
+        return generate_structured_output(
             system_prompt=JUDGEMENT_JUDGE_SYSTEM,
             user_prompt=user_prompt,
             response_model=FinalArbitrationDecision,
-            model_name=self.model_name,
-            client=self.client,
+            model=self.model,
+            validation_context=validation_context,
         )
-
-        # 兜底确保 stock_code 与 current_price 一致
-        if current_price is not None and decision.current_price <= 0:
-            decision.current_price = current_price
-        if not decision.stock_code:
-            decision.stock_code = stock_code
-
-        return decision
 
     @staticmethod
     def _format_memo(memo: DebateMemo | dict[str, Any] | str) -> str:
@@ -154,31 +149,11 @@ class JudgementJudge:
                 f"- 胜负判定主导方: {memo.dominant_side}\n"
                 f"- 多方核心论据:\n{bull_args}\n"
                 f"- 空方主要风险:\n{bear_args}\n"
+                f"- 支持因素证据: {[e.model_dump() for e in memo.supporting_evidence]}\n"
+                f"- 风险证据: {[e.model_dump() for e in memo.risk_evidence]}\n"
                 f"- 多空共识点:\n{consensus}\n"
                 f"- 核心分歧焦点:\n{disputes}"
                 f"{triggers_str}\n"
                 f"- 观点总结: {memo.debate_verdict}"
             )
         return str(memo)
-
-
-def judge_investment_decision(
-    stock_code: str,
-    bundle: AnalystReportsBundle | None = None,
-    debate_record: FullDebateRecord | None = None,
-    debate_memo: DebateMemo | None = None,
-    holding_context: StockHoldingContext | None = None,
-    client: OpenAI | None = None,
-    model_name: str | None = None,
-    current_price: float | None = None,
-) -> FinalArbitrationDecision:
-    """投资评估结果便捷函数。"""
-    judge = JudgementJudge(client=client, model_name=model_name)
-    return judge.judge(
-        stock_code=stock_code,
-        bundle=bundle,
-        debate_record=debate_record,
-        debate_memo=debate_memo,
-        holding_context=holding_context,
-        current_price=current_price,
-    )

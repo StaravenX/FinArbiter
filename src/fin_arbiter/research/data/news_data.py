@@ -7,8 +7,8 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 
-from fin_arbiter.analysts.schema import NewsFact
-from fin_arbiter.tools.market_data import normalize_stock_code
+from fin_arbiter.research.analysts.schema import NewsFact
+from fin_arbiter.research.data.market_data import normalize_stock_code
 
 logger = logging.getLogger(__name__)
 

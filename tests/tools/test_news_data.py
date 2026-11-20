@@ -3,7 +3,7 @@
 import pandas as pd
 
 from fin_arbiter.core.schema import NewsFact
-from fin_arbiter.tools.news_data import fetch_news_fact
+from fin_arbiter.research.data.news_data import fetch_news_fact
 
 
 def _make_mock_positive_news_df() -> pd.DataFrame:

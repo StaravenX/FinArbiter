@@ -7,8 +7,8 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from fin_arbiter.analysts.schema import SentimentFact
-from fin_arbiter.tools.market_data import normalize_stock_code, to_market_symbol
+from fin_arbiter.research.analysts.schema import SentimentFact
+from fin_arbiter.research.data.market_data import normalize_stock_code, to_market_symbol
 
 logger = logging.getLogger(__name__)
 

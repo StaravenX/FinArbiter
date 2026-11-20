@@ -91,14 +91,6 @@ class TechnicalFact(BaseModel):
     recent_20d_high: float | None = Field(default=None, description="近20日最高价")
     atr_14_pct: float | None = Field(default=None, description="14日ATR占现价百分比(%)")
 
-    @property
-    def support_price(self) -> float | None:
-        return self.recent_20d_low
-
-    @property
-    def resistance_price(self) -> float | None:
-        return self.recent_20d_high
-
     chart_path: str | None = Field(default=None, description="K线图本地路径")
     summary: str = Field(description="客观量化技术形态总结")
 

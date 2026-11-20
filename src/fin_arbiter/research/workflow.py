@@ -1,28 +1,26 @@
 """投资研究总综合评估引擎模块。
 
-统筹四维分析师并发初审、多空分析与综合评估，
-形成完整研究流程，输出结构化综合评估结果 ArbitrationResult。
+统筹四维分析师并发初审、多空分析与综合评估，输出结构化综合评估结果 ArbitrationResult。
 """
 
 import asyncio
 import time
-
 from collections.abc import AsyncGenerator
-from datetime import datetime
 
-from openai import OpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
-from fin_arbiter.analysts.team import AnalystTeam
 from fin_arbiter.core.config import settings
-from fin_arbiter.analysts.schema import AnalystReportsBundle
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
-from fin_arbiter.debate.schema import FullDebateRecord
-from fin_arbiter.judgement.schema import (
+from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.analysts.team import AnalystTeam
+from fin_arbiter.research.debate.arena import DebateArena
+from fin_arbiter.research.debate.schema import FullDebateRecord
+from fin_arbiter.research.judgement.judge import JudgementJudge
+from fin_arbiter.research.judgement.schema import (
     ArbitrationResult,
     FinalArbitrationDecision,
 )
-from fin_arbiter.debate.arena import DebateArena
-from fin_arbiter.judgement.judge import JudgementJudge
 
 
 class FinArbiter:
@@ -33,24 +31,24 @@ class FinArbiter:
         analyst_team: AnalystTeam | None = None,
         debate_arena: DebateArena | None = None,
         judge: JudgementJudge | None = None,
-        client: OpenAI | None = None,
+        model: BaseChatModel | ChatOpenAI | None = None,
         deep_model: str | None = None,
         quick_model: str | None = None,
     ) -> None:
-        self.client = client
+        self.model = model
         self.deep_model = deep_model or settings.deep_model
         self.quick_model = quick_model or settings.quick_model
 
         self.analyst_team = analyst_team or AnalystTeam(
-            client=self.client,
+            model=self.model,
             model_name=self.quick_model,
         )
         self.debate_arena = debate_arena or DebateArena(
-            client=self.client,
+            model=self.model,
             model_name=self.deep_model,
         )
         self.judge = judge or JudgementJudge(
-            client=self.client,
+            model=self.model,
             model_name=self.quick_model,
         )
 
@@ -65,7 +63,6 @@ class FinArbiter:
         stage_elapsed: dict[str, float] = {}
         holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
 
-        # 阶段一：四大分析师异步初审
         t0 = time.perf_counter()
         tech_kwargs = {"include_chart": include_chart} if include_chart else None
         bundle: AnalystReportsBundle = await self.analyst_team.run_async(
@@ -74,7 +71,6 @@ class FinArbiter:
         )
         stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
 
-        # 阶段二与阶段三在线程池中运行同步 LLM 流程
         t1 = time.perf_counter()
         loop = asyncio.get_running_loop()
         debate_record: FullDebateRecord = await loop.run_in_executor(
@@ -100,8 +96,6 @@ class FinArbiter:
         )
         stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
 
-        total_elapsed = round(time.perf_counter() - start_all, 2)
-
         return ArbitrationResult(
             stock_code=stock_code,
             bundle=bundle,
@@ -109,7 +103,7 @@ class FinArbiter:
             decision=decision,
             holding_context=holding_ctx,
             stage_elapsed=stage_elapsed,
-            total_elapsed=total_elapsed,
+            total_elapsed=round(time.perf_counter() - start_all, 2),
         )
 
     async def stream_arbitrate(
@@ -117,8 +111,8 @@ class FinArbiter:
         stock_code: str,
         holding_context: StockHoldingContext | None = None,
         include_chart: bool = False,
-    ) -> AsyncGenerator[ArbitrateStreamEvent, None]:
-        """执行流式综合评估推演生成器，按阶段发射各审级事件帧。"""
+    ) -> AsyncGenerator[ArbitrateStreamEvent]:
+        """执行流式综合评估推演生成器，按阶段发射事件帧。"""
         start_all = time.perf_counter()
         stage_elapsed: dict[str, float] = {}
         holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
@@ -186,7 +180,7 @@ class FinArbiter:
         yield ArbitrateStreamEvent(
             event="judgement_ready",
             stage="风险评估",
-            message="首席综合评估人员审阅全案卷宗，执行买方风控一票否决门校验与量化价格区间测算...",
+            message="综合评估人员审阅全案底稿，执行风控校验与量化价格测算...",
         )
 
         t2 = time.perf_counter()
@@ -210,34 +204,14 @@ class FinArbiter:
             message=f"评估完成：评级为 {decision.rating.value}，建议仓位 {decision.recommended_position_pct}%，总耗时 {total_elapsed} 秒",
             data={
                 "rating": decision.rating.value,
-                "is_vetoed": decision.is_vetoed,
-                "veto_reason": decision.veto_reason,
                 "recommended_position_pct": decision.recommended_position_pct,
                 "entry_price_low": decision.entry_price_low,
                 "entry_price_high": decision.entry_price_high,
+                "target_profit_price": decision.target_profit_price,
                 "stop_loss_price": decision.stop_loss_price,
+                "risk_reward_ratio": decision.risk_reward_ratio,
+                "review_conditions": decision.review_conditions,
                 "executive_summary": decision.executive_summary,
                 "total_elapsed": total_elapsed,
             },
         )
-
-
-async def arbitrate_stock(
-    stock_code: str,
-    holding_context: StockHoldingContext | None = None,
-    include_chart: bool = False,
-    client: OpenAI | None = None,
-    deep_model: str | None = None,
-    quick_model: str | None = None,
-) -> ArbitrationResult:
-    """个股投研全流程综合评估异步便捷函数。"""
-    arbiter = FinArbiter(
-        client=client,
-        deep_model=deep_model,
-        quick_model=quick_model,
-    )
-    return await arbiter.arbitrate_async(
-        stock_code=stock_code,
-        holding_context=holding_context,
-        include_chart=include_chart,
-    )

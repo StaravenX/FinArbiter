@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from fin_arbiter.arbiter import FinArbiter, arbitrate_stock
 from fin_arbiter.core.schema import (
     AnalystReportsBundle,
     ArbitrationResult,
@@ -23,6 +22,7 @@ from fin_arbiter.core.schema import (
     TechnicalFact,
     TechnicalInterpretation,
 )
+from fin_arbiter.research.workflow import FinArbiter
 
 
 @pytest.fixture
@@ -126,8 +126,6 @@ def mock_pipeline_data():
     decision = FinalArbitrationDecision(
         stock_code="600519",
         current_price=1680.0,
-        is_vetoed=False,
-        veto_reason=None,
         rating=RatingAction.BUY,
         holding_horizon="MEDIUM_TERM",
         confidence_score=85,
@@ -137,7 +135,6 @@ def mock_pipeline_data():
         exit_price_low=None,
         exit_price_high=None,
         stop_loss_price=1635.0,
-        risk_reward_ratio=2.2,
         recommended_position_pct=20.0,
         position_sizing_rationale="建仓配置20%",
         executive_summary="裁定 BUY 评级",

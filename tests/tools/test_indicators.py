@@ -5,8 +5,8 @@ import pandas as pd
 import pytest
 
 from fin_arbiter.core.schema import TechnicalFact
-from fin_arbiter.tools.indicators import calculate_technical_indicators
-from fin_arbiter.tools.market_data import fetch_daily_kline
+from fin_arbiter.research.data.indicators import calculate_technical_indicators
+from fin_arbiter.research.data.market_data import fetch_daily_kline
 
 
 def _generate_synthetic_kline(num_days: int = 70) -> pd.DataFrame:

@@ -1,0 +1,165 @@
+"""投资评估结果与风控领域模型定义。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Self
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic.json_schema import SkipJsonSchema
+
+from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.debate.schema import FullDebateRecord
+
+if TYPE_CHECKING:
+    from fin_arbiter.core.schema import StockHoldingContext
+
+
+class RatingAction(str, Enum):
+    """投资评级与交易动作枚举。"""
+
+    STRONG_BUY = "STRONG_BUY"
+    BUY = "BUY"
+    WATCH = "WATCH"
+    HOLD = "HOLD"
+    REDUCE = "REDUCE"
+    HIGH_RISK_AVOID = "HIGH_RISK_AVOID"
+
+
+class EntryTranche(BaseModel):
+    """计划建仓的参考价格与相对权重。"""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    price: float = Field(gt=0)
+    weight: float = Field(gt=0)
+
+
+class FinalArbitrationDecision(BaseModel):
+    """投资评估结果与风控计划。"""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    stock_code: str = Field(description="股票代码")
+    current_price: float = Field(gt=0, description="当前最新价")
+
+    rating: RatingAction = Field(description="最终投资评级")
+    holding_horizon: str = Field(
+        default="MEDIUM_TERM", description="建议持仓周期: SHORT_TERM / MEDIUM_TERM / LONG_TERM"
+    )
+    confidence_score: int = Field(default=50, ge=0, le=100, description="决议置信度评分(0-100)")
+
+    entry_price_low: float | None = Field(default=None, gt=0, description="建议建仓区间下沿")
+    entry_price_high: float | None = Field(default=None, gt=0, description="建议建仓区间上沿")
+    entry_tranches: list[EntryTranche] = Field(default_factory=list, description="可选分批价格与相对比例")
+    entry_reference_price: SkipJsonSchema[float | None] = Field(default=None, description="程序计算的建仓参考价")
+    entry_reference_basis: SkipJsonSchema[str | None] = Field(default=None, description="参考价计算口径")
+    target_profit_price: float | None = Field(default=None, gt=0, description="目标止盈价")
+    exit_price_low: float | None = Field(default=None, gt=0, description="建议减仓区间下沿")
+    exit_price_high: float | None = Field(default=None, gt=0, description="建议减仓区间上沿")
+    stop_loss_price: float | None = Field(default=None, gt=0, description="防守止损价")
+    risk_reward_ratio: float | None = Field(default=None, description="预期盈亏比")
+
+    recommended_position_pct: float = Field(
+        default=0.0, ge=0.0, le=100.0, description="建议仓位百分比(0-100)"
+    )
+    position_sizing_rationale: str = Field(default="", description="仓位配置与执行说明")
+    executive_summary: str = Field(description="最终投资决议摘要")
+    review_conditions: list[str] = Field(default_factory=list, description="观察状态下的重新评估条件")
+
+    timestamp: SkipJsonSchema[datetime] = Field(default_factory=datetime.now)
+
+    @model_validator(mode="before")
+    @classmethod
+    def anchor_caller_facts(cls, data: Any, info: ValidationInfo) -> Any:
+        """先于字段校验锁定调用方传入的标的代码与现价，防止模型改写。"""
+        if isinstance(data, dict) and info.context:
+            data = dict(data)
+            for key in ("stock_code", "current_price"):
+                if key in info.context:
+                    data[key] = info.context[key]
+        return data
+
+    @model_validator(mode="after")
+    def enforce_risk_and_price_consistency(self, info: ValidationInfo) -> Self:
+        if info.context is not None:
+            if (
+                self.rating in {RatingAction.WATCH, RatingAction.HIGH_RISK_AVOID}
+                and self.recommended_position_pct != 0
+            ):
+                raise ValueError("WATCH/HIGH_RISK_AVOID 的建议仓位须为零")
+            if self.rating not in {RatingAction.BUY, RatingAction.STRONG_BUY} and (
+                self.entry_price_low is not None or self.entry_price_high is not None
+            ):
+                raise ValueError("建仓区间仅适用于买入评级")
+            if info.context.get("is_holding") is False and self.rating in {
+                RatingAction.HOLD,
+                RatingAction.REDUCE,
+            }:
+                raise ValueError("空仓标的仅适用 STRONG_BUY、BUY、WATCH 或 HIGH_RISK_AVOID 评级")
+
+        if self.rating in {RatingAction.WATCH, RatingAction.HIGH_RISK_AVOID}:
+            self.recommended_position_pct = 0.0
+
+        if self.rating not in {RatingAction.BUY, RatingAction.STRONG_BUY}:
+            self.entry_price_low = None
+            self.entry_price_high = None
+            self.risk_reward_ratio = None
+            self.entry_tranches = []
+            self.entry_reference_price = None
+            self.entry_reference_basis = None
+
+        if (
+            self.entry_price_low is not None
+            and self.entry_price_high is not None
+            and self.entry_price_low > self.entry_price_high
+        ):
+            self.entry_price_low, self.entry_price_high = self.entry_price_high, self.entry_price_low
+
+        if (
+            self.exit_price_low is not None
+            and self.exit_price_high is not None
+            and self.exit_price_low > self.exit_price_high
+        ):
+            self.exit_price_low, self.exit_price_high = self.exit_price_high, self.exit_price_low
+
+        if self.rating in {RatingAction.BUY, RatingAction.STRONG_BUY}:
+            self._validate_and_compute_buy_plan()
+
+        return self
+
+    def _validate_and_compute_buy_plan(self) -> None:
+        low, high = self.entry_price_low, self.entry_price_high
+        stop, target = self.stop_loss_price, self.target_profit_price
+        if low is None or high is None or stop is None or target is None:
+            raise ValueError("买入评估结果必须提供完整建仓区间、止损价与目标价")
+        if not stop < low <= high < target:
+            raise ValueError("买入价格必须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价")
+        if self.recommended_position_pct <= 0:
+            raise ValueError("买入评估结果必须提供大于零的建议仓位")
+
+        if self.entry_tranches:
+            if any(not low <= t.price <= high for t in self.entry_tranches):
+                raise ValueError("分批价格必须位于建仓区间内")
+            total_weight = sum(t.weight for t in self.entry_tranches)
+            reference = sum(t.price * t.weight for t in self.entry_tranches) / total_weight
+            self.entry_reference_basis = "分批比例加权均价"
+        else:
+            reference = (low + high) / 2
+            self.entry_reference_basis = "建仓区间中点"
+
+        self.entry_reference_price = reference
+        self.risk_reward_ratio = round((target - reference) / (reference - stop), 2)
+
+
+class ArbitrationResult(BaseModel):
+    """投资研究全流程综合评估结果。"""
+
+    stock_code: str = Field(description="股票代码")
+    bundle: AnalystReportsBundle = Field(description="四维分析师研报聚合底稿")
+    debate_record: FullDebateRecord = Field(description="多空分析实录与备忘录")
+    decision: FinalArbitrationDecision = Field(description="投资与风险评估结果")
+    holding_context: StockHoldingContext = Field(description="标的账户持仓上下文")
+    stage_elapsed: dict[str, float] = Field(default_factory=dict, description="各审级阶段耗时(秒)")
+    total_elapsed: float = Field(default=0.0, description="全流程执行总耗时(秒)")
