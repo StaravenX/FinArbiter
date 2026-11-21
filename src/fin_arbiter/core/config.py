@@ -16,5 +16,9 @@ class Settings:
     quick_model: str = os.getenv("QUICK_MODEL_NAME", "")
     deep_model: str = os.getenv("DEEP_MODEL_NAME", "")
 
+    # 持仓账本与数据库配置
+    database_url: str | None = os.getenv("DATABASE_URL")
+    portfolio_account_id: str | None = os.getenv("PORTFOLIO_ACCOUNT_ID")
+
 
 settings = Settings()
