@@ -77,8 +77,8 @@ def test_adjustment_preserves_relaxation_and_trend_policy(monkeypatch):
     assert adjusted.trend_filter is True
 
 
-def test_compile_strategy_mock_and_forbid_keywords(monkeypatch):
-    """验证 compile_strategy 结构化输出及显式/关键词禁放宽约束覆盖。"""
+def test_compile_strategy_mock_and_explicit_allow_relaxation(monkeypatch):
+    """验证 compile_strategy 尊重模型语义编译结果，并支持显式 allow_relaxation 参数覆盖。"""
     expected = ScreenerStrategy(
         strategy_name="半导体放量突破策略",
         target_industry="半导体",
@@ -119,8 +119,9 @@ def test_compile_strategy_mock_and_forbid_keywords(monkeypatch):
     explicit_forbid = planner.compile_strategy("半导体行业", allow_relaxation=False)
     assert explicit_forbid.allow_relaxation is False
 
-    keyword_forbid = planner.compile_strategy("半导体行业，严禁放宽条件")
-    assert keyword_forbid.allow_relaxation is False
+    # 自然语言完全由模型语义解析，不因包含“不严格约束/严禁放宽”等词被关键词硬覆盖
+    semantic_only = planner.compile_strategy("如果不严格约束选不出就适当放宽")
+    assert semantic_only.allow_relaxation is True
 
 
 def test_fallback_strategy_on_error():
@@ -131,7 +132,7 @@ def test_fallback_strategy_on_error():
     mock_model.with_structured_output.return_value = structured
 
     planner = ScreenerPlannerAgent(model=mock_model)
-    strategy = planner.compile_strategy("白酒板块绩优股，禁止放宽")
+    strategy = planner.compile_strategy("白酒板块绩优股", allow_relaxation=False)
 
     assert strategy.target_industry == "白酒"
     assert strategy.exclude_st is False

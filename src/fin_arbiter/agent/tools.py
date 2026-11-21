@@ -1,0 +1,313 @@
+"""研究服务原生工具集定义与异步分发执行器。"""
+
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from fin_arbiter.agent.schema import ScreenerFailureResult
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.research.analysts.schema import AnalystDimension, AnalystReportsBundle
+from fin_arbiter.research.analysts.team import AnalystTeam
+from fin_arbiter.research.judgement.schema import ArbitrationResult
+from fin_arbiter.research.screener.engine import (
+    MarketSnapshotUnavailableError,
+    QuantScreenerEngine,
+)
+from fin_arbiter.research.screener.industry import IndustryLookupError
+from fin_arbiter.research.screener.pipeline import AdaptiveScreenerPipeline
+from fin_arbiter.research.workflow import FinArbiter
+
+logger = logging.getLogger(__name__)
+
+
+def format_bundle_data_dates(bundle: AnalystReportsBundle | None) -> str:
+    """提取四维分析师事实的数据日期，缺失字段标注为未获取。"""
+    if bundle is None:
+        return ""
+    sources = (
+        ("技术面行情截至", bundle.technical_fact, "trade_date"),
+        ("资金面数据截至", bundle.sentiment_fact, "trade_date"),
+        ("资讯统计基准日", bundle.news_fact, "as_of_date"),
+        ("基本面财报期", bundle.fundamental_fact, "report_period"),
+    )
+    lines = []
+    for label, fact, field in sources:
+        if fact is not None:
+            value = getattr(fact, field, None)
+            text = value.strip() if isinstance(value, str) and value.strip() else "未获取"
+            lines.append(f"{label}: {text}")
+    if not lines:
+        return ""
+    return f"【数据日期 ({bundle.stock_code})】\n" + "\n".join(lines)
+
+
+class _ToolArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class _ResolveArguments(_ToolArguments):
+    keyword: str = Field(
+        min_length=1,
+        description="股票简称或代码片段，如 '贵州茅台'、'688981'",
+    )
+
+
+class _FilterArguments(_ToolArguments):
+    query: str = Field(
+        min_length=1,
+        description="用户原始自然语言选股诉求，例如 '寻找半导体板块低估值高股息优质蓝筹'",
+    )
+    trend_filter: StrictBool | None = Field(
+        default=None,
+        description="显式指定中期下跌趋势复筛开关；为 None 时由策略规划器自动判断",
+    )
+    allow_relaxation: StrictBool | None = Field(
+        default=None,
+        description="是否允许初筛候选过少时自动放宽条件；为 None 时由策略规划器自动判断",
+    )
+    max_iterations: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="自适应调参最大迭代轮次",
+    )
+
+
+class _AnalystArguments(_ToolArguments):
+    stock_code: str = Field(min_length=1, description="6位A股股票代码，例如 '600519'")
+    dimensions: list[AnalystDimension] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "按需执行的分析师维度列表，可选值: fundamental(基本面)、technical(技术面)、"
+            "sentiment(资金情绪)、news(消息舆情)；不传时执行全部四个维度"
+        ),
+    )
+
+
+class _ArbitrateArguments(_ToolArguments):
+    stock_code: str = Field(min_length=1, description="6位A股股票代码，例如 '600519'")
+    is_holding: StrictBool = Field(default=False, description="当前是否已持有该标的")
+    cost_price: float | None = Field(default=None, ge=0, description="持仓成本价，未持仓填 null")
+    holding_shares: int = Field(default=0, ge=0, description="当前持仓股数")
+    include_chart: StrictBool = Field(default=False, description="是否绘制K线形态图表")
+
+
+_TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
+    (
+        "resolve_stock_code",
+        _ResolveArguments,
+        "在全市场行情表中按股票名称或代码片段查询对应的 6 位 A 股代码。用户提供股票名称时调用此工具确认代码。",
+    ),
+    (
+        "filter_stocks",
+        _FilterArguments,
+        (
+            "在全市场 A 股中执行自适应量化选股流程。"
+            "自动解析自然语言诉求并执行本地多因子初筛与动态调参收敛；"
+            "可选通过 trend_filter 显式控制中期下跌趋势复筛。"
+        ),
+    ),
+    (
+        "run_analysts",
+        _AnalystArguments,
+        (
+            "对单只 A 股按需并发调用指定维度分析师（fundamental/technical/sentiment/news），"
+            "仅做事实采掘与研报解读，不触发多空辩论与买卖评估；仅在全面分析时留空 dimensions。"
+        ),
+    ),
+    (
+        "arbitrate_stock",
+        _ArbitrateArguments,
+        (
+            "对单只 A 股进行完整投研评估（四维分析 -> 多空辩论 -> 风险与价格区间测算），"
+            "返回评估评级、目标价、止损价与建议仓位。"
+        ),
+    ),
+)
+
+
+class DispatchToolExecutor:
+    """研究服务工具异步执行器。"""
+
+    def __init__(
+        self,
+        screener_engine: QuantScreenerEngine | None = None,
+        analyst_team: AnalystTeam | None = None,
+        arbitrate_handler: Callable[..., Coroutine[Any, Any, ArbitrationResult]] | None = None,
+        screener_pipeline: AdaptiveScreenerPipeline | None = None,
+        max_arbitrate_concurrency: int = 3,
+    ) -> None:
+        self.screener_engine = screener_engine or QuantScreenerEngine()
+        self.screener_pipeline = screener_pipeline or AdaptiveScreenerPipeline(
+            engine=self.screener_engine
+        )
+        self.analyst_team = analyst_team or AnalystTeam()
+        self.arbitrate_handler = arbitrate_handler
+        self._default_arbiter: FinArbiter | None = None
+        self._arbitrate_semaphore = asyncio.Semaphore(max(1, max_arbitrate_concurrency))
+
+    async def resolve_stock_code(self, **kwargs: Any) -> tuple[str, Any]:
+        """按股票名称或代码片段查询对应的 6 位 A 股代码。"""
+        args = _ResolveArguments.model_validate(kwargs)
+        kw = args.keyword.strip()
+        try:
+            matches = await asyncio.to_thread(self.screener_engine.resolve_stock_code, kw)
+        except MarketSnapshotUnavailableError as exc:
+            logger.warning("股票检索快照不可用: %s", exc)
+            failure = ScreenerFailureResult(message=str(exc))
+            return failure.summary, failure
+
+        summary = (
+            f"股票检索 '{kw}' 命中 {len(matches)} 条结果: "
+            + ", ".join(
+                f"{m['stock_name']}({m['stock_code']}) 现价:{m['current_price']} 行业:{m.get('industry')}"
+                for m in matches
+            )
+            if matches
+            else f"未检索到与 '{kw}' 匹配的A股标的，请确认股票简称或代码。"
+        )
+        return summary, matches
+
+    async def filter_stocks(self, **kwargs: Any) -> tuple[str, Any]:
+        """在全市场 A 股中执行自适应量化选股。"""
+        args = _FilterArguments.model_validate(kwargs)
+        query = args.query.strip()
+        try:
+            res = await asyncio.to_thread(
+                self.screener_pipeline.run,
+                user_query=query,
+                max_iterations=args.max_iterations,
+                trend_filter=args.trend_filter,
+                allow_relaxation=args.allow_relaxation,
+            )
+        except MarketSnapshotUnavailableError as exc:
+            logger.warning("全市场行情快照数据源不可用: %s", exc)
+            failure = ScreenerFailureResult(message=str(exc))
+            return failure.summary, failure
+        except IndustryLookupError as exc:
+            logger.warning("行业分类获取失败: %s", exc)
+            failure = ScreenerFailureResult(message=str(exc), category="industry")
+            return failure.summary, failure
+        except ValueError as exc:
+            logger.warning("筛选条件执行失败: %s", exc)
+            failure = ScreenerFailureResult(message=str(exc), category="unsupported_filter")
+            return failure.summary, failure
+        return res.summary, res
+
+    async def run_analysts(self, **kwargs: Any) -> tuple[str, Any]:
+        """对单只 A 股按需并发执行指定维度分析师研报采掘。"""
+        args = _AnalystArguments.model_validate(kwargs)
+        code = args.stock_code.strip()
+        try:
+            bundle: AnalystReportsBundle = await self.analyst_team.run_async(
+                stock_code=code,
+                dimensions=args.dimensions,
+            )
+        except Exception as exc:
+            logger.exception("分析师执行失败: %s", code)
+            return f"{code} 分析失败：{exc}", None
+
+        parts = [f"【分析师采掘报告: {code}】耗时: {bundle.total_elapsed}秒"]
+        if data_dates := format_bundle_data_dates(bundle):
+            parts.append(data_dates)
+        if bundle.fundamental_report:
+            parts.append(f"基本面解读: {bundle.fundamental_report.summary}")
+        if bundle.technical_report:
+            parts.append(
+                f"技术面解读: {bundle.technical_report.trend_state}，"
+                f"{bundle.technical_report.volume_price_analysis}。{bundle.technical_report.summary}"
+            )
+        if bundle.sentiment_report:
+            parts.append(
+                f"资金情绪解读: 主力意图={bundle.sentiment_report.main_force_intent}，"
+                f"{bundle.sentiment_report.summary}"
+            )
+        if bundle.news_report:
+            parts.append(f"消息舆情解读: {bundle.news_report.summary}")
+
+        return "\n".join(parts), bundle
+
+    async def arbitrate_stock(self, **kwargs: Any) -> tuple[str, Any]:
+        """对单只 A 股执行四维分析、多空辩论与综合风险评估。"""
+        args = _ArbitrateArguments.model_validate(kwargs)
+        code = args.stock_code.strip()
+        ctx = StockHoldingContext(
+            stock_code=code,
+            is_holding=args.is_holding,
+            cost_price=float(args.cost_price) if args.cost_price is not None else 0.0,
+            holding_shares=args.holding_shares,
+        )
+
+        handler = self.arbitrate_handler
+        if handler is None:
+            if self._default_arbiter is None:
+                self._default_arbiter = FinArbiter()
+            handler = self._default_arbiter.arbitrate_async
+
+        try:
+            async with self._arbitrate_semaphore:
+                res: ArbitrationResult = await handler(
+                    stock_code=code,
+                    holding_context=ctx,
+                    include_chart=args.include_chart,
+                )
+        except Exception as exc:
+            logger.exception("综合评估执行失败: %s", code)
+            reason = "研究请求超时" if isinstance(exc, TimeoutError) else "研究数据或评估处理失败"
+            return f"{reason}，请稍后重试。", None
+
+        dec = res.decision
+        lines = [f"【{code} 综合评估完成】"]
+        if data_dates := format_bundle_data_dates(res.bundle):
+            lines.append(data_dates)
+        lines.extend(
+            [
+                f"评估评级: {dec.rating.value}",
+                f"评估摘要: {dec.executive_summary}",
+            ]
+        )
+        return "\n".join(lines), res
+
+    async def _safe_tool_call(
+        self,
+        tool_name: str,
+        fn: Callable[..., Coroutine[Any, Any, tuple[str, Any]]],
+        **kwargs: Any,
+    ) -> tuple[str, Any]:
+        """捕获工具执行异常并转换为模型可读提示，不吞没取消信号。"""
+        try:
+            return await fn(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("工具 %s 执行异常", tool_name)
+            return f"工具 {tool_name} 执行异常: {exc}", None
+
+    def create_tools(self) -> list[BaseTool]:
+        """创建绑定当前执行器的 LangChain 原生工具列表。"""
+        tools: list[BaseTool] = []
+        for name, schema, description in _TOOL_SPECS:
+            fn = getattr(self, name)
+
+            async def _invoke(
+                _name: str = name,
+                _fn: Callable[..., Coroutine[Any, Any, tuple[str, Any]]] = fn,
+                **kwargs: Any,
+            ) -> tuple[str, Any]:
+                return await self._safe_tool_call(_name, _fn, **kwargs)
+
+            tools.append(
+                StructuredTool.from_function(
+                    coroutine=_invoke,
+                    name=name,
+                    description=description,
+                    args_schema=schema,
+                    response_format="content_and_artifact",
+                )
+            )
+        return tools

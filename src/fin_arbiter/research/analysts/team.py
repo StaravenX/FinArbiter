@@ -5,6 +5,7 @@
 
 import asyncio
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -13,7 +14,11 @@ from langchain_openai import ChatOpenAI
 
 from fin_arbiter.research.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.research.analysts.news import NewsAnalystAgent
-from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.analysts.schema import (
+    ALL_ANALYST_DIMENSIONS,
+    AnalystDimension,
+    AnalystReportsBundle,
+)
 from fin_arbiter.research.analysts.sentiment import SentimentAnalystAgent
 from fin_arbiter.research.analysts.technical import TechnicalAnalystAgent
 
@@ -46,6 +51,18 @@ class AnalystTeam:
         fact, report = agent.audit(stock_code=stock_code, **(kwargs or {}))
         return fact, report, round(time.perf_counter() - start_t, 2)
 
+    @staticmethod
+    def _normalize_dimensions(
+        dimensions: Sequence[AnalystDimension] | None,
+    ) -> tuple[AnalystDimension, ...]:
+        """校验并去重分析师维度列表，默认执行全量四席。"""
+        if dimensions is None:
+            return ALL_ANALYST_DIMENSIONS
+        selected = tuple(dict.fromkeys(dimensions))
+        if not selected or any(dim not in ALL_ANALYST_DIMENSIONS for dim in selected):
+            raise ValueError(f"分析师维度列表无效: {dimensions}")
+        return selected
+
     def run_parallel(
         self,
         stock_code: str,
@@ -53,36 +70,37 @@ class AnalystTeam:
         fundamental_kwargs: dict[str, Any] | None = None,
         sentiment_kwargs: dict[str, Any] | None = None,
         news_kwargs: dict[str, Any] | None = None,
+        dimensions: Sequence[AnalystDimension] | None = None,
     ) -> AnalystReportsBundle:
-        """使用线程池并发执行四大分析师审计。"""
-        t_start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            fut_tech = executor.submit(self._run_agent, self.technical_agent, stock_code, technical_kwargs)
-            fut_fund = executor.submit(self._run_agent, self.fundamental_agent, stock_code, fundamental_kwargs)
-            fut_sent = executor.submit(self._run_agent, self.sentiment_agent, stock_code, sentiment_kwargs)
-            fut_news = executor.submit(self._run_agent, self.news_agent, stock_code, news_kwargs)
+        """使用线程池按需并发执行指定维度分析师审计。"""
+        selected = self._normalize_dimensions(dimensions)
+        dim_specs: dict[AnalystDimension, tuple[Any, dict[str, Any] | None]] = {
+            "technical": (self.technical_agent, technical_kwargs),
+            "fundamental": (self.fundamental_agent, fundamental_kwargs),
+            "sentiment": (self.sentiment_agent, sentiment_kwargs),
+            "news": (self.news_agent, news_kwargs),
+        }
 
-            tech_fact, tech_report, tech_t = fut_tech.result()
-            fund_fact, fund_report, fund_t = fut_fund.result()
-            sent_fact, sent_report, sent_t = fut_sent.result()
-            news_fact, news_report, news_t = fut_news.result()
+        t_start = time.perf_counter()
+        bundle_kwargs: dict[str, Any] = {}
+        elapsed_times: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=len(selected)) as executor:
+            futures = {
+                dim: executor.submit(
+                    self._run_agent, dim_specs[dim][0], stock_code, dim_specs[dim][1]
+                )
+                for dim in selected
+            }
+            for dim, future in futures.items():
+                fact, report, elapsed = future.result()
+                bundle_kwargs[f"{dim}_fact"] = fact
+                bundle_kwargs[f"{dim}_report"] = report
+                elapsed_times[dim] = elapsed
 
         return AnalystReportsBundle(
             stock_code=stock_code,
-            technical_fact=tech_fact,
-            technical_report=tech_report,
-            fundamental_fact=fund_fact,
-            fundamental_report=fund_report,
-            sentiment_fact=sent_fact,
-            sentiment_report=sent_report,
-            news_fact=news_fact,
-            news_report=news_report,
-            elapsed_times={
-                "technical": tech_t,
-                "fundamental": fund_t,
-                "sentiment": sent_t,
-                "news": news_t,
-            },
+            **bundle_kwargs,
+            elapsed_times=elapsed_times,
             total_elapsed=round(time.perf_counter() - t_start, 2),
         )
 
@@ -93,8 +111,9 @@ class AnalystTeam:
         fundamental_kwargs: dict[str, Any] | None = None,
         sentiment_kwargs: dict[str, Any] | None = None,
         news_kwargs: dict[str, Any] | None = None,
+        dimensions: Sequence[AnalystDimension] | None = None,
     ) -> AnalystReportsBundle:
-        """异步并发执行四大分析师审计。"""
+        """异步按需并发执行指定维度分析师审计。"""
         return await asyncio.to_thread(
             self.run_parallel,
             stock_code=stock_code,
@@ -102,4 +121,5 @@ class AnalystTeam:
             fundamental_kwargs=fundamental_kwargs,
             sentiment_kwargs=sentiment_kwargs,
             news_kwargs=news_kwargs,
+            dimensions=dimensions,
         )

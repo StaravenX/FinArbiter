@@ -4,6 +4,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
+from fin_arbiter.api.routes.dispatch import router as dispatch_router
 from fin_arbiter.api.routes.health import router as health_router
 from fin_arbiter.api.routes.screener import router as screener_router
 
@@ -33,6 +34,7 @@ def create_app() -> FastAPI:
     # 3. v1 版本业务 API 路由分组挂载
     api_v1_router = APIRouter(prefix="/api/v1")
     api_v1_router.include_router(arbitrate_router)
+    api_v1_router.include_router(dispatch_router)
     api_v1_router.include_router(screener_router)
 
     app.include_router(api_v1_router)

@@ -84,7 +84,7 @@ class JudgementJudge:
             fundamental_report = fundamental_report or bundle.fundamental_report
             sentiment_report = sentiment_report or bundle.sentiment_report
             news_report = news_report or bundle.news_report
-            if current_price is None:
+            if current_price is None and bundle.technical_fact is not None:
                 current_price = bundle.technical_fact.current_price
 
         if debate_record is not None and debate_memo is None:

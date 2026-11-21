@@ -1,0 +1,455 @@
+"""投资研究主控智能体。
+
+基于 LangChain 原生工具编排实现意图研判、并发选股评估与权威结果渲染。
+"""
+
+import logging
+import re
+import time
+from collections.abc import AsyncGenerator
+from typing import Any
+
+from langchain.agents import create_agent
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.tools import BaseTool
+from langgraph.errors import GraphRecursionError
+
+from fin_arbiter.agent.schema import (
+    DispatchArtifacts,
+    DispatchResponse,
+    DispatchStreamEvent,
+    ScreenerFailureResult,
+    ToolCallRecord,
+)
+from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
+from fin_arbiter.core.llm import get_chat_model
+from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.judgement.schema import ArbitrationResult
+from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningResult
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = """你是投资研究助手。
+你可自由调用 4 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
+1. `resolve_stock_code`: 在全市场行情表中按股票名称或代码片段查询 6 位代码。
+2. `filter_stocks`: 执行自适应选股初筛（策略解析、本地多因子初筛与动态调参收敛）。
+3. `run_analysts`: 对单只股票按需并发调用指定维度分析师（`fundamental`/`technical`/`sentiment`/`news`），仅做事实采掘与解读。
+4. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算）。
+
+【调度准则】：
+- 标的识别与查询：
+  * 若用户给出股票代码，以该代码为准直接调用下游工具；
+  * 用户提供中文名称时先调用 `resolve_stock_code` 核对代码；名称有歧义或匹配多只股票时先向用户确认；
+  * 若查询无结果或给定代码查不出有效数据，直接告知用户未查询到对应标的。
+- 事实解读需求：
+  * 若用户询问单只股票的客观分析解读（非买卖决策建议），调用 `run_analysts`；
+  * 用户明确只问特定维度（如“基本面怎么样”、“技术走势如何”）时，通过 `dimensions` 仅传入对应维度列表以节省耗时；仅在需要全面解读时省略 `dimensions`。
+- 深度决策与推荐编排：
+  * 用户询问单只股票“能不能买/卖”或涉及持仓成本分析时，直接调用 `arbitrate_stock`；
+  * 用户仅要求“初筛/筛选”候选名单时，只调用 `filter_stocks` 即可；
+  * 用户明确要求“推荐股票/帮我挑能买的标的”时，先调用 `filter_stocks` 获取候选池，再针对候选标的并发调用 `arbitrate_stock` 完成深度评估。
+- 选股参数控制：
+  * 传入用户原始自然语言诉求 `query` 调用 `filter_stocks`；
+  * 用户明确要求趋势向上或排除下跌通道时传 `trend_filter=True`，纯估值筛选或超跌抄底传 `trend_filter=False` 或缺省；
+  * 用户明确禁止放宽筛选条件时传 `allow_relaxation=False`；
+  * 工具失败或缺少指定因子、行业时，如实说明原因并保留用户约束，不擅自篡改筛选条件。
+- 数据日期：展示行情日、资金日、资讯基准日与财报期，缺失项标为未知或未获取。
+"""
+
+
+def _format_value(number: float | None) -> str:
+    return str(number) if number is not None else "未提供"
+
+
+def _format_interval(low: float | None, high: float | None) -> str:
+    if low is None and high is None:
+        return "未提供"
+    return f"[{_format_value(low)}, {_format_value(high)}] 元"
+
+
+def _format_arbitration_report(
+    report: ArbitrationResult,
+    candidate: ScreeningCandidate | None = None,
+) -> str:
+    """格式化单只标的的权威综合评估结论。"""
+    decision = report.decision
+    rating = decision.rating.value
+    lines = [
+        f"【{report.stock_code} 评估结论】",
+        f"评估评级: {rating}",
+        f"当前基准价格: {decision.current_price} 元",
+    ]
+    if rating not in {"WATCH", "HIGH_RISK_AVOID"}:
+        lines.extend(
+            [
+                f"建议仓位: {decision.recommended_position_pct}%",
+                f"建议持仓周期: {decision.holding_horizon}",
+            ]
+        )
+    lines.extend(
+        [
+            f"多空倾向: {report.debate_record.memo.dominant_side}",
+            f"评估摘要: {decision.executive_summary}",
+        ]
+    )
+
+    if rating in {"BUY", "STRONG_BUY"}:
+        lines.extend(
+            [
+                f"建仓区间: {_format_interval(decision.entry_price_low, decision.entry_price_high)}",
+                (
+                    f"建仓参考价: {_format_value(decision.entry_reference_price)}"
+                    f"（{decision.entry_reference_basis or '未知'}）"
+                ),
+                (
+                    f"止损参考价: {_format_value(decision.stop_loss_price)}；"
+                    f"目标价: {_format_value(decision.target_profit_price)}"
+                ),
+                f"预期盈亏比: {_format_value(decision.risk_reward_ratio)}",
+            ]
+        )
+    elif rating in {"HOLD", "REDUCE"}:
+        lines.extend(
+            [
+                f"减仓区间: {_format_interval(decision.exit_price_low, decision.exit_price_high)}",
+                (
+                    f"止损参考价: {_format_value(decision.stop_loss_price)}；"
+                    f"目标价: {_format_value(decision.target_profit_price)}"
+                ),
+            ]
+        )
+    elif decision.review_conditions:
+        lines.append("重新评估条件: " + "；".join(decision.review_conditions))
+
+    if candidate is not None:
+        metadata = candidate.matched_factors
+        fact = report.bundle.fundamental_fact
+        cand_pe = candidate.pe_ttm if candidate.pe_ttm is not None else "未获取"
+        fact_pe = fact.pe_ttm if fact is not None and fact.pe_ttm is not None else "未获取"
+        pe_src = fact.pe_ttm_source if fact is not None and fact.pe_ttm_source else "未知"
+        pe_dt = fact.pe_ttm_date if fact is not None and fact.pe_ttm_date else "未知"
+        lines.append(
+            f"估值口径: 初筛市盈率 {cand_pe}"
+            f"（{metadata.get('pe_basis') or '口径未知'}，"
+            f"来源 {metadata.get('source') or '未知'}，日期 {metadata.get('snapshot_trade_date') or '未知'}）；"
+            f"PE(TTM) {fact_pe}"
+            f"（来源 {pe_src}，日期 {pe_dt}）。"
+        )
+    return "\n".join(lines)
+
+
+def _format_failed_arbitration(
+    record: ToolCallRecord,
+    succeeded_reports: dict[str, ArbitrationResult],
+) -> str:
+    """格式化未成功的综合评估记录。"""
+    code = record.arguments.get("stock_code") or "未知标的"
+    try:
+        clean_code = normalize_stock_code(str(code))
+    except ValueError:
+        clean_code = str(code)
+    detail = (
+        "该标的另一次综合评估未形成有效评估结果，已完成的评估结果见上文。"
+        if clean_code in succeeded_reports
+        else f"未形成有效评估结论。原因: {record.output_summary or '研究失败'}"
+    )
+    return f"【{code} 综合评估失败】{detail}"
+
+
+def _format_analyst_bundle(bundle: AnalystReportsBundle) -> str:
+    """格式化四维分析师客观解读摘要。"""
+    lines = [f"【{bundle.stock_code} 分析师解读】"]
+    for label, report in (
+        ("技术面", bundle.technical_report),
+        ("基本面", bundle.fundamental_report),
+        ("资金情绪", bundle.sentiment_report),
+        ("消息舆情", bundle.news_report),
+    ):
+        if report is not None:
+            lines.append(f"{label}: {report.summary}")
+    return "\n".join(lines)
+
+
+def _record_tool_artifact(
+    tc_name: str,
+    text_summary: str,
+    artifact_obj: Any,
+    record: ToolCallRecord,
+    artifacts: DispatchArtifacts,
+) -> ScreenerFailureResult | None:
+    """将工具返回的 artifact 写入结构化产物集合。"""
+    if isinstance(artifact_obj, ScreenerFailureResult):
+        artifacts.screener_failure = artifact_obj
+        return artifact_obj
+    if tc_name == "resolve_stock_code" and isinstance(artifact_obj, list):
+        artifacts.resolved_stocks.extend(artifact_obj)
+    elif tc_name == "filter_stocks":
+        if isinstance(artifact_obj, ScreeningResult):
+            artifacts.screening_candidates = artifact_obj.candidates
+            if artifact_obj.summary and artifact_obj.summary not in artifacts.screening_summaries:
+                artifacts.screening_summaries.append(artifact_obj.summary)
+        elif isinstance(artifact_obj, list):
+            artifacts.screening_candidates = artifact_obj
+            if text_summary and text_summary not in artifacts.screening_summaries:
+                artifacts.screening_summaries.append(text_summary)
+    elif tc_name == "run_analysts" and artifact_obj is not None:
+        artifacts.analyst_bundles.append(artifact_obj)
+    elif tc_name == "arbitrate_stock":
+        if artifact_obj is not None:
+            artifacts.arbitration_reports.append(artifact_obj)
+        else:
+            artifacts.failed_arbitrations.append(record)
+    return None
+
+
+class DispatcherAgent:
+    """FinArbiter 投资研究调度智能体。"""
+
+    def __init__(
+        self,
+        model: BaseChatModel | str | None = None,
+        model_name: str | None = None,
+        tool_executor: DispatchToolExecutor | None = None,
+        tools: list[BaseTool] | None = None,
+    ) -> None:
+        self.executor = tool_executor or DispatchToolExecutor()
+        self.tools = tools or self.executor.create_tools()
+
+        if isinstance(model, BaseChatModel):
+            self.model: BaseChatModel = model
+        else:
+            name = (model if isinstance(model, str) else None) or model_name
+            self.model = get_chat_model(model_name=name, max_tokens=4096)
+
+        self.agent = create_agent(
+            model=self.model,
+            tools=self.tools,
+            system_prompt=SYSTEM_PROMPT,
+        )
+
+    @staticmethod
+    def _with_data_dates(answer: str, artifacts: DispatchArtifacts) -> str:
+        """从结构化底稿提取去重日期信息置于回答顶部。"""
+        bundles = [*artifacts.analyst_bundles, *(r.bundle for r in artifacts.arbitration_reports)]
+        blocks = dict.fromkeys(
+            block for bundle in bundles if (block := format_bundle_data_dates(bundle))
+        )
+        return "\n\n".join([*blocks, answer]) if blocks else answer
+
+    @classmethod
+    def _finalize_answer(
+        cls,
+        answer: str,
+        artifacts: DispatchArtifacts,
+        max_steps: int = 5,
+    ) -> str:
+        """将结构化工具产出渲染为权威终稿，覆盖模型自由发挥。"""
+        if (
+            not artifacts.arbitration_reports
+            and not artifacts.failed_arbitrations
+            and artifacts.screener_failure is None
+            and not artifacts.screening_summaries
+            and not artifacts.screening_candidates
+        ):
+            final_text = answer
+            if artifacts.exhausted:
+                notice = (
+                    f"【调度超限】已达到最大工具调用步数限制（max_steps={max_steps}），执行已中止。"
+                )
+                if notice not in final_text:
+                    final_text = f"{notice}\n\n{final_text}" if final_text else notice
+            return cls._with_data_dates(final_text, artifacts)
+
+        reports = {r.stock_code: r for r in artifacts.arbitration_reports}
+        candidate_map = {c.stock_code: c for c in artifacts.screening_candidates}
+        candidate_order = {c.stock_code: idx for idx, c in enumerate(artifacts.screening_candidates)}
+
+        def _report_sort_key(report: ArbitrationResult) -> tuple[int, int]:
+            rating = report.decision.rating.value
+            group = 0 if rating in {"BUY", "STRONG_BUY"} else 1 if rating == "WATCH" else 2
+            return group, candidate_order.get(report.stock_code, len(candidate_order))
+
+        blocks: list[str] = []
+        if artifacts.screening_candidates:
+            blocks.append(
+                f"最终候选 {len(artifacts.screening_candidates)} 只，已完成 {len(reports)} 只。"
+            )
+            if reports and not any(
+                r.decision.rating.value in {"BUY", "STRONG_BUY"} for r in reports.values()
+            ):
+                blocks.append("已完成评估的候选中没有获得买入评级的标的。")
+
+        for report in sorted(reports.values(), key=_report_sort_key):
+            blocks.append(_format_arbitration_report(report, candidate_map.get(report.stock_code)))
+
+        for record in artifacts.failed_arbitrations:
+            blocks.append(_format_failed_arbitration(record, reports))
+
+        if not artifacts.screening_candidates or not reports:
+            blocks.extend(dict.fromkeys(artifacts.screening_summaries))
+
+        if artifacts.screening_candidates:
+            rendered_summaries = "".join(artifacts.screening_summaries)
+            missing_in_summary = not all(
+                c.stock_code in rendered_summaries for c in artifacts.screening_candidates
+            )
+            if missing_in_summary:
+                blocks.append(
+                    "【初筛候选】\n"
+                    + "\n".join(
+                        f"{c.stock_name}({c.stock_code}) 现价: {c.current_price} 元"
+                        for c in artifacts.screening_candidates
+                    )
+                )
+
+        if artifacts.screener_failure is not None:
+            blocks.append(artifacts.screener_failure.summary)
+
+        for bundle in artifacts.analyst_bundles:
+            blocks.append(_format_analyst_bundle(bundle))
+
+        if artifacts.exhausted:
+            notice = (
+                f"【调度超限】已达到最大工具调用步数限制（max_steps={max_steps}），执行已中止。"
+            )
+            if not any(notice in block for block in blocks):
+                blocks.append(notice)
+
+        displayed = artifacts.model_copy(update={"arbitration_reports": list(reports.values())})
+        return cls._with_data_dates("\n\n".join(blocks), displayed)
+
+    async def chat_async(
+        self,
+        user_query: str,
+        history: list[dict[str, Any]] | None = None,
+        max_steps: int = 5,
+    ) -> DispatchResponse:
+        """执行端到端自主决策流程并返回完整结构化响应。"""
+        last_response: DispatchResponse | None = None
+        async for event in self.stream_chat(
+            user_query=user_query,
+            history=history,
+            max_steps=max_steps,
+        ):
+            if event.event == "complete" and event.data:
+                last_response = DispatchResponse.model_validate(event.data)
+
+        if last_response is not None:
+            return last_response
+        raise RuntimeError("研究服务未生成有效响应")
+
+    async def stream_chat(
+        self,
+        user_query: str,
+        history: list[dict[str, Any]] | None = None,
+        max_steps: int = 5,
+    ) -> AsyncGenerator[DispatchStreamEvent]:
+        """流式执行研究服务并推送思考、工具执行与终稿事件。"""
+        t_start = time.perf_counter()
+        yield DispatchStreamEvent(
+            event="think",
+            stage="意图研判",
+            message=f"正在分析问题: '{user_query}'...",
+        )
+
+        messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": user_query}]
+        tool_records: list[ToolCallRecord] = []
+        artifacts = DispatchArtifacts()
+        tool_call_meta: dict[str, tuple[float, str, dict[str, Any]]] = {}
+
+        tool_rounds = 0
+        screener_failed = False
+        final_answer_text = ""
+
+        try:
+            async for chunk in self.agent.astream(
+                {"messages": messages},
+                stream_mode="updates",
+                config={"recursion_limit": max(2 * max_steps + 5, 10)},
+            ):
+                for node, update in chunk.items():
+                    if node == "model":
+                        msgs = update.get("messages", [])
+                        if not msgs:
+                            continue
+                        ai_msg = msgs[-1]
+                        tcs = getattr(ai_msg, "tool_calls", None)
+                        if not tcs:
+                            final_answer_text = ai_msg.content or ""
+                            continue
+
+                        if tool_rounds >= max_steps:
+                            artifacts.exhausted = True
+                            break
+
+                        tool_rounds += 1
+                        for tc in tcs:
+                            tc_id = tc["id"]
+                            tc_name = tc["name"]
+                            tc_args = tc.get("args") or {}
+                            tool_call_meta[tc_id] = (time.perf_counter(), tc_name, tc_args)
+                            yield DispatchStreamEvent(
+                                event="tool_start",
+                                stage="工具调用",
+                                message=f"正在调用工具: {tc_name}",
+                                data={"tool_name": tc_name, "arguments": tc_args},
+                            )
+
+                    elif node == "tools":
+                        for tool_msg in update.get("messages", []):
+                            tc_id = getattr(tool_msg, "tool_call_id", "")
+                            t0, cached_name, fargs = tool_call_meta.get(
+                                tc_id, (time.perf_counter(), "", {})
+                            )
+                            tc_name = getattr(tool_msg, "name", None) or cached_name
+                            elapsed = round(time.perf_counter() - t0, 2)
+                            text_summary = str(getattr(tool_msg, "content", ""))
+                            artifact_obj = getattr(tool_msg, "artifact", None)
+
+                            record = ToolCallRecord(
+                                tool_call_id=tc_id,
+                                tool_name=tc_name,
+                                arguments=fargs,
+                                output_summary=text_summary[:300],
+                                elapsed=elapsed,
+                            )
+                            tool_records.append(record)
+                            if (
+                                _record_tool_artifact(
+                                    tc_name, text_summary, artifact_obj, record, artifacts
+                                )
+                                is not None
+                            ):
+                                screener_failed = True
+
+                            yield DispatchStreamEvent(
+                                event="tool_done",
+                                stage="工具执行完毕",
+                                message=f"工具 {tc_name} 执行完成 (耗时 {elapsed}s)",
+                                data={"tool_name": tc_name, "summary": text_summary},
+                            )
+
+                if artifacts.exhausted or screener_failed:
+                    break
+
+        except GraphRecursionError:
+            artifacts.exhausted = True
+
+        cleaned_text = re.sub(
+            r"<｜[^>]+｜>.*?(?:</｜[^>]+｜>|$)", "", final_answer_text, flags=re.DOTALL
+        ).strip() or "投研分析完成。"
+        answer = self._finalize_answer(cleaned_text, artifacts, max_steps=max_steps)
+
+        yield DispatchStreamEvent(
+            event="complete",
+            stage="评估总结",
+            message="分析完成",
+            data=DispatchResponse(
+                query=user_query,
+                answer=answer,
+                tool_records=tool_records,
+                artifacts=artifacts,
+                total_elapsed=round(time.perf_counter() - t_start, 2),
+            ).model_dump(),
+        )

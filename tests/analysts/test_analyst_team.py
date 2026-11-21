@@ -21,6 +21,7 @@ from fin_arbiter.research.analysts.team import (
     AnalystTeam,
 )
 from fin_arbiter.research.debate.arena import DebateArena
+from fin_arbiter.research.judgement.judge import JudgementJudge
 
 
 @pytest.fixture
@@ -267,3 +268,109 @@ def test_debate_arena_accepts_bundle(mock_facts_and_reports):
     assert debate_record.rounds[0].bull_statement == "多头一辩"
     assert debate_record.rounds[1].bear_statement == "空头二辩"
     assert debate_record.memo.dominant_side == "BEAR_DOMINANT"
+
+
+def test_analyst_team_on_demand_single_dimension(mock_facts_and_reports):
+    _, (f_fact, f_rep), _, _ = mock_facts_and_reports
+
+    mock_tech = MagicMock()
+    mock_fund = MagicMock()
+    mock_fund.audit.return_value = (f_fact, f_rep)
+    mock_sent = MagicMock()
+    mock_news = MagicMock()
+
+    team = AnalystTeam(
+        technical_agent=mock_tech,
+        fundamental_agent=mock_fund,
+        sentiment_agent=mock_sent,
+        news_agent=mock_news,
+    )
+
+    bundle = team.run_parallel(stock_code="300750", dimensions=["fundamental"])
+
+    assert bundle.fundamental_fact == f_fact
+    assert bundle.fundamental_report == f_rep
+    assert bundle.technical_fact is None
+    assert bundle.technical_report is None
+    assert bundle.sentiment_fact is None
+    assert bundle.sentiment_report is None
+    assert bundle.news_fact is None
+    assert bundle.news_report is None
+    assert list(bundle.elapsed_times) == ["fundamental"]
+    mock_fund.audit.assert_called_once_with(stock_code="300750")
+    mock_tech.audit.assert_not_called()
+    mock_sent.audit.assert_not_called()
+    mock_news.audit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_analyst_team_async_partial_dimensions(mock_facts_and_reports):
+    (t_fact, t_rep), (f_fact, f_rep), _, _ = mock_facts_and_reports
+
+    mock_tech = MagicMock()
+    mock_tech.audit.return_value = (t_fact, t_rep)
+    mock_fund = MagicMock()
+    mock_fund.audit.return_value = (f_fact, f_rep)
+    mock_sent = MagicMock()
+    mock_news = MagicMock()
+
+    team = AnalystTeam(
+        technical_agent=mock_tech,
+        fundamental_agent=mock_fund,
+        sentiment_agent=mock_sent,
+        news_agent=mock_news,
+    )
+
+    bundle = await team.run_async(
+        stock_code="300750",
+        dimensions=["fundamental", "technical", "fundamental"],
+    )
+
+    assert bundle.fundamental_report == f_rep
+    assert bundle.technical_report == t_rep
+    assert bundle.sentiment_report is None
+    assert bundle.news_report is None
+    assert list(bundle.elapsed_times) == ["fundamental", "technical"]
+    mock_fund.audit.assert_called_once_with(stock_code="300750")
+    mock_tech.audit.assert_called_once_with(stock_code="300750")
+    mock_sent.audit.assert_not_called()
+    mock_news.audit.assert_not_called()
+
+
+def test_analyst_team_rejects_invalid_or_empty_dimensions():
+    team = AnalystTeam(
+        technical_agent=MagicMock(),
+        fundamental_agent=MagicMock(),
+        sentiment_agent=MagicMock(),
+        news_agent=MagicMock(),
+    )
+
+    with pytest.raises(ValueError, match="分析师维度列表无效"):
+        team.run_parallel(stock_code="300750", dimensions=[])
+
+    with pytest.raises(ValueError, match="分析师维度列表无效"):
+        team.run_parallel(stock_code="300750", dimensions=["macro"])  # type: ignore[list-item]
+
+
+def test_partial_bundle_rejected_by_debate_and_judge(mock_facts_and_reports):
+    _, (f_fact, f_rep), _, _ = mock_facts_and_reports
+    partial = AnalystReportsBundle(
+        stock_code="300750",
+        fundamental_fact=f_fact,
+        fundamental_report=f_rep,
+    )
+
+    arena = DebateArena()
+    with pytest.raises(ValueError, match="四大分析师"):
+        arena.conduct_debate(stock_code="300750", bundle=partial)
+
+    judge = JudgementJudge()
+    memo = DebateMemo(
+        stock_code="300750",
+        bullish_arguments=["基本面稳固"],
+        bearish_arguments=["估值承压"],
+        dominant_side="BALANCED",
+        debate_verdict="多空均衡",
+    )
+    with pytest.raises(ValueError, match="四大分析师"):
+        judge.judge(stock_code="300750", bundle=partial, debate_memo=memo)

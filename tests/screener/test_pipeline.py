@@ -258,11 +258,12 @@ def test_screener_pipeline_incomplete_trend_coverage_diagnostics_and_no_loosenin
 
 
 def test_original_query_forbids_pipeline_relaxation(monkeypatch, mock_market_dataset):
-    """验证自然语言禁止放宽诉求触发 RETAIN 终止调整。"""
+    """验证策略 allow_relaxation=False 时流水线触发 RETAIN 终止调整。"""
     strategy = ScreenerStrategy(
         strategy_name="严格涨幅筛选",
         target_industry="半导体",
         criteria=[ScreenerFactorCriteria(factor_name="pct_change_1d", value=100)],
+        allow_relaxation=False,
     )
     monkeypatch.setattr(
         "fin_arbiter.research.screener.planner.generate_structured_output",

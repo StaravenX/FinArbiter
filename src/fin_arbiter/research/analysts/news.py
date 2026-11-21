@@ -128,10 +128,6 @@ class NewsAnalystAgent:
 【行业观点与券商研报】
 {researches_block}
 
-【催化与风险标识】
-- 正面催化事件数: {len(fact.positive_catalysts)} 项
-- 潜在排雷风险数: {len(fact.risk_warnings)} 项
-
 【客观事实摘要】
 {fact.summary}
 

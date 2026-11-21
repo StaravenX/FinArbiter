@@ -76,12 +76,6 @@ def test_fetch_news_fact_positive_and_risk():
     assert len(fact.headline_summaries) == 2
     assert len(fact.official_announcements) == 2
     assert len(fact.industry_macro_events) == 1
-
-    # 验证启发式分类
-    assert fact.has_positive_catalyst is True
-    assert fact.has_risk_warning is True
-    assert len(fact.positive_catalysts) >= 2  # 投资/扩产/突破/买入
-    assert len(fact.risk_warnings) >= 2  # 减持/质押
     assert "主要事件:" in fact.summary
     assert "最新公告:" in fact.summary
 
@@ -97,7 +91,5 @@ def test_fetch_news_fact_neutral_and_empty():
     )
 
     assert fact.stock_code == "600519"
-    assert fact.has_positive_catalyst is False
-    assert fact.has_risk_warning is False
     assert len(fact.headline_summaries) == 0
     assert "近期暂无高权重资讯" in fact.summary

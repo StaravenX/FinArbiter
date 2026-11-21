@@ -1,6 +1,16 @@
 """分析师事实与解读领域模型定义。"""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+AnalystDimension = Literal["technical", "fundamental", "sentiment", "news"]
+ALL_ANALYST_DIMENSIONS: tuple[AnalystDimension, ...] = (
+    "technical",
+    "fundamental",
+    "sentiment",
+    "news",
+)
 
 
 class FundamentalFact(BaseModel):
@@ -160,13 +170,7 @@ class NewsFact(BaseModel):
     headline_summaries: list[str] = Field(default_factory=list, description="近期核心新闻摘要")
     official_announcements: list[str] = Field(default_factory=list, description="近期官方公告摘要")
     industry_macro_events: list[str] = Field(default_factory=list, description="行业与宏观政策事件")
-
-    positive_catalysts: list[str] = Field(default_factory=list, description="正面利好事件")
-    risk_warnings: list[str] = Field(default_factory=list, description="负面警示事件")
     upcoming_calendar_events: list[str] = Field(default_factory=list, description="未来待发生重大事件节点")
-
-    has_positive_catalyst: bool = Field(default=False, description="是否存在重大正面利好")
-    has_risk_warning: bool = Field(default=False, description="是否存在重大风险警示")
     summary: str = Field(description="客观消息面与政策总结")
 
 
@@ -187,16 +191,16 @@ NewsReport = NewsInterpretation
 
 
 class AnalystReportsBundle(BaseModel):
-    """四大分析师事实与研报聚合体。包含初审全景底稿与各分析师耗时统计。"""
+    """分析师事实与研报聚合体。支持全量四席或按需局部维度采掘。"""
 
     stock_code: str = Field(description="股票代码")
-    technical_fact: TechnicalFact = Field(description="技术面量化事实")
-    technical_report: TechnicalInterpretation = Field(description="技术面解读报告")
-    fundamental_fact: FundamentalFact = Field(description="基本面财务事实")
-    fundamental_report: FundamentalInterpretation = Field(description="基本面解读报告")
-    sentiment_fact: SentimentFact = Field(description="资金情绪事实")
-    sentiment_report: SentimentInterpretation = Field(description="资金情绪解读报告")
-    news_fact: NewsFact = Field(description="消息舆情事实")
-    news_report: NewsInterpretation = Field(description="消息舆情解读报告")
+    technical_fact: TechnicalFact | None = Field(default=None, description="技术面量化事实")
+    technical_report: TechnicalInterpretation | None = Field(default=None, description="技术面解读报告")
+    fundamental_fact: FundamentalFact | None = Field(default=None, description="基本面财务事实")
+    fundamental_report: FundamentalInterpretation | None = Field(default=None, description="基本面解读报告")
+    sentiment_fact: SentimentFact | None = Field(default=None, description="资金情绪事实")
+    sentiment_report: SentimentInterpretation | None = Field(default=None, description="资金情绪解读报告")
+    news_fact: NewsFact | None = Field(default=None, description="消息舆情事实")
+    news_report: NewsInterpretation | None = Field(default=None, description="消息舆情解读报告")
     elapsed_times: dict[str, float] = Field(default_factory=dict, description="各分析师执行耗时(秒)")
     total_elapsed: float = Field(default=0.0, description="并发执行总耗时(秒)")

@@ -20,19 +20,6 @@ from fin_arbiter.research.screener.schema import (
 
 logger = logging.getLogger(__name__)
 
-_FORBID_RELAXATION_KEYWORDS = (
-    "禁止放宽",
-    "不得放宽",
-    "严禁放宽",
-    "不能放宽",
-    "不要放宽",
-    "不可放宽",
-    "无需放宽",
-    "不放宽",
-    "严格约束",
-    "不降低门槛",
-)
-
 PLANNER_SYSTEM_PROMPT = """你是一名资深买方量化策略配置总监与首席宏观策略师。
 你的职责是将用户的自然语言选股偏好精准编译为结构化多因子量化选股规则（ScreenerStrategy）。
 
@@ -79,11 +66,6 @@ FEEDBACK_ADJUST_SYSTEM_PROMPT = """你是一名资深买方量化策略风险控
 """
 
 
-def _is_relaxation_forbidden(user_query: str, allow_relaxation: bool | None) -> bool:
-    """根据显式参数与自然语言关键词判断是否禁止放宽条件。"""
-    return allow_relaxation is False or any(kw in user_query for kw in _FORBID_RELAXATION_KEYWORDS)
-
-
 class ScreenerPlannerAgent:
     """自适应策略规划智能体。负责策略编译与反馈调节。"""
 
@@ -120,10 +102,15 @@ class ScreenerPlannerAgent:
         elif trend_filter is False:
             trend_hint = "\n【参数约束】: trend_filter 必须设为 false。\n"
 
-        is_forbid = _is_relaxation_forbidden(user_query, allow_relaxation)
+        relaxation_hint = ""
+        if allow_relaxation is True:
+            relaxation_hint = "\n【参数约束】: allow_relaxation 必须设为 true。\n"
+        elif allow_relaxation is False:
+            relaxation_hint = "\n【参数约束】: allow_relaxation 必须设为 false。\n"
+
         user_prompt = (
             f"【用户自然语言选股诉求】:\n{user_query}\n"
-            f"{breadth_text}{trend_hint}\n"
+            f"{breadth_text}{trend_hint}{relaxation_hint}\n"
             "请深入解析用户意图，生成规范的结构化选股策略（ScreenerStrategy）。\n"
             "要求:\n"
             "1. 提取 target_industry(如'半导体'、'汽车'、'医药'等，全市场则为 null)；\n"
@@ -145,15 +132,15 @@ class ScreenerPlannerAgent:
             )
             if trend_filter is not None:
                 strategy.trend_filter = trend_filter
-            if is_forbid:
-                strategy.allow_relaxation = False
+            if allow_relaxation is not None:
+                strategy.allow_relaxation = allow_relaxation
             return strategy
         except Exception as exc:
             logger.warning("选股策略编译调用 LLM 失败，回退规则生成: %s", exc)
             return self._build_fallback_strategy(
                 user_query,
                 trend_filter=trend_filter,
-                allow_relaxation=False if is_forbid else allow_relaxation,
+                allow_relaxation=allow_relaxation,
             )
 
     def adjust_strategy(
@@ -271,7 +258,6 @@ class ScreenerPlannerAgent:
             if trend_filter is not None
             else any(kw in user_query for kw in ("趋势", "均线", "多头", "右侧", "上升通道"))
         )
-        is_forbid = _is_relaxation_forbidden(user_query, allow_relaxation)
         return ScreenerStrategy(
             strategy_name=f"{industry or '全市场'}量化筛选策略",
             target_industry=industry,
@@ -282,5 +268,5 @@ class ScreenerPlannerAgent:
             trend_filter=is_trend,
             min_candidates=3,
             max_candidates=8,
-            allow_relaxation=not is_forbid,
+            allow_relaxation=True if allow_relaxation is None else allow_relaxation,
         )

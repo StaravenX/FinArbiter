@@ -12,37 +12,6 @@ from fin_arbiter.research.data.market_data import normalize_stock_code
 
 logger = logging.getLogger(__name__)
 
-CATALYST_POSITIVE_KEYWORDS = [
-    "增持",
-    "买入",
-    "中标",
-    "合作",
-    "获批",
-    "突破",
-    "回购",
-    "分红",
-    "增长",
-    "设立",
-    "投资",
-    "复苏",
-    "扩产",
-]
-
-RISK_NEGATIVE_KEYWORDS = [
-    "减持",
-    "质押",
-    "立案",
-    "违规",
-    "处罚",
-    "问询",
-    "亏损",
-    "诉讼",
-    "警示",
-    "下调",
-    "解禁",
-    "担保",
-]
-
 
 def fetch_stock_news(stock_code: str, max_items: int = 5) -> list[dict[str, Any]]:
     """获取标的权威财经新闻列表。
@@ -225,25 +194,10 @@ def fetch_news_fact(
                 f"[{re_item['org']} {re_item['date']}] 评级:{re_item['rating']} 观点:{re_item['title']}"
             )
 
-    # 4. 关键催化与风险事件识别
-    positive_catalysts: list[str] = []
-    risk_warnings: list[str] = []
-
-    all_texts = headline_summaries + official_announcements + industry_macro_events
-    for text in all_texts:
-        if any(kw in text for kw in CATALYST_POSITIVE_KEYWORDS):
-            positive_catalysts.append(text)
-        if any(kw in text for kw in RISK_NEGATIVE_KEYWORDS):
-            risk_warnings.append(text)
-
-    has_positive = len(positive_catalysts) > 0
-    has_risk = len(risk_warnings) > 0
-
-    # 5. 客观事实摘要合成
+    # 4. 客观事实摘要合成
     summary_parts = [
         f"标的 {clean_code} 截至基准日 {current_date}：",
         f"抓取核心新闻 {len(headline_summaries)} 条，官方公告 {len(official_announcements)} 条，机构研报 {len(industry_macro_events)} 篇；",
-        f"正面催化事件 {len(positive_catalysts)} 项，潜在排雷警示 {len(risk_warnings)} 项；",
         f"主要事件: {headline_summaries[0] if headline_summaries else '近期暂无高权重资讯'}；",
         f"最新公告: {official_announcements[0] if official_announcements else '近期暂无重大公告'}。",
     ]
@@ -255,10 +209,6 @@ def fetch_news_fact(
         headline_summaries=headline_summaries,
         official_announcements=official_announcements,
         industry_macro_events=industry_macro_events,
-        positive_catalysts=positive_catalysts,
-        risk_warnings=risk_warnings,
         upcoming_calendar_events=[],
-        has_positive_catalyst=has_positive,
-        has_risk_warning=has_risk,
         summary=summary,
     )
