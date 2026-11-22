@@ -1,12 +1,35 @@
 """研究服务调度领域模型与流式事件契约定义。"""
 
+import uuid
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate
+
+
+class ArchiveReceiptStatus(StrEnum):
+    """持久化归档状态枚举。"""
+
+    NOT_REQUESTED = "NOT_REQUESTED"
+    SAVED = "SAVED"
+    FAILED = "FAILED"
+
+
+class ArchiveReceipt(BaseModel):
+    """投研研究与评估结果持久化归档凭据。"""
+
+    status: ArchiveReceiptStatus = Field(
+        default=ArchiveReceiptStatus.NOT_REQUESTED,
+        description="归档状态: NOT_REQUESTED | SAVED | FAILED",
+    )
+    research_id: uuid.UUID | None = Field(default=None, description="研究档案 ID")
+    decision_ids: list[uuid.UUID] = Field(default_factory=list, description="评估结果档案 ID 列表")
+    error: str | None = Field(default=None, description="归档失败时的错误提示")
 
 
 class ScreenerFailureResult(BaseModel):
@@ -62,6 +85,9 @@ class DispatchArtifacts(BaseModel):
     arbitration_reports: list[ArbitrationResult] = Field(
         default_factory=list, description="多空分析与综合评估报告列表"
     )
+    account_positions: AccountPositionsSnapshot | None = Field(
+        default=None, description="可信账户持仓与资金快照"
+    )
     failed_arbitrations: list[ToolCallRecord] = Field(
         default_factory=list, description="综合评估失败的工具调用记录"
     )
@@ -83,6 +109,7 @@ class DispatchResponse(BaseModel):
         default_factory=DispatchArtifacts, description="结构化业务底稿"
     )
     total_elapsed: float = Field(default=0.0, description="总耗时(秒)")
+    archive: ArchiveReceipt = Field(default_factory=ArchiveReceipt, description="持久化归档凭据")
 
 
 class DispatchStreamEvent(BaseModel):

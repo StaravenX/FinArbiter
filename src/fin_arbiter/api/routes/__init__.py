@@ -1,6 +1,7 @@
 """API 路由模块。"""
 
 from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
+from fin_arbiter.api.routes.archives import router as archives_router
 from fin_arbiter.api.routes.dispatch import router as dispatch_router
 from fin_arbiter.api.routes.health import router as health_router
 from fin_arbiter.api.routes.portfolio import router as portfolio_router
@@ -8,6 +9,7 @@ from fin_arbiter.api.routes.screener import router as screener_router
 
 __all__ = [
     "arbitrate_router",
+    "archives_router",
     "dispatch_router",
     "health_router",
     "portfolio_router",

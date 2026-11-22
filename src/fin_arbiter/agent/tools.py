@@ -3,13 +3,17 @@
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from fin_arbiter.agent.schema import ScreenerFailureResult
 from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.records.context import (
+    build_stock_holding_context,
+    get_current_account_binding,
+)
 from fin_arbiter.research.analysts.schema import AnalystDimension, AnalystReportsBundle
 from fin_arbiter.research.analysts.team import AnalystTeam
 from fin_arbiter.research.judgement.schema import ArbitrationResult
@@ -19,7 +23,9 @@ from fin_arbiter.research.screener.engine import (
 )
 from fin_arbiter.research.screener.industry import IndustryLookupError
 from fin_arbiter.research.screener.pipeline import AdaptiveScreenerPipeline
-from fin_arbiter.research.workflow import FinArbiter
+
+if TYPE_CHECKING:
+    from fin_arbiter.research.workflow import FinArbiter
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +100,14 @@ class _ArbitrateArguments(_ToolArguments):
     is_holding: StrictBool = Field(default=False, description="当前是否已持有该标的")
     cost_price: float | None = Field(default=None, ge=0, description="持仓成本价，未持仓填 null")
     holding_shares: int = Field(default=0, ge=0, description="当前持仓股数")
+    current_position_pct: float | None = Field(
+        default=None, ge=0, le=100, description="当前持仓仓位占比百分比(0~100)"
+    )
     include_chart: StrictBool = Field(default=False, description="是否绘制K线形态图表")
+
+
+class _AccountPositionsArguments(_ToolArguments):
+    pass
 
 
 _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
@@ -119,6 +132,11 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
             "对单只 A 股按需并发调用指定维度分析师（fundamental/technical/sentiment/news），"
             "仅做事实采掘与研报解读，不触发多空辩论与买卖评估；仅在全面分析时留空 dimensions。"
         ),
+    ),
+    (
+        "get_account_positions",
+        _AccountPositionsArguments,
+        "读取当前服务端绑定的可信投资组合账户可用资金、持仓标的、持仓股数、成本、市值与账本版本。",
     ),
     (
         "arbitrate_stock",
@@ -232,20 +250,74 @@ class DispatchToolExecutor:
 
         return "\n".join(parts), bundle
 
+    async def get_account_positions(self, **kwargs: Any) -> tuple[str, Any]:
+        """读取当前服务端绑定的投资组合账户持仓与可用资金。"""
+        _AccountPositionsArguments.model_validate(kwargs)
+        binding = get_current_account_binding()
+        if binding is None:
+            return "【账户不可用】当前会话未绑定可信投资组合账户，无法读取持仓与资金事实。", None
+
+        snap = binding.snapshot
+        lines = [
+            f"【可信投资组合账户: {binding.account_name}】",
+            f"账户模式: {binding.account_mode}，账本版本: {snap.account_version}，可用现金: {snap.cash} 元",
+        ]
+        if snap.total_equity is not None:
+            lines.append(
+                f"账户总权益: {snap.total_equity} 元，持仓总市值: {snap.total_market_value or 0} 元"
+            )
+        else:
+            lines.append("账户总权益: 未知（部分持仓标的缺失行情或有效日期，无法完整估值）")
+
+        if snap.positions:
+            lines.append("当前持仓明细:")
+            for p in snap.positions:
+                items = [f"- {p.stock_code}: 持仓 {p.quantity} 股，加权成本 {p.average_cost} 元"]
+                items.append(
+                    f"现价 {p.current_price} 元，市值 {p.market_value} 元"
+                    if p.current_price is not None
+                    else "现价与市值未知"
+                )
+                items.append(
+                    f"浮动盈亏 {p.unrealized_pnl_pct}%"
+                    if p.unrealized_pnl_pct is not None
+                    else "浮动盈亏未知"
+                )
+                items.append(
+                    f"仓位占比 {p.position_pct}%"
+                    if p.position_pct is not None
+                    else "仓位占比未知"
+                )
+                items.append(
+                    f"保守可卖 {p.sellable_shares} 股，行情日期: {p.trade_date or '未知'}，"
+                    f"来源: {p.quote_source or '未知'}"
+                )
+                lines.append("，".join(items))
+        else:
+            lines.append("当前无存量股票持仓（零持仓）")
+        return "\n".join(lines), snap
+
     async def arbitrate_stock(self, **kwargs: Any) -> tuple[str, Any]:
         """对单只 A 股执行四维分析、多空辩论与综合风险评估。"""
         args = _ArbitrateArguments.model_validate(kwargs)
         code = args.stock_code.strip()
-        ctx = StockHoldingContext(
-            stock_code=code,
-            is_holding=args.is_holding,
-            cost_price=float(args.cost_price) if args.cost_price is not None else 0.0,
-            holding_shares=args.holding_shares,
-        )
+        binding = get_current_account_binding()
+        if binding is not None:
+            ctx = build_stock_holding_context(stock_code=code, binding=binding)
+        else:
+            ctx = StockHoldingContext(
+                stock_code=code,
+                is_holding=args.is_holding,
+                cost_price=float(args.cost_price) if args.cost_price is not None else 0.0,
+                holding_shares=args.holding_shares,
+                current_position_pct=args.current_position_pct,
+            )
 
         handler = self.arbitrate_handler
         if handler is None:
             if self._default_arbiter is None:
+                from fin_arbiter.research.workflow import FinArbiter
+
                 self._default_arbiter = FinArbiter()
             handler = self._default_arbiter.arbitrate_async
 
@@ -271,6 +343,9 @@ class DispatchToolExecutor:
                 f"评估摘要: {dec.executive_summary}",
             ]
         )
+        if res.execution_check is not None:
+            chk = res.execution_check
+            lines.append(f"执行约束校验: {chk.status} ({'; '.join(chk.reasons)})")
         return "\n".join(lines), res
 
     async def _safe_tool_call(

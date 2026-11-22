@@ -1,20 +1,38 @@
 """研究服务智能体交互路由。
 
-提供基于 LangChain 编排的同步对话与 SSE 流式事件推送接口。
+提供基于 LangChain 编排的同步对话与 SSE 流式事件推送接口，并支持持仓账户绑定与投研档案持久化。
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from fin_arbiter.agent.dispatcher import DispatcherAgent
-from fin_arbiter.agent.schema import DispatchStreamEvent
+from fin_arbiter.agent.schema import DispatchResponse, DispatchStreamEvent
 from fin_arbiter.api.dto.dispatch import DispatchChatRequest, DispatchChatResponse
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.database import (
+    DatabaseUnavailableError,
+    DatabaseUnconfiguredError,
+)
+from fin_arbiter.records.archives import archive_dispatch_result, extract_model_info
+from fin_arbiter.records.context import (
+    AccountBinding,
+    AccountBindingError,
+    AccountConfigurationError,
+    BoundAccountNotFoundError,
+    bound_account_context,
+    resolve_account_binding,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +43,35 @@ router = APIRouter(prefix="/dispatch", tags=["投资研究"])
 def get_dispatcher() -> DispatcherAgent:
     """提供共享的 LangChain 调度实例。"""
     return DispatcherAgent()
+
+
+async def _prepare_dispatch(
+    req: DispatchChatRequest,
+) -> tuple[AccountBinding | None, datetime, dict[str, Any]]:
+    """校验归档/账户前置依赖并解析绑定账户快照。"""
+    if req.archive and not settings.database_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="数据库连接未配置",
+        )
+
+    binding: AccountBinding | None = None
+    if req.use_account:
+        try:
+            binding = await asyncio.to_thread(resolve_account_binding)
+        except BoundAccountNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except (
+            AccountConfigurationError,
+            AccountBindingError,
+            DatabaseUnconfiguredError,
+            DatabaseUnavailableError,
+            SQLAlchemyError,
+        ) as exc:
+            detail = str(exc) if isinstance(exc, AccountConfigurationError) else "数据库服务不可用"
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail) from exc
+
+    return binding, datetime.now(UTC), req.model_dump(mode="json")
 
 
 @router.post(
@@ -38,23 +85,35 @@ async def chat_endpoint(
     dispatcher: Annotated[DispatcherAgent, Depends(get_dispatcher)],
 ) -> DispatchChatResponse:
     """研究服务同步决策接口。"""
+    binding, started_at, request_snapshot = await _prepare_dispatch(req)
     try:
-        res = await dispatcher.chat_async(
-            user_query=req.query,
-            history=req.history,
-            max_steps=req.max_steps,
-        )
-        return DispatchChatResponse(
-            code=status.HTTP_200_OK,
-            message="成功",
-            data=res,
-        )
+        with bound_account_context(binding):
+            res = await dispatcher.chat_async(
+                user_query=req.query,
+                history=req.history,
+                max_steps=req.max_steps,
+            )
     except Exception:
         logger.exception("交互异常")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="发生异常",
         ) from None
+
+    if req.archive:
+        res = await archive_dispatch_result(
+            res,
+            request_payload=request_snapshot,
+            started_at=started_at,
+            completed_at=datetime.now(UTC),
+            model_info=extract_model_info(),
+        )
+
+    return DispatchChatResponse(
+        code=status.HTTP_200_OK,
+        message="成功",
+        data=res,
+    )
 
 
 @router.post(
@@ -67,16 +126,42 @@ async def stream_endpoint(
     dispatcher: Annotated[DispatcherAgent, Depends(get_dispatcher)],
 ) -> StreamingResponse:
     """研究服务 SSE 流式交互接口。"""
-    events = dispatcher.stream_chat(
-        user_query=req.query,
-        history=req.history,
-        max_steps=req.max_steps,
-    )
+    binding, started_at, request_snapshot = await _prepare_dispatch(req)
+    with bound_account_context(binding):
+        events = dispatcher.stream_chat(
+            user_query=req.query,
+            history=req.history,
+            max_steps=req.max_steps,
+        )
 
     async def _sse_generator() -> AsyncGenerator[str]:
+        aiter_events = aiter(events)
         try:
-            async for ev in events:
+            while True:
+                with bound_account_context(binding):
+                    try:
+                        ev = await anext(aiter_events)
+                    except StopAsyncIteration:
+                        break
+
+                if ev.event == "complete" and req.archive and ev.data:
+                    persisted = await archive_dispatch_result(
+                        DispatchResponse.model_validate(ev.data),
+                        request_payload=request_snapshot,
+                        started_at=started_at,
+                        completed_at=datetime.now(UTC),
+                        model_info=extract_model_info(),
+                    )
+                    ev = DispatchStreamEvent(
+                        event=ev.event,
+                        stage=ev.stage,
+                        message=ev.message,
+                        data=persisted.model_dump(),
+                    )
+
                 yield f"data: {ev.model_dump_json()}\n\n"
+                if ev.event in {"complete", "error"}:
+                    break
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -89,7 +174,8 @@ async def stream_endpoint(
             yield f"data: {err_ev.model_dump_json()}\n\n"
         finally:
             if hasattr(events, "aclose"):
-                await events.aclose()
+                with bound_account_context(binding):
+                    await events.aclose()
 
     return StreamingResponse(
         _sse_generator(),

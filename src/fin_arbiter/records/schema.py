@@ -91,6 +91,7 @@ class LedgerEntryCreateRequest(BaseModel):
     fees: Decimal = Field(default=Decimal(0), description="交易费用")
     quantity: int | None = Field(default=None, gt=0, description="标的成交股数")
     stock_code: str | None = Field(default=None, description="6位股票代码")
+    decision_id: uuid.UUID | None = Field(default=None, description="关联评估结果档案 ID")
     reverses_entry_id: uuid.UUID | None = Field(default=None, description="冲正目标分录 ID")
     note: str | None = Field(default=None, max_length=512, description="备注说明")
     occurred_at: datetime | None = Field(default=None, description="业务发生时间，默认当前时间")
@@ -138,6 +139,7 @@ class LedgerEntryResponse(BaseModel):
     fees: Decimal
     quantity: int | None
     stock_code: str | None
+    decision_id: uuid.UUID | None = None
     reverses_entry_id: uuid.UUID | None
     note: str | None
     occurred_at: datetime
@@ -177,3 +179,123 @@ class SnapshotResponse(BaseModel):
     positions: list[PositionSnapshot]
     total_realized_pnl: Decimal
     as_of: datetime | None
+
+
+class AccountValuationPosition(BaseModel):
+    """单只标的估值与持仓明细。"""
+
+    stock_code: str = Field(..., description="标的代码")
+    quantity: int = Field(..., description="当前持仓股数")
+    average_cost: Decimal = Field(..., description="加权持仓成本单价")
+    remaining_total_cost: Decimal = Field(..., description="剩余总成本基准")
+    current_price: Decimal | None = Field(default=None, description="行情参考单价")
+    market_value: Decimal | None = Field(default=None, description="当前市值")
+    unrealized_pnl: Decimal | None = Field(default=None, description="浮动盈亏金额")
+    unrealized_pnl_pct: Decimal | None = Field(default=None, description="浮动盈亏百分比")
+    position_pct: Decimal | None = Field(default=None, description="持仓占账户总权益百分比")
+    quote_source: str | None = Field(default=None, description="行情数据源标识")
+    trade_date: str | None = Field(default=None, description="行情交易日期")
+    sellable_shares: int = Field(default=0, ge=0, description="保守估算可卖股数")
+
+
+class AccountPositionsSnapshot(BaseModel):
+    """账户资产估值完整快照。"""
+
+    account_id: uuid.UUID = Field(..., description="账户 ID")
+    account_name: str = Field(..., description="账户名称")
+    mode: AccountMode = Field(..., description="账户模式")
+    account_version: int = Field(..., description="账本版本号")
+    cash: Decimal = Field(..., description="可用资金")
+    positions: list[AccountValuationPosition] = Field(default_factory=list, description="持仓估值明细列表")
+    total_market_value: Decimal | None = Field(default=None, description="持仓总市值")
+    total_equity: Decimal | None = Field(default=None, description="账户总权益")
+    valuation_complete: bool = Field(default=True, description="全持仓估值与日期是否完整")
+    as_of: datetime | None = Field(default=None, description="数据切片业务时刻")
+
+
+class DecisionArchiveSummary(BaseModel):
+    """评估结果档案摘要。"""
+
+    id: uuid.UUID = Field(description="评估结果档案唯一标识")
+    research_id: uuid.UUID = Field(description="所属研究档案唯一标识")
+    ordinal: int = Field(description="同次研究内顺序标识")
+    stock_code: str = Field(description="标的股票代码")
+    rating: str = Field(description="评估评级动作")
+    dates: dict[str, Any] = Field(description="数据源真实日期快照")
+    completed_at: datetime | None = Field(default=None, description="所属研究完成时刻")
+    account_id: uuid.UUID | None = Field(default=None, description="绑定的账户 ID")
+    account_version: int | None = Field(default=None, description="账本版本号")
+    context_source: str | None = Field(default=None, description="上下文来源 (ACCOUNT/HYPOTHETICAL)")
+
+    @field_validator("completed_at")
+    @classmethod
+    def normalize_completed_at(cls, v: datetime | None) -> datetime | None:
+        return ensure_utc(v)
+
+
+class DecisionArchiveDetail(DecisionArchiveSummary):
+    """评估结果档案完整详情，直接返回落库快照。"""
+
+    report_payload: dict[str, Any] = Field(description="完整综合评估结果底稿快照")
+
+
+class LinkedTradeDetail(BaseModel):
+    """评估结果关联的成交明细。"""
+
+    id: uuid.UUID = Field(description="成交分录 ID")
+    account_id: uuid.UUID = Field(description="账户 ID")
+    sequence: int = Field(description="账本序号")
+    kind: str = Field(description="分录类型 (BUY/SELL)")
+    stock_code: str = Field(description="标的代码")
+    quantity: int = Field(description="成交股数")
+    price: Decimal = Field(description="成交单价")
+    fees: Decimal = Field(default=Decimal(0), description="费用")
+    occurred_at: datetime = Field(description="业务发生时间")
+    decision_id: uuid.UUID = Field(description="关联评估结果档案 ID")
+    is_reversed: bool = Field(default=False, description="是否已被冲正更正")
+    reversal_entry_id: uuid.UUID | None = Field(default=None, description="更正冲正分录 ID")
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, v: datetime) -> datetime:
+        res = ensure_utc(v)
+        assert res is not None
+        return res
+
+
+class ResearchArchiveSummary(BaseModel):
+    """研究档案列表摘要。"""
+
+    id: uuid.UUID = Field(description="研究档案唯一标识")
+    query: str = Field(description="原始用户提问")
+    started_at: datetime = Field(description="研究启动时刻")
+    completed_at: datetime = Field(description="研究完成时刻")
+    decision_ids: list[uuid.UUID] = Field(default_factory=list, description="包含的评估结果 ID 列表")
+    stock_codes: list[str] = Field(default_factory=list, description="涉及的标的代码列表")
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def normalize_timestamps(cls, v: datetime) -> datetime:
+        res = ensure_utc(v)
+        assert res is not None
+        return res
+
+
+class ResearchArchiveDetail(BaseModel):
+    """研究档案完整详情，直接返回落库快照。"""
+
+    id: uuid.UUID = Field(description="研究档案唯一标识")
+    query: str = Field(description="原始用户提问")
+    started_at: datetime = Field(description="研究启动时刻")
+    completed_at: datetime = Field(description="研究完成时刻")
+    request_payload: dict[str, Any] = Field(description="请求参数快照")
+    response_payload: dict[str, Any] = Field(description="研究服务完整响应快照")
+    model_info: dict[str, Any] = Field(default_factory=dict, description="模型配置信息")
+    decisions: list[DecisionArchiveSummary] = Field(default_factory=list, description="评估结果摘要列表")
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def normalize_timestamps(cls, v: datetime) -> datetime:
+        res = ensure_utc(v)
+        assert res is not None
+        return res

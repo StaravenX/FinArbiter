@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from decimal import Decimal
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
@@ -25,6 +26,28 @@ class RatingAction(str, Enum):
     HOLD = "HOLD"
     REDUCE = "REDUCE"
     HIGH_RISK_AVOID = "HIGH_RISK_AVOID"
+
+
+class ExecutionCheckStatus(StrEnum):
+    """执行约束检查状态。"""
+
+    PASSED = "PASSED"
+    BLOCKED = "BLOCKED"
+
+
+class ExecutionCheckResult(BaseModel):
+    """程序化执行约束检查结果。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: ExecutionCheckStatus = Field(description="约束检查状态: PASSED / BLOCKED")
+    reasons: list[str] = Field(default_factory=list, description="校验说明或阻断原因列表")
+    required_cash: Decimal | None = Field(default=None, description="增配所需资金估算 (元)")
+    available_cash: Decimal | None = Field(default=None, description="账户可用现金 (元)")
+    required_reduction_shares: int | None = Field(default=None, description="减配折算卖出股数估算")
+    sellable_shares: int | None = Field(default=None, description="保守估算可卖股数")
+    account_version_at_check: int | None = Field(default=None, description="校验时账户版本号")
+    is_hypothetical: bool = Field(default=False, description="是否为假设分析")
 
 
 class EntryTranche(BaseModel):
@@ -161,5 +184,6 @@ class ArbitrationResult(BaseModel):
     debate_record: FullDebateRecord = Field(description="多空分析实录与备忘录")
     decision: FinalArbitrationDecision = Field(description="投资与风险评估结果")
     holding_context: StockHoldingContext = Field(description="标的账户持仓上下文")
+    execution_check: ExecutionCheckResult | None = Field(default=None, description="程序化执行约束检查结果")
     stage_elapsed: dict[str, float] = Field(default_factory=dict, description="各审级阶段耗时(秒)")
     total_elapsed: float = Field(default=0.0, description="全流程执行总耗时(秒)")

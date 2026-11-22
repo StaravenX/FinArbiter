@@ -16,9 +16,16 @@ class StockHoldingContext(BaseModel):
     stock_code: str = Field(description="股票代码")
     stock_name: str | None = Field(default=None, description="股票名称")
     is_holding: bool = Field(default=False, description="是否为存量持仓标的")
-    cost_price: float = Field(default=0.0, description="持仓成本均价")
-    holding_shares: int = Field(default=0, description="持仓股数")
-    unrealized_pnl_pct: float = Field(default=0.0, description="当前浮动盈亏百分比")
+    cost_price: float | None = Field(default=0.0, ge=0, allow_inf_nan=False, description="持仓成本均价")
+    holding_shares: int = Field(default=0, ge=0, description="持仓股数")
+    unrealized_pnl_pct: float | None = Field(default=0.0, allow_inf_nan=False, description="当前浮动盈亏百分比")
+    current_position_pct: float | None = Field(
+        default=None, ge=0, le=100, allow_inf_nan=False, description="当前持仓仓位占比百分比"
+    )
+    source: str = Field(default="HYPOTHETICAL", description="上下文来源: ACCOUNT / HYPOTHETICAL")
+    account_id: str | None = Field(default=None, description="绑定的账户 ID")
+    account_version: int | None = Field(default=None, description="账本版本号")
+    sellable_shares: int | None = Field(default=None, ge=0, description="保守估算可卖股数")
 
 
 class ArbitrateStreamEvent(BaseModel):
@@ -55,6 +62,8 @@ from fin_arbiter.research.debate.schema import (
 from fin_arbiter.research.judgement.schema import (
     ArbitrationResult,
     EntryTranche,
+    ExecutionCheckResult,
+    ExecutionCheckStatus,
     FinalArbitrationDecision,
     RatingAction,
 )
@@ -69,6 +78,8 @@ __all__ = [
     "DebateMemo",
     "DebateRound",
     "EntryTranche",
+    "ExecutionCheckResult",
+    "ExecutionCheckStatus",
     "FinalArbitrationDecision",
     "FullDebateRecord",
     "FundamentalFact",

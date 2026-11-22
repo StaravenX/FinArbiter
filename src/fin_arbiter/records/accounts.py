@@ -9,14 +9,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from fin_arbiter.records.ledger import LedgerReplayError, ensure_utc, replay_ledger
-from fin_arbiter.records.models import LedgerEntry, PortfolioAccount
+from fin_arbiter.records.models import (
+    DecisionArchive,
+    LedgerEntry,
+    PortfolioAccount,
+    ResearchArchive,
+)
 from fin_arbiter.records.schema import (
     CreateAccountRequest,
+    LedgerEntryCreateRequest,
     LedgerEntryKind,
     PositionSnapshot,
     RecordEntriesRequest,
     SnapshotResponse,
 )
+from fin_arbiter.research.data.market_data import normalize_stock_code
 
 
 class AccountNotFoundError(Exception):
@@ -60,6 +67,37 @@ def list_accounts(session: Session) -> list[PortfolioAccount]:
     )
 
 
+def _validate_decision_link(
+    session: Session,
+    account: PortfolioAccount,
+    req_entry: LedgerEntryCreateRequest,
+    occurred_at: datetime,
+) -> None:
+    """校验成交分录与关联评估结果档案的标的一致性、账户归属与时间因果顺序。"""
+    if req_entry.decision_id is None:
+        return
+    if req_entry.kind not in (LedgerEntryKind.BUY, LedgerEntryKind.SELL):
+        raise InvalidLedgerOperationError(f"{req_entry.kind} 分录的 decision_id 须为空")
+
+    row = session.execute(
+        select(DecisionArchive, ResearchArchive.completed_at)
+        .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .where(DecisionArchive.id == req_entry.decision_id)
+    ).first()
+    if row is None:
+        raise InvalidLedgerOperationError(f"关联评估结果不存在: {req_entry.decision_id}")
+    decision, completed_at = row
+
+    if normalize_stock_code(decision.stock_code) != normalize_stock_code(req_entry.stock_code or ""):
+        raise InvalidLedgerOperationError("关联评估结果标的代码与成交分录不一致")
+    if decision.account_id is not None and decision.account_id != account.id:
+        raise InvalidLedgerOperationError("关联评估结果归属于其他账户")
+
+    completed_utc = ensure_utc(completed_at)
+    if completed_utc is not None and completed_utc > occurred_at:
+        raise InvalidLedgerOperationError("评估结果完成时间须早于或等于成交时间")
+
+
 def record_entries(
     session: Session,
     account_id: uuid.UUID,
@@ -94,6 +132,8 @@ def record_entries(
         if occurred_at is None:
             occurred_at = datetime.now(UTC)
 
+        _validate_decision_link(session, account, req_entry, occurred_at)
+
         candidate_entries.append(
             LedgerEntry(
                 id=uuid.uuid4(),
@@ -105,6 +145,7 @@ def record_entries(
                 fees=req_entry.fees,
                 quantity=req_entry.quantity,
                 stock_code=req_entry.stock_code,
+                decision_id=req_entry.decision_id,
                 reverses_entry_id=req_entry.reverses_entry_id,
                 note=req_entry.note,
                 occurred_at=occurred_at,

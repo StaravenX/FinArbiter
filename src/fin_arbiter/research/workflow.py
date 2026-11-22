@@ -12,6 +12,12 @@ from langchain_openai import ChatOpenAI
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
+from fin_arbiter.records.advice import check_execution_constraints
+from fin_arbiter.records.context import (
+    AccountBinding,
+    build_stock_holding_context,
+    get_current_account_binding,
+)
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.analysts.team import AnalystTeam
 from fin_arbiter.research.debate.arena import DebateArena
@@ -19,6 +25,7 @@ from fin_arbiter.research.debate.schema import FullDebateRecord
 from fin_arbiter.research.judgement.judge import JudgementJudge
 from fin_arbiter.research.judgement.schema import (
     ArbitrationResult,
+    ExecutionCheckResult,
     FinalArbitrationDecision,
 )
 
@@ -52,6 +59,37 @@ class FinArbiter:
             model_name=self.quick_model,
         )
 
+    @staticmethod
+    def _prepare_holding_context(
+        stock_code: str,
+        context: StockHoldingContext | None,
+        binding: AccountBinding | None,
+    ) -> StockHoldingContext:
+        if binding is None and context is None:
+            return StockHoldingContext(stock_code=stock_code, is_holding=False)
+        if binding is None and context is not None and context.source != "ACCOUNT":
+            return context
+        return build_stock_holding_context(stock_code=stock_code, context=context, binding=binding)
+
+    @staticmethod
+    def _refresh_hypothetical_pnl(context: StockHoldingContext, current_price: float) -> None:
+        if context.source == "ACCOUNT":
+            return
+        if context.is_holding and context.cost_price and context.cost_price > 0 and current_price > 0:
+            context.unrealized_pnl_pct = round((current_price / context.cost_price - 1) * 100, 2)
+
+    @staticmethod
+    def _evaluate_execution_check(
+        decision: FinalArbitrationDecision,
+        holding_ctx: StockHoldingContext,
+        binding: AccountBinding | None,
+    ) -> ExecutionCheckResult:
+        return check_execution_constraints(
+            decision=decision,
+            holding_context=holding_ctx,
+            snapshot=binding.snapshot if binding is not None else None,
+        )
+
     async def arbitrate_async(
         self,
         stock_code: str,
@@ -61,7 +99,8 @@ class FinArbiter:
         """执行异步综合评估流水线。"""
         start_all = time.perf_counter()
         stage_elapsed: dict[str, float] = {}
-        holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
+        binding = get_current_account_binding()
+        holding_ctx = self._prepare_holding_context(stock_code, holding_context, binding)
 
         t0 = time.perf_counter()
         tech_kwargs = {"include_chart": include_chart} if include_chart else None
@@ -70,6 +109,8 @@ class FinArbiter:
             technical_kwargs=tech_kwargs,
         )
         stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
+        if bundle.technical_fact is not None:
+            self._refresh_hypothetical_pnl(holding_ctx, bundle.technical_fact.current_price)
 
         t1 = time.perf_counter()
         loop = asyncio.get_running_loop()
@@ -95,6 +136,7 @@ class FinArbiter:
             ),
         )
         stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
+        execution_check = self._evaluate_execution_check(decision, holding_ctx, binding)
 
         return ArbitrationResult(
             stock_code=stock_code,
@@ -102,6 +144,7 @@ class FinArbiter:
             debate_record=debate_record,
             decision=decision,
             holding_context=holding_ctx,
+            execution_check=execution_check,
             stage_elapsed=stage_elapsed,
             total_elapsed=round(time.perf_counter() - start_all, 2),
         )
@@ -115,7 +158,8 @@ class FinArbiter:
         """执行流式综合评估推演生成器，按阶段发射事件帧。"""
         start_all = time.perf_counter()
         stage_elapsed: dict[str, float] = {}
-        holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
+        binding = get_current_account_binding()
+        holding_ctx = self._prepare_holding_context(stock_code, holding_context, binding)
 
         # 阶段一：四大分析师并发初审
         yield ArbitrateStreamEvent(
@@ -131,6 +175,8 @@ class FinArbiter:
             technical_kwargs=tech_kwargs,
         )
         stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
+        if bundle.technical_fact is not None:
+            self._refresh_hypothetical_pnl(holding_ctx, bundle.technical_fact.current_price)
 
         yield ArbitrateStreamEvent(
             event="analyst_ready",
@@ -195,6 +241,7 @@ class FinArbiter:
             ),
         )
         stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
+        execution_check = self._evaluate_execution_check(decision, holding_ctx, binding)
         total_elapsed = round(time.perf_counter() - start_all, 2)
 
         # 全流程闭环完成
@@ -212,6 +259,7 @@ class FinArbiter:
                 "risk_reward_ratio": decision.risk_reward_ratio,
                 "review_conditions": decision.review_conditions,
                 "executive_summary": decision.executive_summary,
+                "execution_check": execution_check.model_dump(mode="json"),
                 "total_elapsed": total_elapsed,
             },
         )

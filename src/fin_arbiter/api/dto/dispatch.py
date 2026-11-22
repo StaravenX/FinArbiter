@@ -26,6 +26,14 @@ class DispatchChatRequest(BaseModel):
         le=10,
         description="最大自主思考与工具调用步数限制",
     )
+    use_account: bool = Field(
+        default=False,
+        description="是否绑定当前配置的持仓账本账户进行约束校验",
+    )
+    archive: bool = Field(
+        default=False,
+        description="是否持久化保存本次投研与评估结果档案",
+    )
 
 
 class DispatchChatResponse(ApiResponse[DispatchResponse]):

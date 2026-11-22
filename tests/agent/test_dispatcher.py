@@ -233,6 +233,7 @@ async def test_create_tools_returns_native_tools():
         "resolve_stock_code",
         "filter_stocks",
         "run_analysts",
+        "get_account_positions",
         "arbitrate_stock",
     ]
     assert all(t.response_format == "content_and_artifact" for t in tools)

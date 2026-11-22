@@ -1,4 +1,4 @@
--- 持仓账户与交易流水表结构定义
+-- 持仓账户、投研档案与交易流水表结构定义
 
 CREATE TABLE IF NOT EXISTS portfolio_accounts (
     id UUID PRIMARY KEY,
@@ -8,6 +8,43 @@ CREATE TABLE IF NOT EXISTS portfolio_accounts (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT ck_portfolio_accounts_mode CHECK (mode IN ('REAL', 'SIMULATION', 'BACKTEST'))
 );
+
+CREATE TABLE IF NOT EXISTS research_archives (
+    id UUID PRIMARY KEY,
+    query TEXT NOT NULL,
+    stock_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    started_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    completed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    request_payload JSONB NOT NULL,
+    response_payload JSONB NOT NULL,
+    model_info JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS ix_research_archives_completed_id
+    ON research_archives (completed_at, id);
+CREATE INDEX IF NOT EXISTS ix_research_archives_stock_codes
+    ON research_archives USING gin (stock_codes);
+
+CREATE TABLE IF NOT EXISTS decision_archives (
+    id UUID PRIMARY KEY,
+    research_id UUID NOT NULL REFERENCES research_archives (id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    stock_code VARCHAR(16) NOT NULL,
+    rating VARCHAR(32) NOT NULL,
+    dates JSONB NOT NULL,
+    report_payload JSONB NOT NULL,
+    account_id UUID REFERENCES portfolio_accounts (id) ON DELETE SET NULL,
+    account_version BIGINT,
+    context_source VARCHAR(32),
+    CONSTRAINT uq_decision_archives_research_ordinal UNIQUE (research_id, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS ix_decision_archives_research_id
+    ON decision_archives (research_id);
+CREATE INDEX IF NOT EXISTS ix_decision_archives_stock_code
+    ON decision_archives (stock_code);
+CREATE INDEX IF NOT EXISTS ix_decision_archives_rating
+    ON decision_archives (rating);
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id UUID PRIMARY KEY,
@@ -19,6 +56,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     fees NUMERIC(28, 8) NOT NULL DEFAULT 0,
     quantity BIGINT,
     stock_code VARCHAR(16),
+    decision_id UUID REFERENCES decision_archives (id) ON DELETE SET NULL,
     reverses_entry_id UUID REFERENCES ledger_entries (id) ON DELETE RESTRICT,
     note TEXT,
     occurred_at TIMESTAMP WITH TIME ZONE NOT NULL,
@@ -31,3 +69,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_ledger_entries_account_reverses
     WHERE reverses_entry_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_ledger_entries_account_occurred_at
     ON ledger_entries (account_id, occurred_at);
+CREATE INDEX IF NOT EXISTS ix_ledger_entries_decision_id
+    ON ledger_entries (decision_id);

@@ -111,15 +111,25 @@ def format_facts_summary(
 
     holding_text = ""
     if holding_context:
-        holding_text = (
-            f"=== 账户持仓上下文 ===\n"
-            f"- 标的代码: {holding_context.stock_code}\n"
-            f"- 标的简称: {holding_context.stock_name or '未知'}\n"
-            f"- 是否为现有持仓: {'是' if holding_context.is_holding else '否 (空仓候选)'}\n"
-            f"- 持仓成本均价: {holding_context.cost_price} 元\n"
-            f"- 当前持仓股数: {holding_context.holding_shares} 股\n"
-            f"- 浮动盈亏比例: {holding_context.unrealized_pnl_pct:.2f}%\n"
+        pnl_str = (
+            f"{holding_context.unrealized_pnl_pct:.2f}%"
+            if holding_context.unrealized_pnl_pct is not None
+            else "未知"
         )
+        lines = [
+            "=== 账户持仓上下文 ===",
+            f"- 标的代码: {holding_context.stock_code}",
+            f"- 标的简称: {holding_context.stock_name or '未知'}",
+            f"- 是否为现有持仓: {'是' if holding_context.is_holding else '否 (空仓候选)'}",
+            f"- 持仓成本均价: {holding_context.cost_price} 元",
+            f"- 当前持仓股数: {holding_context.holding_shares} 股",
+            f"- 浮动盈亏比例: {pnl_str}",
+        ]
+        if holding_context.current_position_pct is not None:
+            lines.append(f"- 当前仓位占比: {holding_context.current_position_pct:.2f}%")
+        if holding_context.sellable_shares is not None:
+            lines.append(f"- 保守可卖股数: {holding_context.sellable_shares} 股")
+        holding_text = "\n".join(lines) + "\n"
 
     return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}".strip()
 

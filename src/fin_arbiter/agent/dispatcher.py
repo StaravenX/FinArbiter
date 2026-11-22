@@ -23,6 +23,9 @@ from fin_arbiter.agent.schema import (
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
 from fin_arbiter.core.llm import get_chat_model
+from fin_arbiter.records.advice import check_aggregate_cash_constraints
+from fin_arbiter.records.context import get_current_account_binding
+from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.judgement.schema import ArbitrationResult
@@ -31,13 +34,17 @@ from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningRe
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是投资研究助手。
-你可自由调用 4 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
+你可自由调用 5 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
 1. `resolve_stock_code`: 在全市场行情表中按股票名称或代码片段查询 6 位代码。
 2. `filter_stocks`: 执行自适应选股初筛（策略解析、本地多因子初筛与动态调参收敛）。
 3. `run_analysts`: 对单只股票按需并发调用指定维度分析师（`fundamental`/`technical`/`sentiment`/`news`），仅做事实采掘与解读。
-4. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算）。
+4. `get_account_positions`: 读取当前服务端绑定的可信投资组合账户可用资金、持仓明细与账本版本。
+5. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算）。
 
 【调度准则】：
+- 持仓与账户事实：
+  * 若用户询问“我的持仓”、“账户资金”、“当前组合怎么样”，优先调用 `get_account_positions` 获取真实账本与估值快照；
+  * `arbitrate_stock` 在已绑定账户时会自动采用可信账户持仓事实。
 - 标的识别与查询：
   * 若用户给出股票代码，以该代码为准直接调用下游工具；
   * 用户提供中文名称时先调用 `resolve_stock_code` 核对代码；名称有歧义或匹配多只股票时先向用户确认；
@@ -122,6 +129,15 @@ def _format_arbitration_report(
     elif decision.review_conditions:
         lines.append("重新评估条件: " + "；".join(decision.review_conditions))
 
+    if report.execution_check is not None:
+        chk = report.execution_check
+        detail_parts = [f"执行约束校验: {chk.status}"]
+        if chk.account_version_at_check is not None:
+            detail_parts.append(f"账户版本 {chk.account_version_at_check}")
+        if chk.reasons:
+            detail_parts.append("; ".join(chk.reasons))
+        lines.append(" | ".join(detail_parts))
+
     if candidate is not None:
         metadata = candidate.matched_factors
         fact = report.bundle.fundamental_fact
@@ -171,6 +187,45 @@ def _format_analyst_bundle(bundle: AnalystReportsBundle) -> str:
     return "\n".join(lines)
 
 
+def _format_account_positions(ap: AccountPositionsSnapshot) -> str:
+    """格式化绑定账户的可信资金与持仓估值快照。"""
+    lines = [
+        f"【可信投资组合账户事实: {ap.account_name}】",
+        f"账户模式: {ap.mode}，账本版本: {ap.account_version}，可用现金: {ap.cash} 元",
+    ]
+    if ap.total_equity is not None:
+        lines.append(f"账户总权益: {ap.total_equity} 元，持仓总市值: {ap.total_market_value or 0} 元")
+    else:
+        lines.append("账户总权益: 未知（部分持仓标的缺失行情或有效日期，无法完整估值）")
+
+    if ap.positions:
+        lines.append("持仓明细:")
+        for p in ap.positions:
+            items = [
+                f"- {p.stock_code}: 持仓 {p.quantity} 股，成本 {p.average_cost} 元",
+                f"现价 {p.current_price} 元" if p.current_price is not None else "现价 未知",
+                f"浮动盈亏 {p.unrealized_pnl_pct}%" if p.unrealized_pnl_pct is not None else "浮动盈亏 未知",
+                f"仓位占比 {p.position_pct}%" if p.position_pct is not None else "仓位占比 未知",
+                f"保守可卖 {p.sellable_shares} 股",
+                f"行情日期: {p.trade_date or '未知'}，来源: {p.quote_source or '未知'}",
+            ]
+            lines.append("，".join(items))
+    else:
+        lines.append("当前无存量持仓（零持仓）")
+    return "\n".join(lines)
+
+
+def _apply_account_final_checks(artifacts: DispatchArtifacts) -> None:
+    """在生成终稿前补齐账户快照并对多标的增配执行合并现金校验。"""
+    binding = get_current_account_binding()
+    if binding is None:
+        return
+    if artifacts.account_positions is None:
+        artifacts.account_positions = binding.snapshot
+    if artifacts.arbitration_reports:
+        check_aggregate_cash_constraints(artifacts.arbitration_reports, binding.cash)
+
+
 def _record_tool_artifact(
     tc_name: str,
     text_summary: str,
@@ -193,6 +248,8 @@ def _record_tool_artifact(
             artifacts.screening_candidates = artifact_obj
             if text_summary and text_summary not in artifacts.screening_summaries:
                 artifacts.screening_summaries.append(text_summary)
+    elif tc_name == "get_account_positions" and isinstance(artifact_obj, AccountPositionsSnapshot):
+        artifacts.account_positions = artifact_obj
     elif tc_name == "run_analysts" and artifact_obj is not None:
         artifacts.analyst_bundles.append(artifact_obj)
     elif tc_name == "arbitrate_stock":
@@ -251,6 +308,7 @@ class DispatcherAgent:
             and artifacts.screener_failure is None
             and not artifacts.screening_summaries
             and not artifacts.screening_candidates
+            and artifacts.account_positions is None
         ):
             final_text = answer
             if artifacts.exhausted:
@@ -271,6 +329,9 @@ class DispatcherAgent:
             return group, candidate_order.get(report.stock_code, len(candidate_order))
 
         blocks: list[str] = []
+        if artifacts.account_positions is not None:
+            blocks.append(_format_account_positions(artifacts.account_positions))
+
         if artifacts.screening_candidates:
             blocks.append(
                 f"最终候选 {len(artifacts.screening_candidates)} 只，已完成 {len(reports)} 只。"
@@ -439,6 +500,7 @@ class DispatcherAgent:
         cleaned_text = re.sub(
             r"<｜[^>]+｜>.*?(?:</｜[^>]+｜>|$)", "", final_answer_text, flags=re.DOTALL
         ).strip() or "投研分析完成。"
+        _apply_account_final_checks(artifacts)
         answer = self._finalize_answer(cleaned_text, artifacts, max_steps=max_steps)
 
         yield DispatchStreamEvent(
