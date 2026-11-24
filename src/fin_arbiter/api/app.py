@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from fin_arbiter.api.routes.arbitrate import router as arbitrate_router
 from fin_arbiter.api.routes.archives import router as archives_router
+from fin_arbiter.api.routes.backtests import router as backtests_router
 from fin_arbiter.api.routes.dispatch import router as dispatch_router
 from fin_arbiter.api.routes.health import router as health_router
 from fin_arbiter.api.routes.portfolio import router as portfolio_router
@@ -37,6 +38,7 @@ def create_app() -> FastAPI:
     api_v1_router = APIRouter(prefix="/api/v1")
     api_v1_router.include_router(arbitrate_router)
     api_v1_router.include_router(archives_router)
+    api_v1_router.include_router(backtests_router)
     api_v1_router.include_router(dispatch_router)
     api_v1_router.include_router(portfolio_router)
     api_v1_router.include_router(screener_router)

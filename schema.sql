@@ -71,3 +71,19 @@ CREATE INDEX IF NOT EXISTS ix_ledger_entries_account_occurred_at
     ON ledger_entries (account_id, occurred_at);
 CREATE INDEX IF NOT EXISTS ix_ledger_entries_decision_id
     ON ledger_entries (decision_id);
+
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id UUID PRIMARY KEY,
+    mode VARCHAR(32) NOT NULL,
+    source_account_id UUID REFERENCES portfolio_accounts (id) ON DELETE SET NULL,
+    source_account_version BIGINT,
+    frozen_input JSONB NOT NULL,
+    result_payload JSONB NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT ck_backtest_runs_mode CHECK (mode IN ('LEDGER_REPLAY', 'DECISION_SIMULATION'))
+);
+
+CREATE INDEX IF NOT EXISTS ix_backtest_runs_mode_created
+    ON backtest_runs (mode, created_at);
+CREATE INDEX IF NOT EXISTS ix_backtest_runs_source_account
+    ON backtest_runs (source_account_id);
