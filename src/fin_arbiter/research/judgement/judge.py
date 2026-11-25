@@ -79,6 +79,7 @@ class JudgementJudge:
         debate_memo: DebateMemo | dict[str, Any] | str | None = None,
         holding_context: StockHoldingContext | None = None,
         current_price: float | None = None,
+        memory_evidence: str | None = None,
     ) -> FinalArbitrationDecision:
         """统筹全部事实研报与多空备忘录，做出投资与风险评估。"""
         if bundle is not None:
@@ -108,11 +109,17 @@ class JudgementJudge:
 
         memo_str = self._format_memo(debate_memo)
         price_hint = f"当前基准价格: {current_price} 元\n" if current_price is not None else ""
+        memory_hint = (
+            f"\n\n{memory_evidence}"
+            if memory_evidence and memory_evidence.strip()
+            else ""
+        )
         user_prompt = (
             f"【标的代码】: {stock_code}\n"
             f"{price_hint}\n"
             f"【四大分析师客观研报底稿】:\n{facts_summary}\n\n"
-            f"【多空分析辩论备忘录】:\n{memo_str}\n\n"
+            f"【多空分析辩论备忘录】:\n{memo_str}"
+            f"{memory_hint}\n\n"
             "【评估决议任务】:\n"
             "请依据客观事实研报底稿与多空博弈备忘录，做出最终投资决议：\n"
             "1. 结合持仓上下文，对比当前介入收益、等待观望的踏空机会成本与可量化止损下的风险边界，判定投资评级与建议持仓周期；\n"

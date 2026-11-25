@@ -1,6 +1,6 @@
 """研究服务智能体交互路由。
 
-提供基于 LangChain 编排的同步对话与 SSE 流式事件推送接口，并支持持仓账户绑定与投研档案持久化。
+提供基于 LangChain 编排的同步对话与 SSE 流式事件推送接口，并支持持仓账户绑定、反思记忆与投研档案持久化。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from fin_arbiter.core.database import (
     DatabaseUnavailableError,
     DatabaseUnconfiguredError,
 )
+from fin_arbiter.memory.service import MemoryContext, memory_context_scope
 from fin_arbiter.records.archives import archive_dispatch_result, extract_model_info
 from fin_arbiter.records.context import (
     AccountBinding,
@@ -47,13 +48,15 @@ def get_dispatcher() -> DispatcherAgent:
 
 async def _prepare_dispatch(
     req: DispatchChatRequest,
-) -> tuple[AccountBinding | None, datetime, dict[str, Any]]:
-    """校验归档/账户前置依赖并解析绑定账户快照。"""
-    if req.archive and not settings.database_url:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="数据库连接未配置",
+) -> tuple[AccountBinding | None, MemoryContext | None, datetime, dict[str, Any]]:
+    """校验账户/记忆/归档前置依赖并构建请求作用域上下文。"""
+    if (req.archive or req.use_memory) and not settings.database_url:
+        detail = (
+            "启用记忆检索需要先配置数据库"
+            if req.use_memory and not req.archive
+            else "数据库连接未配置"
         )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
 
     binding: AccountBinding | None = None
     if req.use_account:
@@ -71,7 +74,17 @@ async def _prepare_dispatch(
             detail = str(exc) if isinstance(exc, AccountConfigurationError) else "数据库服务不可用"
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail) from exc
 
-    return binding, datetime.now(UTC), req.model_dump(mode="json")
+    started_at = datetime.now(UTC)
+    memory_ctx = MemoryContext(as_of=started_at, use_memory=True) if req.use_memory else None
+    return binding, memory_ctx, started_at, req.model_dump(mode="json")
+
+
+def _archive_model_info(req: DispatchChatRequest, started_at: datetime) -> dict[str, Any]:
+    info = extract_model_info()
+    if req.use_memory:
+        info["use_memory"] = True
+        info["memory_as_of"] = started_at.isoformat()
+    return info
 
 
 @router.post(
@@ -85,9 +98,9 @@ async def chat_endpoint(
     dispatcher: Annotated[DispatcherAgent, Depends(get_dispatcher)],
 ) -> DispatchChatResponse:
     """研究服务同步决策接口。"""
-    binding, started_at, request_snapshot = await _prepare_dispatch(req)
+    binding, memory_ctx, started_at, request_snapshot = await _prepare_dispatch(req)
     try:
-        with bound_account_context(binding):
+        with bound_account_context(binding), memory_context_scope(memory_ctx):
             res = await dispatcher.chat_async(
                 user_query=req.query,
                 history=req.history,
@@ -106,7 +119,7 @@ async def chat_endpoint(
             request_payload=request_snapshot,
             started_at=started_at,
             completed_at=datetime.now(UTC),
-            model_info=extract_model_info(),
+            model_info=_archive_model_info(req, started_at),
         )
 
     return DispatchChatResponse(
@@ -126,8 +139,8 @@ async def stream_endpoint(
     dispatcher: Annotated[DispatcherAgent, Depends(get_dispatcher)],
 ) -> StreamingResponse:
     """研究服务 SSE 流式交互接口。"""
-    binding, started_at, request_snapshot = await _prepare_dispatch(req)
-    with bound_account_context(binding):
+    binding, memory_ctx, started_at, request_snapshot = await _prepare_dispatch(req)
+    with bound_account_context(binding), memory_context_scope(memory_ctx):
         events = dispatcher.stream_chat(
             user_query=req.query,
             history=req.history,
@@ -138,7 +151,7 @@ async def stream_endpoint(
         aiter_events = aiter(events)
         try:
             while True:
-                with bound_account_context(binding):
+                with bound_account_context(binding), memory_context_scope(memory_ctx):
                     try:
                         ev = await anext(aiter_events)
                     except StopAsyncIteration:
@@ -150,7 +163,7 @@ async def stream_endpoint(
                         request_payload=request_snapshot,
                         started_at=started_at,
                         completed_at=datetime.now(UTC),
-                        model_info=extract_model_info(),
+                        model_info=_archive_model_info(req, started_at),
                     )
                     ev = DispatchStreamEvent(
                         event=ev.event,
@@ -174,7 +187,7 @@ async def stream_endpoint(
             yield f"data: {err_ev.model_dump_json()}\n\n"
         finally:
             if hasattr(events, "aclose"):
-                with bound_account_context(binding):
+                with bound_account_context(binding), memory_context_scope(memory_ctx):
                     await events.aclose()
 
     return StreamingResponse(

@@ -12,6 +12,7 @@ from langchain_openai import ChatOpenAI
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
+from fin_arbiter.memory.service import fetch_memory_evidence_for_judge
 from fin_arbiter.records.advice import check_execution_constraints
 from fin_arbiter.records.context import (
     AccountBinding,
@@ -125,6 +126,7 @@ class FinArbiter:
         stage_elapsed["debate"] = round(time.perf_counter() - t1, 2)
 
         t2 = time.perf_counter()
+        evidence_text, mem_prov = await asyncio.to_thread(fetch_memory_evidence_for_judge, stock_code)
         decision: FinalArbitrationDecision = await loop.run_in_executor(
             None,
             lambda: self.judge.judge(
@@ -133,6 +135,7 @@ class FinArbiter:
                 debate_record=debate_record,
                 holding_context=holding_ctx,
                 current_price=bundle.technical_fact.current_price,
+                memory_evidence=evidence_text,
             ),
         )
         stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
@@ -145,6 +148,7 @@ class FinArbiter:
             decision=decision,
             holding_context=holding_ctx,
             execution_check=execution_check,
+            memory_provenance=mem_prov.model_dump(mode="json"),
             stage_elapsed=stage_elapsed,
             total_elapsed=round(time.perf_counter() - start_all, 2),
         )
@@ -230,6 +234,7 @@ class FinArbiter:
         )
 
         t2 = time.perf_counter()
+        evidence_text, mem_prov = await asyncio.to_thread(fetch_memory_evidence_for_judge, stock_code)
         decision: FinalArbitrationDecision = await loop.run_in_executor(
             None,
             lambda: self.judge.judge(
@@ -238,6 +243,7 @@ class FinArbiter:
                 debate_record=debate_record,
                 holding_context=holding_ctx,
                 current_price=bundle.technical_fact.current_price,
+                memory_evidence=evidence_text,
             ),
         )
         stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
@@ -260,6 +266,7 @@ class FinArbiter:
                 "review_conditions": decision.review_conditions,
                 "executive_summary": decision.executive_summary,
                 "execution_check": execution_check.model_dump(mode="json"),
+                "memory_provenance": mem_prov.model_dump(mode="json"),
                 "total_elapsed": total_elapsed,
             },
         )

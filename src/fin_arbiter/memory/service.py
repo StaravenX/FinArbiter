@@ -1,0 +1,527 @@
+"""单表观察结算、深度复盘编排、点时检索与作用域注入服务。"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session
+
+from fin_arbiter.backtest.data import serialize_canonical
+from fin_arbiter.backtest.models import BacktestRun
+from fin_arbiter.core.database import get_db_session
+from fin_arbiter.memory.generation import (
+    EvidenceValidationError,
+    ReflectionGenerationError,
+    build_evidence_catalog,
+    build_fact_reflection_summary,
+    generate_structured_reflection,
+)
+from fin_arbiter.memory.models import AgentMemory
+from fin_arbiter.memory.schema import (
+    ActualExecutionResult,
+    AdviceEvaluationResult,
+    AgentMemoryResponse,
+    MemoryCreateRequest,
+    MemoryProvenanceRecord,
+    MemorySearchItem,
+    MemorySearchQuery,
+    MemorySearchResponse,
+    MemoryStatus,
+    ReflectionGenerateRequest,
+    ReflectionType,
+    SettlementCreateRequest,
+    StructuredReflectionAnalysis,
+)
+from fin_arbiter.memory.settlement import (
+    calculate_available_at,
+    compute_trading_calendar_timeline,
+    determine_memory_status,
+    evaluate_actual_execution,
+    evaluate_advice_settlement,
+)
+from fin_arbiter.records.ledger import ensure_utc
+from fin_arbiter.records.models import DecisionArchive, LedgerEntry, ResearchArchive
+
+logger = logging.getLogger(__name__)
+
+
+class MemoryServiceError(Exception):
+    """反思记忆服务基础异常。"""
+
+
+class MemoryNotFoundError(MemoryServiceError):
+    """观察记录、关联裁决或回测记录不存在。"""
+
+
+class InvalidMemoryOperationError(MemoryServiceError):
+    """观察结算或复盘操作条件不合法。"""
+
+
+def _to_response(m: AgentMemory) -> AgentMemoryResponse:
+    advice = AdviceEvaluationResult.model_validate(m.advice_result) if m.advice_result else None
+    actual = ActualExecutionResult.model_validate(m.actual_result) if m.actual_result else None
+    structured = (
+        StructuredReflectionAnalysis.model_validate(m.structured_analysis)
+        if m.structured_analysis
+        else None
+    )
+    return AgentMemoryResponse(
+        id=m.id,
+        decision_id=m.decision_id,
+        observation_days=m.observation_days,
+        industry=m.industry,
+        strategy=m.strategy,
+        start_date=m.start_date,
+        due_date=m.due_date,
+        due_at=m.due_at,
+        status=MemoryStatus(m.status),
+        backtest_run_id=m.backtest_run_id,
+        replay_run_id=m.replay_run_id,
+        settled_at=m.settled_at,
+        available_at=m.available_at,
+        advice_result=advice,
+        actual_result=actual,
+        data_gaps=list(m.data_gaps or []),
+        reflection_type=ReflectionType(m.reflection_type) if m.reflection_type else None,
+        stock_code=m.stock_code,
+        rating=m.rating,
+        summary=m.summary,
+        structured_analysis=structured,
+        evidence_limitations=list(m.evidence_limitations or []),
+        model_name=m.model_name,
+        created_at=m.created_at,
+        updated_at=m.updated_at,
+    )
+
+
+def create_memory_observation(
+    session: Session,
+    request: MemoryCreateRequest,
+) -> AgentMemoryResponse:
+    """为指定评估结果档案创建观察计划记录。"""
+    row = session.execute(
+        select(DecisionArchive, ResearchArchive.completed_at)
+        .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .where(DecisionArchive.id == request.decision_id)
+    ).first()
+    if row is None:
+        raise MemoryNotFoundError(f"评估结果档案不存在: {request.decision_id}")
+    decision, completed_at = row
+
+    start_date, due_date, due_at = compute_trading_calendar_timeline(
+        reference_time=completed_at,
+        observation_days=request.observation_days,
+    )
+    now = datetime.now(UTC)
+    industry = (request.industry or "").strip() or "UNKNOWN"
+    strategy = (request.strategy or "").strip() or "UNKNOWN"
+
+    memory = AgentMemory(
+        id=uuid.uuid4(),
+        decision_id=decision.id,
+        observation_days=request.observation_days,
+        industry=industry,
+        strategy=strategy,
+        start_date=start_date,
+        due_date=due_date,
+        due_at=due_at,
+        status=MemoryStatus.PENDING.value,
+        stock_code=decision.stock_code,
+        rating=decision.rating,
+        data_gaps=[],
+        evidence_limitations=[],
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(memory)
+    session.flush()
+    return _to_response(memory)
+
+
+def get_memory(session: Session, memory_id: uuid.UUID) -> AgentMemoryResponse:
+    """按 ID 获取单条观察记忆记录。"""
+    memory = session.execute(
+        select(AgentMemory).where(AgentMemory.id == memory_id)
+    ).scalar_one_or_none()
+    if memory is None:
+        raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
+    return _to_response(memory)
+
+
+def list_memories(
+    session: Session,
+    *,
+    decision_id: uuid.UUID | None = None,
+    status: MemoryStatus | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[AgentMemoryResponse]:
+    """分页查询观察记忆列表。"""
+    stmt = select(AgentMemory)
+    if decision_id is not None:
+        stmt = stmt.where(AgentMemory.decision_id == decision_id)
+    if status is not None:
+        stmt = stmt.where(AgentMemory.status == status.value)
+    rows = (
+        session.execute(
+            stmt.order_by(AgentMemory.created_at.desc(), AgentMemory.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        .scalars()
+        .all()
+    )
+    return [_to_response(m) for m in rows]
+
+
+def _load_linked_trades(
+    session: Session, decision_id: uuid.UUID, cutoff: datetime
+) -> list[dict[str, Any]]:
+    trades = list(
+        session.execute(
+            select(LedgerEntry)
+            .where(LedgerEntry.decision_id == decision_id)
+            .order_by(LedgerEntry.sequence.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not trades:
+        return []
+
+    trade_ids = [t.id for t in trades]
+    reversals = list(
+        session.execute(
+            select(LedgerEntry).where(
+                LedgerEntry.kind == "REVERSAL",
+                LedgerEntry.reverses_entry_id.in_(trade_ids),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    cutoff_utc = ensure_utc(cutoff) or cutoff
+    rows = [*trades, *reversals]
+    result: list[dict[str, Any]] = []
+    for e in rows:
+        occ = ensure_utc(e.occurred_at)
+        if occ is not None and occ > cutoff_utc:
+            continue
+        result.append(
+            {
+                "id": e.id,
+                "kind": e.kind,
+                "quantity": e.quantity,
+                "price": e.price,
+                "fees": e.fees,
+                "reverses_entry_id": e.reverses_entry_id,
+                "occurred_at": occ,
+            }
+        )
+    return result
+
+
+def settle_memory(
+    session: Session,
+    memory_id: uuid.UUID,
+    request: SettlementCreateRequest,
+) -> AgentMemoryResponse:
+    """对观察记忆执行建议侧与实际侧结算，满足条件时落成 FACT_ONLY 经验。"""
+    memory = session.execute(
+        select(AgentMemory).where(AgentMemory.id == memory_id)
+    ).scalar_one_or_none()
+    if memory is None:
+        raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
+
+    decision = session.execute(
+        select(DecisionArchive).where(DecisionArchive.id == memory.decision_id)
+    ).scalar_one_or_none()
+    if decision is None:
+        raise InvalidMemoryOperationError(f"关联裁决档案已丢失: {memory.decision_id}")
+
+    backtest_run: BacktestRun | None = None
+    if request.backtest_run_id is not None:
+        backtest_run = session.execute(
+            select(BacktestRun).where(BacktestRun.id == request.backtest_run_id)
+        ).scalar_one_or_none()
+        if backtest_run is None:
+            raise InvalidMemoryOperationError(f"未找到模拟回测记录: {request.backtest_run_id}")
+
+    replay_run: BacktestRun | None = None
+    if request.replay_run_id is not None:
+        replay_run = session.execute(
+            select(BacktestRun).where(BacktestRun.id == request.replay_run_id)
+        ).scalar_one_or_none()
+        if replay_run is None:
+            raise InvalidMemoryOperationError(f"未找到账本回放记录: {request.replay_run_id}")
+
+    now = ensure_utc(request.as_of) or datetime.now(UTC)
+    advice_res, advice_gaps, advice_avail_at = evaluate_advice_settlement(
+        decision=decision,
+        backtest_run=backtest_run,
+        start_date=memory.start_date,
+        due_date=memory.due_date,
+    )
+    linked_trades = _load_linked_trades(session, decision.id, cutoff=now)
+    actual_res, actual_gaps = evaluate_actual_execution(
+        linked_trades=linked_trades,
+        replay_run=replay_run,
+        decision=decision,
+        start_date=memory.start_date,
+        due_at=memory.due_at,
+        cutoff_time=now,
+    )
+
+    overall_status = determine_memory_status(memory.due_at, advice_res, now)
+    memory.status = overall_status.value
+    memory.backtest_run_id = request.backtest_run_id
+    memory.replay_run_id = request.replay_run_id
+    memory.settled_at = now
+    memory.available_at = calculate_available_at(memory.due_at, advice_avail_at, now)
+    memory.advice_result = serialize_canonical(advice_res.model_dump(mode="json"))
+    memory.actual_result = serialize_canonical(actual_res.model_dump(mode="json"))
+    memory.data_gaps = [*advice_gaps, *actual_gaps]
+    memory.updated_at = now
+
+    obs_bars: list[dict[str, Any]] = []
+    if backtest_run is not None:
+        bundle = ((backtest_run.frozen_input or {}).get("request") or {}).get("data_bundle") or {}
+        for bar in bundle.get("bars") or []:
+            if bar.get("stock_code") != decision.stock_code:
+                continue
+            td = str(bar.get("trade_date") or "")[:10]
+            if memory.start_date.isoformat() <= td <= memory.due_date.isoformat():
+                obs_bars.append(bar)
+
+    memory.evidence_snapshot = serialize_canonical({"observation_bars": obs_bars})
+    if overall_status == MemoryStatus.SETTLED:
+        summary_text, limitations = build_fact_reflection_summary(
+            stock_code=memory.stock_code,
+            industry=memory.industry,
+            strategy=memory.strategy,
+            rating=memory.rating,
+            observation_days=memory.observation_days,
+            advice_result=advice_res,
+            actual_result=actual_res,
+        )
+        memory.reflection_type = ReflectionType.FACT_ONLY.value
+        memory.summary = summary_text
+        memory.evidence_limitations = limitations
+        memory.structured_analysis = None
+        memory.model_name = None
+
+    session.flush()
+    return _to_response(memory)
+
+
+def generate_memory_reflection(
+    session: Session,
+    memory_id: uuid.UUID,
+    request: ReflectionGenerateRequest,
+    *,
+    model: BaseChatModel | ChatOpenAI | None = None,
+    now: datetime | None = None,
+) -> AgentMemoryResponse:
+    """对已结算记忆调用模型执行深度可追溯复盘，原地升级为 ANALYZED。"""
+    memory = session.execute(
+        select(AgentMemory).where(AgentMemory.id == memory_id)
+    ).scalar_one_or_none()
+    if memory is None:
+        raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
+
+    row = session.execute(
+        select(DecisionArchive, ResearchArchive)
+        .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .where(DecisionArchive.id == memory.decision_id)
+    ).first()
+    if row is None:
+        raise InvalidMemoryOperationError(f"关联裁决档案已丢失: {memory.decision_id}")
+    decision, research = row
+
+    current_time = ensure_utc(now) or datetime.now(UTC)
+    try:
+        catalog = build_evidence_catalog(memory, decision, research, now=current_time)
+        analysis, summary_text, used_model = generate_structured_reflection(
+            catalog=catalog,
+            stock_code=memory.stock_code,
+            rating=memory.rating,
+            observation_days=memory.observation_days,
+            model_name=request.model_name,
+            model=model,
+        )
+    except (EvidenceValidationError, ReflectionGenerationError) as exc:
+        raise InvalidMemoryOperationError(str(exc)) from exc
+
+    memory.reflection_type = ReflectionType.ANALYZED.value
+    memory.summary = summary_text
+    memory.structured_analysis = analysis.model_dump(mode="json")
+    memory.evidence_limitations = analysis.evidence_limitations
+    memory.model_name = used_model
+    prev_avail = ensure_utc(memory.available_at) or current_time
+    memory.available_at = max(prev_avail, current_time)
+    memory.updated_at = current_time
+    session.flush()
+    return _to_response(memory)
+
+
+def _match_reasons(m: AgentMemory, query: MemorySearchQuery) -> list[str]:
+    reasons: list[str] = []
+    if query.stock_code and m.stock_code == query.stock_code:
+        reasons.append(f"标的代码匹配({m.stock_code})")
+    if query.industry and m.industry == query.industry and m.industry != "UNKNOWN":
+        reasons.append(f"同行业匹配({m.industry})")
+    if query.strategy and m.strategy == query.strategy and m.strategy != "UNKNOWN":
+        reasons.append(f"同策略匹配({m.strategy})")
+    return reasons or ["历史观察结算事实证据"]
+
+
+def search_memories(session: Session, query: MemorySearchQuery) -> MemorySearchResponse:
+    """严格按 Point-in-Time 可用时刻检索记忆，杜绝未来信息穿越。"""
+    as_of = ensure_utc(query.as_of) or datetime.now(UTC)
+    conditions = [
+        AgentMemory.status == MemoryStatus.SETTLED.value,
+        AgentMemory.available_at.is_not(None),
+        AgentMemory.available_at <= as_of,
+        AgentMemory.settled_at.is_not(None),
+        AgentMemory.settled_at <= as_of,
+        AgentMemory.due_at <= as_of,
+    ]
+    if query.stock_code:
+        conditions.append(AgentMemory.stock_code == query.stock_code)
+    if query.industry:
+        conditions.append(AgentMemory.industry == query.industry)
+    if query.strategy:
+        conditions.append(AgentMemory.strategy == query.strategy)
+
+    where_clause = and_(*conditions)
+    total = session.execute(select(func.count(AgentMemory.id)).where(where_clause)).scalar() or 0
+    rows = (
+        session.execute(
+            select(AgentMemory)
+            .where(where_clause)
+            .order_by(AgentMemory.available_at.desc(), AgentMemory.id.desc())
+            .offset(query.offset)
+            .limit(query.limit)
+        )
+        .scalars()
+        .all()
+    )
+    items = [MemorySearchItem(memory=_to_response(r), match_reasons=_match_reasons(r, query)) for r in rows]
+    return MemorySearchResponse(items=items, total=total, as_of=as_of)
+
+
+class MemoryContext:
+    """请求级反思记忆作用域配置。"""
+
+    def __init__(
+        self,
+        as_of: datetime,
+        use_memory: bool = True,
+        max_memories: int = 3,
+        max_chars: int = 1500,
+        session_factory: Callable[[], Generator[Session]] | None = None,
+    ) -> None:
+        self.as_of = ensure_utc(as_of) or as_of
+        self.use_memory = use_memory
+        self.max_memories = max_memories
+        self.max_chars = max_chars
+        self.session_factory = session_factory
+
+
+_current_memory_context: ContextVar[MemoryContext | None] = ContextVar(
+    "_current_memory_context", default=None
+)
+
+
+@contextmanager
+def memory_context_scope(context: MemoryContext | None) -> Generator[MemoryContext | None]:
+    """在作用域内绑定请求级反思记忆配置。"""
+    token = _current_memory_context.set(context)
+    try:
+        yield context
+    finally:
+        _current_memory_context.reset(token)
+
+
+def get_current_memory_context() -> MemoryContext | None:
+    """获取当前上下文中的反思记忆配置。"""
+    return _current_memory_context.get()
+
+
+def fetch_memory_evidence_for_judge(
+    stock_code: str,
+    session: Session | None = None,
+) -> tuple[str | None, MemoryProvenanceRecord]:
+    """在评估阶段按点时检索历史反思经验，供大模型综合参考。"""
+    ctx = get_current_memory_context()
+    if ctx is None or not ctx.use_memory:
+        return None, MemoryProvenanceRecord(use_memory=False, status="DISABLED")
+
+    as_of = ctx.as_of or datetime.now(UTC)
+
+    def _run_query(s: Session) -> tuple[str | None, MemoryProvenanceRecord]:
+        resp = search_memories(
+            s,
+            MemorySearchQuery(stock_code=stock_code, as_of=as_of, limit=ctx.max_memories, offset=0),
+        )
+        if not resp.items:
+            return None, MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY")
+
+        blocks: list[str] = []
+        hit_ids: list[str] = []
+        for it in resp.items:
+            m = it.memory
+            hit_ids.append(str(m.id))
+            label = (
+                f"模型可追溯复盘 ({m.model_name or 'LLM'})"
+                if m.reflection_type == ReflectionType.ANALYZED
+                else "客观事实摘要"
+            )
+            lines = [f"- [{label} | 标的: {m.stock_code} | 评级: {m.rating}] {m.summary or ''}"]
+            if m.evidence_limitations:
+                lines.append(f"  局限提示: {'；'.join(m.evidence_limitations)}")
+            blocks.append("\n".join(lines))
+
+        text = (
+            "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
+            + "\n\n".join(blocks)
+        )
+        if len(text) > ctx.max_chars:
+            text = text[: ctx.max_chars - 3] + "..."
+        return text, MemoryProvenanceRecord(
+            use_memory=True,
+            as_of=as_of,
+            hit_memory_ids=hit_ids,
+            injected_text_snapshot=text,
+            status="HIT",
+        )
+
+    try:
+        if session is not None:
+            return _run_query(session)
+        gen = ctx.session_factory() if ctx.session_factory is not None else get_db_session()
+        s = next(gen)
+        try:
+            return _run_query(s)
+        finally:
+            try:
+                next(gen)
+            except StopIteration:
+                pass
+    except Exception as exc:
+        logger.warning("记忆检索异常: %s", exc)
+        return None, MemoryProvenanceRecord(
+            use_memory=True,
+            as_of=as_of,
+            status="UNAVAILABLE",
+            error_reason=str(exc),
+        )

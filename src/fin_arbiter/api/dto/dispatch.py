@@ -30,6 +30,10 @@ class DispatchChatRequest(BaseModel):
         default=False,
         description="是否绑定当前配置的持仓账本账户进行约束校验",
     )
+    use_memory: bool = Field(
+        default=False,
+        description="是否启用基于历史观察结算的反思经验记忆",
+    )
     archive: bool = Field(
         default=False,
         description="是否持久化保存本次投研与评估结果档案",

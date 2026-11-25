@@ -189,5 +189,6 @@ class ArbitrationResult(BaseModel):
     decision: FinalArbitrationDecision = Field(description="投资与风险评估结果")
     holding_context: StockHoldingContext = Field(description="标的账户持仓上下文")
     execution_check: ExecutionCheckResult | None = Field(default=None, description="程序化执行约束检查结果")
+    memory_provenance: dict[str, Any] | None = Field(default=None, description="反思记忆检索与注入凭据")
     stage_elapsed: dict[str, float] = Field(default_factory=dict, description="各审级阶段耗时(秒)")
     total_elapsed: float = Field(default=0.0, description="全流程执行总耗时(秒)")

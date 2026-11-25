@@ -87,3 +87,43 @@ CREATE INDEX IF NOT EXISTS ix_backtest_runs_mode_created
     ON backtest_runs (mode, created_at);
 CREATE INDEX IF NOT EXISTS ix_backtest_runs_source_account
     ON backtest_runs (source_account_id);
+
+CREATE TABLE IF NOT EXISTS agent_memories (
+    id UUID PRIMARY KEY,
+    decision_id UUID NOT NULL REFERENCES decision_archives (id) ON DELETE CASCADE,
+    observation_days INTEGER NOT NULL,
+    industry VARCHAR(64) NOT NULL DEFAULT 'UNKNOWN',
+    strategy VARCHAR(64) NOT NULL DEFAULT 'UNKNOWN',
+    start_date DATE NOT NULL,
+    due_date DATE NOT NULL,
+    due_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+    backtest_run_id UUID REFERENCES backtest_runs (id) ON DELETE SET NULL,
+    replay_run_id UUID REFERENCES backtest_runs (id) ON DELETE SET NULL,
+    settled_at TIMESTAMP WITH TIME ZONE,
+    available_at TIMESTAMP WITH TIME ZONE,
+    advice_result JSONB,
+    actual_result JSONB,
+    data_gaps JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reflection_type VARCHAR(32),
+    stock_code VARCHAR(16) NOT NULL,
+    rating VARCHAR(32) NOT NULL,
+    summary TEXT,
+    structured_analysis JSONB,
+    evidence_limitations JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_snapshot JSONB,
+    model_name VARCHAR(64),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT ck_agent_memories_status CHECK (status IN ('PENDING', 'INSUFFICIENT_DATA', 'SETTLED')),
+    CONSTRAINT ck_agent_memories_reflection_type CHECK (
+        reflection_type IS NULL OR reflection_type IN ('FACT_ONLY', 'ANALYZED')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS ix_agent_memories_decision_id
+    ON agent_memories (decision_id);
+CREATE INDEX IF NOT EXISTS ix_agent_memories_status_available
+    ON agent_memories (status, available_at);
+CREATE INDEX IF NOT EXISTS ix_agent_memories_lookup
+    ON agent_memories (stock_code, industry, strategy);

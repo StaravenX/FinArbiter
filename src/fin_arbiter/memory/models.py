@@ -1,0 +1,92 @@
+"""观察结算与反思记忆单表持久化 ORM 模型定义。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    Uuid,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from fin_arbiter.core.database import Base
+
+_JSONVariant = JSON().with_variant(JSONB, "postgresql")
+
+
+class AgentMemory(Base):
+    """集观察计划、结算评估与反思经验于一体的单表实体。"""
+
+    __tablename__ = "agent_memories"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING', 'INSUFFICIENT_DATA', 'SETTLED')",
+            name="ck_agent_memories_status",
+        ),
+        CheckConstraint(
+            "reflection_type IS NULL OR reflection_type IN ('FACT_ONLY', 'ANALYZED')",
+            name="ck_agent_memories_reflection_type",
+        ),
+        Index("ix_agent_memories_status_available", "status", "available_at"),
+        Index("ix_agent_memories_lookup", "stock_code", "industry", "strategy"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    decision_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("decision_archives.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    observation_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    industry: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    strategy: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+
+    backtest_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("backtest_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    replay_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("backtest_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    advice_result: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
+    actual_result: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
+    data_gaps: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
+
+    reflection_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    stock_code: Mapped[str] = mapped_column(String(16), nullable=False)
+    rating: Mapped[str] = mapped_column(String(32), nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    structured_analysis: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
+    evidence_limitations: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
+    evidence_snapshot: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
