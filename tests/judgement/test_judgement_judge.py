@@ -370,3 +370,17 @@ def test_decision_entry_tranches_weighted_risk_reward():
     assert decision.entry_reference_basis == "分批比例加权均价"
     assert decision.entry_reference_price == 97.0
     assert decision.risk_reward_ratio == 4.0
+
+
+def test_decision_reduce_requires_exit_band():
+    with pytest.raises(ValueError, match="减仓评估结果必须提供完整的减仓价格区间"):
+        FinalArbitrationDecision(
+            stock_code="600519",
+            current_price=1680.0,
+            rating=RatingAction.REDUCE,
+            recommended_position_pct=10.0,
+            exit_price_low=1680.0,
+            exit_price_high=None,
+            executive_summary="缺失减仓上沿应校验失败",
+        )
+

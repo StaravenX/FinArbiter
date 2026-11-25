@@ -205,9 +205,53 @@ class SimulationEngine:
             (adjusted / rule.price_tick).to_integral_value(rounding=rounding) * rule.price_tick
         )
 
+    def _finalize_order_execution(
+        self,
+        trade_date: date,
+        at: datetime,
+        item: dict[str, Any],
+        bar: Any,
+        rule: StockTradingRule,
+        base_price: Decimal,
+        trigger_type: str,
+        base: dict[str, Any],
+    ) -> SimulatedOrder:
+        side = item["side"]
+        px = self.apply_slippage_and_tick(side, base_price, rule)
+        if px <= 0 or (
+            bar.has_price_limit
+            and bar.limit_down_price is not None
+            and bar.limit_up_price is not None
+            and not bar.limit_down_price <= px <= bar.limit_up_price
+        ):
+            return SimulatedOrder(**base, rejection_reason="SLIPPAGE_OUT_OF_BOUNDS")
+
+        outcome = (
+            self._match_buy(item["stock_code"], trade_date, px, item.get("target_amount", Decimal(0)), rule, base)
+            if side == OrderSide.BUY
+            else self._match_sell(item["stock_code"], trade_date, px, item, rule, base)
+        )
+        if isinstance(outcome, str):
+            return SimulatedOrder(**base, rejection_reason=outcome)
+
+        qty, fee, scaling = outcome
+        self.total_fees = quantize_8(self.total_fees + fee)
+        self.invariant()
+        base.update(
+            status=OrderStatus.FILLED,
+            executed_quantity=qty,
+            executed_price=px,
+            executed_fees=fee,
+            executed_at=at,
+            trigger_type=trigger_type,
+            scaling_reason=scaling,
+        )
+        return SimulatedOrder(**base)
+
     def match_orders_at_open(
         self, trade_date: date, pending_orders: list[dict[str, Any]]
-    ) -> list[SimulatedOrder]:
+    ) -> tuple[list[SimulatedOrder], list[dict[str, Any]]]:
+        """Stage 1 (09:30): 先卖后买撮合开盘可确定单，其余条件单延后至盘中 OHL 阶段结算。"""
         pending_orders.sort(
             key=lambda o: (
                 o["side"] != OrderSide.SELL,
@@ -216,7 +260,231 @@ class SimulationEngine:
                 str(o["decision_id"]),
             )
         )
-        return [self._match_single_order(trade_date, order) for order in pending_orders]
+        completed: list[SimulatedOrder] = []
+        deferred: list[dict[str, Any]] = []
+        day = self.data.all_calendar_days[trade_date]
+        at = day.open_time
+        assert at is not None
+
+        for item in pending_orders:
+            code, side = item["stock_code"], item["side"]
+            base: dict[str, Any] = {
+                "order_id": uuid.uuid5(uuid.UUID(str(item["decision_id"])), trade_date.isoformat()),
+                "decision_id": item["decision_id"],
+                "stock_code": code,
+                "side": side,
+                "order_date": trade_date,
+                "target_quantity": 0,
+                "target_amount": item.get("target_amount", Decimal(0)),
+                "target_position_ratio": item.get("target_position_ratio"),
+                "signal_time": item["signal_time"],
+                "status": OrderStatus.REJECTED,
+                "executed_quantity": 0,
+            }
+
+            if item.get("reject"):
+                completed.append(SimulatedOrder(**base, rejection_reason=item["reject"]))
+                continue
+            if at <= item["signal_time"]:
+                completed.append(SimulatedOrder(**base, rejection_reason="SIGNAL_NOT_AVAILABLE"))
+                continue
+
+            bar = self.data.get_bar(code, trade_date)
+            rule = self.data.find_effective_rule(code, trade_date, at)
+            if not rule:
+                completed.append(SimulatedOrder(**base, rejection_reason="RULE_NOT_FOUND"))
+                continue
+            if bar is None or bar.status_available_at > at:
+                completed.append(SimulatedOrder(**base, rejection_reason="MARKET_DATA_MISSING"))
+                continue
+            if bar.is_suspended:
+                completed.append(SimulatedOrder(**base, rejection_reason="SUSPENDED"))
+                continue
+            if bar.open_price is None or bar.open_available_at is None or bar.open_available_at > at:
+                completed.append(SimulatedOrder(**base, rejection_reason="MARKET_DATA_MISSING"))
+                continue
+
+            if item.get("liquidate"):
+                if (
+                    bar.has_price_limit
+                    and bar.limit_down_price is not None
+                    and bar.open_price <= bar.limit_down_price
+                ):
+                    completed.append(SimulatedOrder(**base, rejection_reason="LIMIT_DOWN_RESTRICTED"))
+                    continue
+                completed.append(
+                    self._finalize_order_execution(
+                        trade_date, at, item, bar, rule, bar.open_price, "MARKET_LIQUIDATE", base
+                    )
+                )
+                continue
+
+            c, d, stop = item.get("min_price"), item.get("max_price"), item.get("stop_loss_price")
+            if side == OrderSide.BUY:
+                if stop is not None and bar.open_price <= stop:
+                    completed.append(SimulatedOrder(**base, rejection_reason="BELOW_STOP_LOSS"))
+                    continue
+                open_hits = (
+                    (d is None or bar.open_price <= d)
+                    if stop is not None
+                    else ((c is None or bar.open_price >= c) and (d is None or bar.open_price <= d))
+                )
+                if open_hits:
+                    if (
+                        bar.has_price_limit
+                        and bar.limit_up_price is not None
+                        and bar.open_price >= bar.limit_up_price
+                    ):
+                        completed.append(SimulatedOrder(**base, rejection_reason="LIMIT_UP_RESTRICTED"))
+                        continue
+                    trig = "OPEN_DISCOUNT" if (c is not None and bar.open_price < c) else "OPEN_IN_BAND"
+                    completed.append(
+                        self._finalize_order_execution(
+                            trade_date, at, item, bar, rule, bar.open_price, trig, base
+                        )
+                    )
+                    continue
+
+                if d is not None and bar.open_price > d:
+                    deferred.append(
+                        {
+                            **item,
+                            "target_px": d,
+                            "trigger_type": "INTRADAY_HIGH_BOUND",
+                            "band_kind": "LOW_LE",
+                            "base": base,
+                        }
+                    )
+                elif stop is None and c is not None and bar.open_price < c:
+                    deferred.append(
+                        {
+                            **item,
+                            "target_px": c,
+                            "trigger_type": "INTRADAY_LOW_BOUND",
+                            "band_kind": "HIGH_GE",
+                            "base": base,
+                        }
+                    )
+                else:
+                    completed.append(SimulatedOrder(**base, rejection_reason="PRICE_OUT_OF_RANGE"))
+                continue
+
+            # 减仓卖单：开盘达到或超过下沿即直接成交，低于下沿时等待盘中反抽触及下沿。
+            if c is None or bar.open_price >= c:
+                if (
+                    bar.has_price_limit
+                    and bar.limit_down_price is not None
+                    and bar.open_price <= bar.limit_down_price
+                ):
+                    completed.append(SimulatedOrder(**base, rejection_reason="LIMIT_DOWN_RESTRICTED"))
+                    continue
+                completed.append(
+                    self._finalize_order_execution(
+                        trade_date, at, item, bar, rule, bar.open_price, "OPEN_IN_BAND", base
+                    )
+                )
+            else:
+                deferred.append(
+                    {
+                        **item,
+                        "target_px": c,
+                        "trigger_type": "INTRADAY_LOW_BOUND",
+                        "band_kind": "HIGH_GE",
+                        "base": base,
+                    }
+                )
+
+        return completed, deferred
+
+    def match_orders_at_close(
+        self, trade_date: date, deferred_orders: list[dict[str, Any]]
+    ) -> list[SimulatedOrder]:
+        """Stage 2 (close_time): 盘中 OHL 条件单按先买后卖结算，避免买单透支同日盘中卖出资金。"""
+        deferred_orders.sort(
+            key=lambda o: (
+                o["side"] != OrderSide.BUY,
+                o["stock_code"],
+                o["signal_time"],
+                str(o["decision_id"]),
+            )
+        )
+        day = self.data.all_calendar_days[trade_date]
+        at = day.close_time
+        assert at is not None
+        results: list[SimulatedOrder] = []
+
+        for item in deferred_orders:
+            code, side, base = item["stock_code"], item["side"], item["base"]
+            target_px: Decimal = item["target_px"]
+
+            bar = self.data.get_bar(code, trade_date)
+            rule = self.data.find_effective_rule(code, trade_date, day.open_time)
+            if (
+                not rule
+                or bar is None
+                or bar.high_price is None
+                or bar.low_price is None
+                or bar.close_available_at is None
+                or bar.close_available_at > at
+            ):
+                results.append(
+                    SimulatedOrder(
+                        **base,
+                        rejection_reason="MARKET_DATA_MISSING" if rule else "RULE_NOT_FOUND",
+                    )
+                )
+                continue
+
+            if (
+                side == OrderSide.BUY
+                and bar.has_price_limit
+                and bar.limit_up_price is not None
+                and bar.low_price >= bar.limit_up_price
+            ):
+                results.append(SimulatedOrder(**base, rejection_reason="LIMIT_UP_RESTRICTED"))
+                continue
+            if (
+                side == OrderSide.SELL
+                and bar.has_price_limit
+                and bar.limit_down_price is not None
+                and bar.high_price <= bar.limit_down_price
+            ):
+                results.append(SimulatedOrder(**base, rejection_reason="LIMIT_DOWN_RESTRICTED"))
+                continue
+
+            triggered = (
+                bar.low_price <= target_px
+                if item["band_kind"] == "LOW_LE"
+                else bar.high_price >= target_px
+            )
+            if not triggered:
+                results.append(SimulatedOrder(**base, rejection_reason="PRICE_OUT_OF_RANGE"))
+                continue
+
+            if (
+                side == OrderSide.BUY
+                and bar.has_price_limit
+                and bar.limit_up_price is not None
+                and target_px >= bar.limit_up_price
+            ):
+                results.append(SimulatedOrder(**base, rejection_reason="LIMIT_UP_RESTRICTED"))
+                continue
+            if (
+                side == OrderSide.SELL
+                and bar.has_price_limit
+                and bar.limit_down_price is not None
+                and target_px <= bar.limit_down_price
+            ):
+                results.append(SimulatedOrder(**base, rejection_reason="LIMIT_DOWN_RESTRICTED"))
+                continue
+
+            results.append(
+                self._finalize_order_execution(
+                    trade_date, at, item, bar, rule, target_px, item["trigger_type"], base
+                )
+            )
+
+        return results
 
     def _match_buy(
         self,
@@ -289,92 +557,6 @@ class SimulationEngine:
         self.realized_pnl = quantize_8(self.realized_pnl + proceeds - cost)
         scaling = "T+N可卖数量或卖出步长限制，部分成交" if qty < target else None
         return qty, fee, scaling
-
-    def _match_single_order(self, trade_date: date, item: dict[str, Any]) -> SimulatedOrder:
-        code, side = item["stock_code"], item["side"]
-        day = self.data.all_calendar_days[trade_date]
-        at = day.open_time
-        assert at is not None
-        base: dict[str, Any] = {
-            "order_id": uuid.uuid5(uuid.UUID(str(item["decision_id"])), trade_date.isoformat()),
-            "decision_id": item["decision_id"],
-            "stock_code": code,
-            "side": side,
-            "order_date": trade_date,
-            "target_quantity": 0,
-            "target_amount": item.get("target_amount", Decimal(0)),
-            "target_position_ratio": item.get("target_position_ratio"),
-            "signal_time": item["signal_time"],
-            "status": OrderStatus.REJECTED,
-            "executed_quantity": 0,
-        }
-
-        def reject(reason: str) -> SimulatedOrder:
-            return SimulatedOrder(**base, rejection_reason=reason)
-
-        if item.get("reject"):
-            return reject(item["reject"])
-        if at <= item["signal_time"]:
-            return reject("SIGNAL_NOT_AVAILABLE")
-
-        bar = self.data.get_bar(code, trade_date)
-        rule = self.data.find_effective_rule(code, trade_date, at)
-        if not rule:
-            return reject("RULE_NOT_FOUND")
-        if bar is None or bar.status_available_at > at:
-            return reject("MARKET_DATA_MISSING")
-        if bar.is_suspended:
-            return reject("SUSPENDED")
-        if bar.open_price is None or bar.open_available_at is None or bar.open_available_at > at:
-            return reject("MARKET_DATA_MISSING")
-        if (
-            side == OrderSide.BUY
-            and bar.has_price_limit
-            and bar.limit_up_price is not None
-            and bar.open_price >= bar.limit_up_price
-        ):
-            return reject("LIMIT_UP_RESTRICTED")
-        if (
-            side == OrderSide.SELL
-            and bar.has_price_limit
-            and bar.limit_down_price is not None
-            and bar.open_price <= bar.limit_down_price
-        ):
-            return reject("LIMIT_DOWN_RESTRICTED")
-
-        px = self.apply_slippage_and_tick(side, bar.open_price, rule)
-        if px <= 0 or (
-            bar.has_price_limit
-            and bar.limit_down_price is not None
-            and bar.limit_up_price is not None
-            and not bar.limit_down_price <= px <= bar.limit_up_price
-        ):
-            return reject("SLIPPAGE_OUT_OF_BOUNDS")
-        if (item.get("min_price") is not None and px < item["min_price"]) or (
-            item.get("max_price") is not None and px > item["max_price"]
-        ):
-            return reject("PRICE_OUT_OF_RANGE")
-
-        outcome = (
-            self._match_buy(code, trade_date, px, item.get("target_amount", Decimal(0)), rule, base)
-            if side == OrderSide.BUY
-            else self._match_sell(code, trade_date, px, item, rule, base)
-        )
-        if isinstance(outcome, str):
-            return reject(outcome)
-
-        qty, fee, scaling = outcome
-        self.total_fees = quantize_8(self.total_fees + fee)
-        self.invariant()
-        base.update(
-            status=OrderStatus.FILLED,
-            executed_quantity=qty,
-            executed_price=px,
-            executed_fees=fee,
-            executed_at=at,
-            scaling_reason=scaling,
-        )
-        return SimulatedOrder(**base)
 
     def corporate(self, action: CorporateAction, phase: str, at: datetime) -> None:
         """按发生时点执行分红、送转等企业行动阶段处理。"""
@@ -604,6 +786,12 @@ def _build_signal_order(
                     order[name] = None if value is None else Decimal(str(value))
                     if order[name] is not None and (not order[name].is_finite() or order[name] <= 0):
                         raise ValueError("非法建议价格")
+                stop_val = suggestion.get("stop_loss_price") if side == OrderSide.BUY else None
+                order["stop_loss_price"] = None if stop_val is None else Decimal(str(stop_val))
+                if order["stop_loss_price"] is not None and (
+                    not order["stop_loss_price"].is_finite() or order["stop_loss_price"] <= 0
+                ):
+                    raise ValueError("非法止损价格")
                 if side == OrderSide.BUY and (order["min_price"] is None or order["max_price"] is None):
                     raise ValueError("买入缺少建议价格区间")
                 if (
@@ -612,6 +800,13 @@ def _build_signal_order(
                     and order["min_price"] > order["max_price"]
                 ):
                     raise ValueError("区间倒置")
+                if (
+                    side == OrderSide.BUY
+                    and order["stop_loss_price"] is not None
+                    and order["min_price"] is not None
+                    and order["stop_loss_price"] >= order["min_price"]
+                ):
+                    raise ValueError("止损价须低于建仓下沿")
             except (ValueError, ArithmeticError):
                 order["reject"] = "INVALID_ARCHIVED_DECISION"
 
@@ -705,6 +900,8 @@ def _build_timeline_events(
     for day in data.days:
         if day.is_trading_day and day.open_time is not None:
             events.append((day.open_time, 25, str(day.trade_date), "open", day))
+            if day.close_time is not None:
+                events.append((day.close_time, 60, str(day.trade_date), "band_close", day))
         events.append((next_day_start(day.trade_date) - timedelta(microseconds=1), 90, str(day.trade_date), "point", day))
 
     baseline_at = datetime.combine(start, time.min, SHANGHAI)
@@ -750,6 +947,7 @@ def run_backtest(
 
         events = _build_timeline_events(indexed_data, mode, start, dec_list, entries)
         pending: dict[date, list[dict[str, Any]]] = {}
+        intraday: dict[date, list[dict[str, Any]]] = {}
         points = []
         flow_today: dict[date, Decimal] = {}
         reporting = False
@@ -773,9 +971,16 @@ def run_backtest(
             elif kind == "signal":
                 _enqueue_signal(engine, payload, at, local_day, start, end, pending)
             elif kind == "open" and start <= local_day <= end:
-                engine.orders.extend(
-                    engine.match_orders_at_open(local_day, pending.pop(local_day, []))
+                opened, deferred = engine.match_orders_at_open(
+                    local_day, pending.pop(local_day, [])
                 )
+                engine.orders.extend(opened)
+                if deferred:
+                    intraday[local_day] = deferred
+            elif kind == "band_close" and start <= local_day <= end:
+                deferred = intraday.pop(local_day, [])
+                if deferred:
+                    engine.orders.extend(engine.match_orders_at_close(local_day, deferred))
             elif kind == "action" and at >= first_cal_at:
                 action, phase = payload
                 engine.corporate(action, phase, at)

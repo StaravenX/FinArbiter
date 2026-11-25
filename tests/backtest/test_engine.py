@@ -370,3 +370,169 @@ def test_data_contract_rejects_invalid_inputs(bad):
         bundle["fee_schedule"].pop("commission_rate")
     with pytest.raises((ValueError, ValidationError)):
         IndexedDataBundle(BacktestDataBundle.model_validate(bundle))
+
+
+def _set_bar(bundle: dict, code: str, day: int, **updates) -> dict:
+    for bar in bundle["bars"]:
+        if bar["stock_code"] == code and bar["trade_date"] == date(2026, 4, day):
+            bar.update(updates)
+    return bundle
+
+
+def test_daily_band_ohl_buy_cases():
+    def _buy_sig(**dec_kw):
+        sig = _decision(pct=30)
+        sig["report_payload"]["decision"].update(
+            stop_loss_price="9.5", entry_price_low="10.0", entry_price_high="10.4", **dec_kw
+        )
+        return sig
+
+    # stop < open < entry_price_low: 09:30 低开打折按 open 买入
+    b_disc = _set_bar(bundle_dict(), "600519", 20, open_price=Decimal("9.8"), low_price=Decimal("9.8"))
+    res_disc = _simulate(b_disc, [_buy_sig()])
+    assert res_disc.orders[0].executed_price == Decimal("9.8")
+    assert res_disc.orders[0].executed_at == stamp(20, 9, 30)
+    assert res_disc.orders[0].trigger_type == "OPEN_DISCOUNT"
+
+    # open <= stop_loss_price: 跳空跌穿止损底线，拒绝接飞刀
+    b_stop = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("9.5"),
+        low_price=Decimal("9.4"),
+        high_price=Decimal("10.2"),
+    )
+    assert _simulate(b_stop, [_buy_sig()]).orders[0].rejection_reason == "BELOW_STOP_LOSS"
+
+    # open > entry_price_high 且 low <= entry_price_high: 15:00 确认按上沿买入
+    b_pullback = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("10.6"),
+        high_price=Decimal("10.8"),
+        low_price=Decimal("10.3"),
+    )
+    res_pb = _simulate(b_pullback, [_buy_sig()])
+    assert res_pb.orders[0].executed_price == Decimal("10.4")
+    assert res_pb.orders[0].executed_at == stamp(20, 15, 0)
+    assert res_pb.orders[0].trigger_type == "INTRADAY_HIGH_BOUND"
+
+    # open > entry_price_high 且 low > entry_price_high: 全天高于区间，拒单
+    b_miss = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("10.6"),
+        high_price=Decimal("10.8"),
+        low_price=Decimal("10.5"),
+    )
+    assert _simulate(b_miss, [_buy_sig()]).orders[0].rejection_reason == "PRICE_OUT_OF_RANGE"
+
+
+def test_daily_band_ohl_reduce_cases():
+    def _reduce_sig():
+        sig = _decision("REDUCE", 0)
+        sig["report_payload"]["decision"].update(exit_price_low="10.2", exit_price_high="10.5")
+        return sig
+
+    # open > exit_price_high: 高开直接 09:30 按 open 卖出
+    b_open_high = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("10.7"),
+        high_price=Decimal("10.8"),
+        low_price=Decimal("10.6"),
+    )
+    res_high = _simulate(b_open_high, [_reduce_sig()], cash="0", positions=[_position(200)])
+    assert res_high.orders[0].executed_price == Decimal("10.7")
+    assert res_high.orders[0].executed_at == stamp(20, 9, 30)
+    assert res_high.orders[0].trigger_type == "OPEN_IN_BAND"
+
+    # open < exit_price_low 且 high >= exit_price_low: 15:00 按下沿卖出
+    b_rebound = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("9.8"),
+        high_price=Decimal("10.3"),
+        low_price=Decimal("9.7"),
+    )
+    res_reb = _simulate(b_rebound, [_reduce_sig()], cash="0", positions=[_position(200)])
+    assert res_reb.orders[0].executed_price == Decimal("10.2")
+    assert res_reb.orders[0].executed_at == stamp(20, 15, 0)
+    assert res_reb.orders[0].trigger_type == "INTRADAY_LOW_BOUND"
+
+    # 全天 high < exit_price_low: 未达到目标下沿，不卖
+    b_below = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal("9.8"),
+        high_price=Decimal("10.1"),
+        low_price=Decimal("9.7"),
+    )
+    assert (
+        _simulate(b_below, [_reduce_sig()], cash="0", positions=[_position(100)]).orders[0].rejection_reason
+        == "PRICE_OUT_OF_RANGE"
+    )
+
+
+def test_daily_band_limit_boards_and_two_stage_cash_isolation():
+    # 一字涨停全天封死（高开回踩单）：Stage 2 拦截 LIMIT_UP_RESTRICTED
+    buy_sig = _decision(pct=30)
+    buy_sig["report_payload"]["decision"].update(
+        stop_loss_price="9.5", entry_price_low="10.0", entry_price_high="10.5"
+    )
+    b_locked = _set_bar(
+        bundle_dict(),
+        "600519",
+        20,
+        open_price=Decimal(11),
+        high_price=Decimal(11),
+        low_price=Decimal(11),
+    )
+    assert _simulate(b_locked, [buy_sig]).orders[0].rejection_reason == "LIMIT_UP_RESTRICTED"
+
+    # Stage 1 (09:30 开盘卖出) 资金可供同日 Stage 2 盘中回踩买单使用
+    sell_open = _decision("REDUCE", 0, code="600519")
+    sell_open["report_payload"]["decision"].update(exit_price_low="9.5", exit_price_high="10.5")
+    buy_pullback = _decision(pct=100, code="000001")
+    buy_pullback["report_payload"]["decision"].update(
+        stop_loss_price="18.0", entry_price_low="19.0", entry_price_high="20.0"
+    )
+    b_s1 = _set_bar(
+        bundle_dict(),
+        "000001",
+        20,
+        open_price=Decimal("20.5"),
+        high_price=Decimal("20.6"),
+        low_price=Decimal("19.8"),
+    )
+    res_s1 = _simulate(b_s1, [sell_open, buy_pullback], cash="0", positions=[_position(200, "600519")])
+    by_code = {o.stock_code: o for o in res_s1.orders}
+    assert by_code["600519"].executed_at == stamp(20, 9, 30)
+    assert by_code["000001"].executed_at == stamp(20, 15, 0)
+    assert by_code["000001"].executed_quantity == 100
+
+    # Stage 2 (盘中触价卖出) 资金不可被同日 Stage 2 盘中买单透支
+    sell_intraday = _decision("REDUCE", 0, code="600519")
+    sell_intraday["report_payload"]["decision"].update(exit_price_low="10.2", exit_price_high="10.5")
+    b_s2 = _set_bar(
+        b_s1,
+        "600519",
+        20,
+        open_price=Decimal("9.8"),
+        high_price=Decimal("10.3"),
+        low_price=Decimal("9.7"),
+    )
+    res_s2 = _simulate(
+        b_s2, [sell_intraday, buy_pullback], cash="0", positions=[_position(200, "600519")]
+    )
+    by_code_s2 = {o.stock_code: o for o in res_s2.orders}
+    assert by_code_s2["000001"].rejection_reason == "INSUFFICIENT_FUNDS"
+    assert by_code_s2["600519"].executed_at == stamp(20, 15, 0)
+    assert by_code_s2["600519"].executed_price == Decimal("10.2")
+

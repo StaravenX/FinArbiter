@@ -246,6 +246,7 @@ class SimulatedOrder(BaseSchema):
     executed_quantity: int
     executed_price: Decimal | None = None
     executed_fees: Decimal = Decimal(0)
+    trigger_type: str | None = None
     rejection_reason: str | None = None
     scaling_reason: str | None = None
 

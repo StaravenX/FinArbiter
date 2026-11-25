@@ -42,10 +42,12 @@ JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究与风险评估人员�
      * 仅当当前盈亏比不佳、下行风险明显盖过上行空间，或等待更优价格的收益显著高于踏空代价时，裁定 WATCH（空仓观望）；
      * 存在重大财务造假、监管立案或极端流动性枯竭等毁灭性风险时，裁定 HIGH_RISK_AVOID。
    - 存量持仓标的（is_holding=True）：可选 HOLD、REDUCE、BUY、STRONG_BUY、HIGH_RISK_AVOID。
-     * 逻辑未破坏且走势健康时裁定 HOLD；逻辑破坏或破位下行时裁定 REDUCE 并给出退出区间。
+     * 逻辑未破坏且走势健康时裁定 HOLD；逻辑破坏或破位下行时裁定 REDUCE 并给出完整减仓区间（exit_price_low <= exit_price_high）；需要无条件市价紧急避险清仓时裁定 HIGH_RISK_AVOID。
 3. 交易计划与风控价格量化准则：
    - 现价（current_price）必须准确提取自底稿；
    - 买入评级（BUY / STRONG_BUY）必须满足：stop_loss_price < entry_price_low <= entry_price_high < target_profit_price，且 recommended_position_pct > 0；建议仓位按确定性与敞口灵活配置，支持小比例试仓（如 5%~15%）或通过 entry_tranches 分批消化波动，不设重仓下限；
+   - 区间与止损执行口径：次日开盘位于 (stop_loss_price, entry_price_high] 内会直接介入（跌穿 stop_loss_price 将拦截买入），高开超过 entry_price_high 则挂限价等待盘中回踩至 entry_price_high；请结合标的前期波动率设定合理的 entry_price_high 与 stop_loss_price；
+   - 减仓评级（REDUCE）必须同时给出 exit_price_low 与 exit_price_high：次日开盘达到或高于 exit_price_low 即执行减仓，低于时等待盘中反抽至 exit_price_low 卖出；
    - 观望或规避评级（WATCH / HIGH_RISK_AVOID）：recommended_position_pct 强制为 0.0，建仓区间为空，在 review_conditions 列出重新评估条件。
 4. 表达要求：保持简明平实的中文，依据输入数据推演，不编造缺失指标。
 """
@@ -114,7 +116,7 @@ class JudgementJudge:
             "【评估决议任务】:\n"
             "请依据客观事实研报底稿与多空博弈备忘录，做出最终投资决议：\n"
             "1. 结合持仓上下文，对比当前介入收益、等待观望的踏空机会成本与可量化止损下的风险边界，判定投资评级与建议持仓周期；\n"
-            "2. 基于底稿关键支撑、阻力与波动率制定量化交易价格；买入评级须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价；\n"
+            "2. 基于底稿关键支撑、阻力与波动率制定量化交易价格：买入评级须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价（其中 止损价 用于防御大幅低开接飞刀，建仓上沿 为最高买入限价）；减仓评级须给出完整的 减仓下沿 <= 减仓上沿；\n"
             "3. 确定建议仓位百分比并阐明理由；WATCH 与 HIGH_RISK_AVOID 仓位为 0 且不设建仓区间。"
         )
 

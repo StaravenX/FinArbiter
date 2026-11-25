@@ -74,14 +74,14 @@ class FinalArbitrationDecision(BaseModel):
     confidence_score: int = Field(default=50, ge=0, le=100, description="决议置信度评分(0-100)")
 
     entry_price_low: float | None = Field(default=None, gt=0, description="建议建仓区间下沿")
-    entry_price_high: float | None = Field(default=None, gt=0, description="建议建仓区间上沿")
+    entry_price_high: float | None = Field(default=None, gt=0, description="建议建仓区间上沿（最高可接受买入限价）")
     entry_tranches: list[EntryTranche] = Field(default_factory=list, description="可选分批价格与相对比例")
     entry_reference_price: SkipJsonSchema[float | None] = Field(default=None, description="程序计算的建仓参考价")
     entry_reference_basis: SkipJsonSchema[str | None] = Field(default=None, description="参考价计算口径")
     target_profit_price: float | None = Field(default=None, gt=0, description="目标止盈价")
-    exit_price_low: float | None = Field(default=None, gt=0, description="建议减仓区间下沿")
-    exit_price_high: float | None = Field(default=None, gt=0, description="建议减仓区间上沿")
-    stop_loss_price: float | None = Field(default=None, gt=0, description="防守止损价")
+    exit_price_low: float | None = Field(default=None, gt=0, description="建议减仓触发下沿（达到或高于该价即可减仓）")
+    exit_price_high: float | None = Field(default=None, gt=0, description="建议减仓参考上沿")
+    stop_loss_price: float | None = Field(default=None, gt=0, description="防守止损价（亦为次日大幅低开时的买入保护底线）")
     risk_reward_ratio: float | None = Field(default=None, description="预期盈亏比")
 
     recommended_position_pct: float = Field(
@@ -149,6 +149,10 @@ class FinalArbitrationDecision(BaseModel):
 
         if self.rating in {RatingAction.BUY, RatingAction.STRONG_BUY}:
             self._validate_and_compute_buy_plan()
+        elif self.rating == RatingAction.REDUCE and (
+            self.exit_price_low is None or self.exit_price_high is None
+        ):
+            raise ValueError("减仓评估结果必须提供完整的减仓价格区间")
 
         return self
 
