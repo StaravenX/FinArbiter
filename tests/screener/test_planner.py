@@ -169,3 +169,44 @@ def test_rule_based_adjustment():
     loosened = planner._apply_rule_based_adjustment(initial_strategy, action="LOOSEN")
     assert len(loosened.criteria) == 1
     assert loosened.criteria[0].factor_name == "amount"
+
+
+def test_planner_prompts_align_valuation_sorting_and_anti_chase(monkeypatch):
+    """验证策略编译与调参提示词包含正值估值区间、风格匹配排序与防追高引导。"""
+    captured_calls: list[dict] = []
+
+    def _fake_generate(**kwargs):
+        captured_calls.append(kwargs)
+        return ScreenerStrategy(
+            strategy_name="低估值回踩优选",
+            criteria=[
+                ScreenerFactorCriteria(
+                    factor_name="pe_ttm",
+                    operator=FactorOperator.BETWEEN,
+                    value=[1.0, 20.0],
+                    priority=FactorPriority.MANDATORY,
+                )
+            ],
+            sort_by="pe_ttm",
+            sort_ascending=True,
+            trend_filter=True,
+        )
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.planner.generate_structured_output",
+        _fake_generate,
+    )
+
+    planner = ScreenerPlannerAgent(model=MagicMock())
+    strategy = planner.compile_strategy("筛选低估值稳健可买入的蓝筹股")
+    planner.adjust_strategy(strategy, current_candidate_count=25, action="TIGHTEN")
+
+    assert len(captured_calls) == 2
+    compile_sys = captured_calls[0]["system_prompt"]
+    compile_user = captured_calls[0]["user_prompt"]
+    adjust_sys = captured_calls[1]["system_prompt"]
+
+    assert "正值下限" in compile_sys and "between" in compile_sys
+    assert "pe_ttm" in compile_sys and "bias_ma20" in compile_sys and "rsi_14" in compile_sys
+    assert "根据策略风格" in compile_user and "正值 between 区间" in compile_user
+    assert "买点质量" in adjust_sys and "超大盘权重股" in adjust_sys

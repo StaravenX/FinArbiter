@@ -156,3 +156,57 @@ def test_debate_arena_mock_flow() -> None:
     assert len(record.memo.bullish_arguments) == 2
     assert len(record.memo.bearish_arguments) == 2
     assert len(record.memo.invalidation_triggers) == 2
+
+
+def test_debate_prompts_distinguish_tactical_valuation_from_structural_breakdown() -> None:
+    """验证辩论与汇总提示词区分底层逻辑破产与估值分位、短线乖离等战术节奏分歧。"""
+    mock_memo_dict = {
+        "stock_code": "600036",
+        "bullish_arguments": ["ROE 与股息率稳健，中期均线结构完整"],
+        "bearish_arguments": ["5年PE分位偏高且短期获利盘面临消化"],
+        "consensus_strengths": ["资产质量与盈利韧性稳固"],
+        "consensus_risk_factors": ["短期估值分位偏高需等待回踩"],
+        "key_disagreements": ["估值重估可持续性与短期买点节奏"],
+        "dominant_side": "BALANCED",
+        "invalidation_triggers": ["有效跌破 MA60 且盈利增速转负"],
+        "debate_verdict": "基本面与趋势支撑完好，仅存估值分位与节奏分歧，判定 BALANCED。",
+    }
+
+    mock_model = MagicMock()
+    mock_model.invoke.side_effect = [
+        AIMessage(content="r1_bull"),
+        AIMessage(content="r1_bear"),
+        AIMessage(content="r2_bull"),
+        AIMessage(content="r2_bear"),
+    ]
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[{"name": "DebateMemo", "args": mock_memo_dict, "id": "call_memo", "type": "tool_call"}],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
+
+    arena = DebateArena(model=mock_model, model_name="mock-model")
+    record = arena.conduct_debate(
+        stock_code="600036",
+        technical_report={"trend": "uptrend"},
+        fundamental_report={"pe_percentile_5y": 95.0, "roe_ttm": 15.0},
+        sentiment_report={"net_inflow": 10000000},
+        news_report={"notices": []},
+    )
+
+    assert record.memo.dominant_side == "BALANCED"
+
+    final_pushback_messages = mock_model.invoke.call_args_list[3].args[0]
+    pushback_user_text = final_pushback_messages[1].content
+    assert "底层逻辑受损" in pushback_user_text
+    assert "短期节奏与买点偏贵" in pushback_user_text
+
+    synth_messages = structured.invoke.call_args.args[0]
+    synth_system_text = synth_messages[0].content
+    assert "战术买点与节奏分歧" in synth_system_text
+    assert "不应仅凭估值历史分位偏高或短线乖离就一刀切判为 BEAR_DOMINANT" in synth_system_text

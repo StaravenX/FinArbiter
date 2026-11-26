@@ -455,3 +455,56 @@ def test_judge_holding_hold_anchors_position_pct(mock_bundle):
     assert dec_unknown.stop_loss_price == 1640.0
     assert dec_unknown.target_profit_price == 1750.0
 
+
+def test_judge_pullback_limit_buy_and_target_beyond_20d_high(mock_bundle):
+    """验证健康趋势下的回踩限价 BUY 与突破近 20 日高点的中线目标价规划。"""
+    memo = DebateMemo(
+        stock_code="600519",
+        bullish_arguments=["盈利质量优异且均线多头完好"],
+        bearish_arguments=["现价乖离偏高且接近历史估值分位上沿"],
+        consensus_strengths=["护城河稳固"],
+        consensus_risk_factors=["短线追高盈亏比偏紧"],
+        key_disagreements=["买点节奏选择"],
+        dominant_side="BALANCED",
+        debate_verdict="基本面与趋势健康，等待回踩支撑介入。",
+    )
+
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "BUY",
+            "holding_horizon": "MEDIUM_TERM",
+            "confidence_score": 78,
+            "entry_price_low": 1640.0,
+            "entry_price_high": 1660.0,
+            "target_profit_price": 1780.0,
+            "exit_price_low": None,
+            "exit_price_high": None,
+            "stop_loss_price": 1610.0,
+            "recommended_position_pct": 10.0,
+            "position_sizing_rationale": "轻仓挂限价等待回踩至支撑区 1640-1660 元介入",
+            "executive_summary": "基本面与趋势健康，裁定 BUY 并挂限价回踩建仓，目标看向突破扩展位 1780 元。",
+        }
+    )
+
+    decision = JudgementJudge(model=mock_model).judge(
+        stock_code="600519",
+        bundle=mock_bundle,
+        debate_memo=memo,
+    )
+
+    assert decision.rating == RatingAction.BUY
+    assert decision.entry_price_high < decision.current_price
+    assert decision.target_profit_price > mock_bundle.technical_fact.recent_20d_high
+    assert decision.entry_reference_price == 1650.0
+    assert decision.risk_reward_ratio == 3.25
+
+    invoked_messages = mock_model.with_structured_output.return_value.invoke.call_args.args[0]
+    sys_prompt = invoked_messages[0].content
+    user_prompt = invoked_messages[1].content
+    assert "回踩限价买入原则" in sys_prompt
+    assert "recent_20d_high" in sys_prompt
+    assert "回踩限价 BUY" in user_prompt
+    assert "近 20 日高点" in user_prompt
+

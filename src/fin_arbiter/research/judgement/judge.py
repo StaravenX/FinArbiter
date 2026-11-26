@@ -39,13 +39,15 @@ JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究与风险评估人员�
 2. 投资评级准则（区分空仓与持仓场景）：
    - 空仓标的（is_holding=False）：可选 STRONG_BUY、BUY、WATCH、HIGH_RISK_AVOID。
      * 核心做多驱动成立、止损边界清晰且预期盈亏比占优时，即使存在次要瑕疵或阶段性分歧，也应果断裁定 BUY（或 STRONG_BUY）并匹配相应仓位；
-     * 仅当当前盈亏比不佳、下行风险明显盖过上行空间，或等待更优价格的收益显著高于踏空代价时，裁定 WATCH（空仓观望）；
+     * 回踩限价买入原则：当标的基本面与中期趋势健康（多空倾向为 BULL_DOMINANT，或因短线乖离/估值分位节奏分歧形成 BALANCED），核心矛盾仅在于“现价追高盈亏比偏紧、但回踩至关键均线或支撑区后盈亏比优良”时，优先裁定 BUY（可配轻仓试仓或分批 entry_tranches），并将 entry_price_high 设定在低于现价的合理回踩支撑区，利用限价单等待盘中回踩介入；
+     * 仅当底层逻辑存疑、趋势破位，或即便回踩至支撑区盈亏比仍明显不利、等待更优确认的收益显著高于踏空代价时，裁定 WATCH（空仓观望）；
      * 存在重大财务造假、监管立案或极端流动性枯竭等毁灭性风险时，裁定 HIGH_RISK_AVOID。
    - 存量持仓标的（is_holding=True）：可选 HOLD、REDUCE、BUY、STRONG_BUY、HIGH_RISK_AVOID。
      * 逻辑未破坏且走势健康时裁定 HOLD；逻辑破坏或破位下行时裁定 REDUCE 并给出完整减仓区间（exit_price_low <= exit_price_high）；需要无条件市价紧急避险清仓时裁定 HIGH_RISK_AVOID。
 3. 交易计划与风控价格量化准则：
    - 现价（current_price）必须准确提取自底稿；
    - 买入评级（BUY / STRONG_BUY）必须满足：stop_loss_price < entry_price_low <= entry_price_high < target_profit_price，且 recommended_position_pct > 0；建议仓位按确定性与敞口灵活配置，支持小比例试仓（如 5%~15%）或通过 entry_tranches 分批消化波动，不设重仓下限；
+   - 目标价与周期匹配原则：target_profit_price 须与 holding_horizon（SHORT_TERM / MEDIUM_TERM / LONG_TERM）、标的 ATR 波动率及基本面估值修复空间相匹配；切勿机械将 recent_20d_high（近 20 日高点）当作绝对上涨天花板——对上升通道或临近前高的标的，recent_20d_high 仅为短期换手阻力位，中长线目标价应参考突破扩展阻力位、ATR 波段空间或基本面合理估值区间测算；
    - 区间与止损执行口径：次日开盘位于 (stop_loss_price, entry_price_high] 内会直接介入（跌穿 stop_loss_price 将拦截买入），高开超过 entry_price_high 则挂限价等待盘中回踩至 entry_price_high；请结合标的前期波动率设定合理的 entry_price_high 与 stop_loss_price；
    - 减仓评级（REDUCE）必须同时给出 exit_price_low 与 exit_price_high（次日开盘达到或高于 exit_price_low 即执行减仓，低于时等待盘中反抽至 exit_price_low 卖出）及减仓后的目标总仓位 recommended_position_pct；
    - 持有评级（HOLD）表示维持现有持仓不变：若持仓上下文已知 current_position_pct，则 recommended_position_pct 填写当前持仓占比，若未知总仓位占比则填 null（严禁填 0.0，0% 会被误解为清仓）；同时务必将持仓防守止损位填入 stop_loss_price、止盈观察位填入 target_profit_price，建仓与减仓区间留空；
@@ -123,8 +125,8 @@ class JudgementJudge:
             f"{memory_hint}\n\n"
             "【评估决议任务】:\n"
             "请依据客观事实研报底稿与多空博弈备忘录，做出最终投资决议：\n"
-            "1. 结合持仓上下文，对比当前介入收益、等待观望的踏空机会成本与可量化止损下的风险边界，判定投资评级与建议持仓周期；\n"
-            "2. 基于底稿关键支撑、阻力与波动率制定量化交易价格：买入评级须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价（其中 止损价 用于防御大幅低开接飞刀，建仓上沿 为最高买入限价）；减仓评级须给出完整的 减仓下沿 <= 减仓上沿；HOLD 须将持仓防守止损位填入 stop_loss_price、止盈观察位填入 target_profit_price；\n"
+            "1. 结合持仓上下文，对比当前介入收益、等待观望的踏空机会成本与可量化止损下的风险边界，判定投资评级与建议持仓周期；基本面与趋势健康但现价略偏高时，可优先评估低于现价的回踩限价 BUY 方案；\n"
+            "2. 基于底稿关键支撑、阻力与波动率制定量化交易价格：买入评级须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价（其中 止损价 用于防御大幅低开接飞刀，建仓上沿 为最高买入限价），目标价须匹配持仓周期与扩展阻力/估值空间，勿机械受限于近 20 日高点；减仓评级须给出完整的 减仓下沿 <= 减仓上沿；HOLD 须将持仓防守止损位填入 stop_loss_price、止盈观察位填入 target_profit_price；\n"
             "3. 确定目标总仓位百分比并阐明理由：HOLD 已知当前仓位占比时填原占比、未知时填 null（勿填 0）；WATCH 与 HIGH_RISK_AVOID 仓位为 0 且不设建仓区间。"
         )
 
