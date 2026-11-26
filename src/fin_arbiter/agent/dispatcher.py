@@ -87,7 +87,19 @@ def _format_arbitration_report(
         f"评估评级: {rating}",
         f"当前基准价格: {decision.current_price} 元",
     ]
-    if rating not in {"WATCH", "HIGH_RISK_AVOID"}:
+    if rating == "HOLD":
+        pos_label = (
+            f"维持现有仓位 ({decision.recommended_position_pct}%)"
+            if decision.recommended_position_pct is not None
+            else "维持现有持仓"
+        )
+        lines.extend(
+            [
+                f"建议仓位: {pos_label}",
+                f"建议持仓周期: {decision.holding_horizon}",
+            ]
+        )
+    elif rating not in {"WATCH", "HIGH_RISK_AVOID"}:
         lines.extend(
             [
                 f"建议仓位: {decision.recommended_position_pct}%",
@@ -116,7 +128,7 @@ def _format_arbitration_report(
                 f"预期盈亏比: {_format_value(decision.risk_reward_ratio)}",
             ]
         )
-    elif rating in {"HOLD", "REDUCE"}:
+    elif rating == "REDUCE":
         lines.extend(
             [
                 f"减仓区间: {_format_interval(decision.exit_price_low, decision.exit_price_high)}",
@@ -126,6 +138,13 @@ def _format_arbitration_report(
                 ),
             ]
         )
+    elif rating == "HOLD":
+        lines.append(
+            f"止损参考价: {_format_value(decision.stop_loss_price)}；"
+            f"目标价: {_format_value(decision.target_profit_price)}"
+        )
+        if decision.review_conditions:
+            lines.append("重新评估条件: " + "；".join(decision.review_conditions))
     elif decision.review_conditions:
         lines.append("重新评估条件: " + "；".join(decision.review_conditions))
 

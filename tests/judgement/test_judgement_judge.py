@@ -384,3 +384,74 @@ def test_decision_reduce_requires_exit_band():
             executive_summary="缺失减仓上沿应校验失败",
         )
 
+
+def test_judge_holding_hold_anchors_position_pct(mock_bundle):
+    memo = DebateMemo(
+        stock_code="600519",
+        bullish_arguments=["趋势结构完好"],
+        bearish_arguments=["短期缩量乖离"],
+        dominant_side="BALANCED",
+        debate_verdict="持仓均衡等待确认",
+    )
+
+    mock_model_known = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "HOLD",
+            "holding_horizon": "MEDIUM_TERM",
+            "confidence_score": 70,
+            "stop_loss_price": 1640.0,
+            "target_profit_price": 1750.0,
+            "recommended_position_pct": 0.0,
+            "executive_summary": "维持现有持仓，防守 1640 元。",
+        }
+    )
+    ctx_known = StockHoldingContext(
+        stock_code="600519",
+        is_holding=True,
+        cost_price=1600.0,
+        holding_shares=200,
+        current_position_pct=35.0,
+    )
+    dec_known = JudgementJudge(model=mock_model_known).judge(
+        stock_code="600519",
+        bundle=mock_bundle,
+        debate_memo=memo,
+        holding_context=ctx_known,
+    )
+    assert dec_known.rating == RatingAction.HOLD
+    assert dec_known.recommended_position_pct == 35.0
+    assert dec_known.stop_loss_price == 1640.0
+    assert dec_known.target_profit_price == 1750.0
+
+    mock_model_unknown = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "HOLD",
+            "holding_horizon": "MEDIUM_TERM",
+            "confidence_score": 70,
+            "stop_loss_price": 1640.0,
+            "target_profit_price": 1750.0,
+            "recommended_position_pct": 0.0,
+            "executive_summary": "仅知持股数量，维持现有 100 股。",
+        }
+    )
+    ctx_unknown = StockHoldingContext(
+        stock_code="600519",
+        is_holding=True,
+        cost_price=1600.0,
+        holding_shares=100,
+    )
+    dec_unknown = JudgementJudge(model=mock_model_unknown).judge(
+        stock_code="600519",
+        bundle=mock_bundle,
+        debate_memo=memo,
+        holding_context=ctx_unknown,
+    )
+    assert dec_unknown.rating == RatingAction.HOLD
+    assert dec_unknown.recommended_position_pct is None
+    assert dec_unknown.stop_loss_price == 1640.0
+    assert dec_unknown.target_profit_price == 1750.0
+

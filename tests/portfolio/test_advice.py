@@ -297,6 +297,59 @@ def test_execution_constraints_branches():
     assert res_reduce_blocked.sellable_shares == 40
 
 
+def test_execution_constraints_hold_passes_without_false_liquidation():
+    """HOLD 评级在可卖股数为 0 或仓位为空时直接放行，不误判为清仓校验。"""
+    snapshot = AccountPositionsSnapshot(
+        account_id=uuid.uuid4(),
+        account_name="模拟盘",
+        mode="SIMULATION",
+        account_version=6,
+        cash=Decimal(50000),
+        positions=[
+            AccountValuationPosition(
+                stock_code="600519",
+                quantity=100,
+                average_cost=Decimal(1400),
+                remaining_total_cost=Decimal(140000),
+                current_price=Decimal(1469),
+                market_value=Decimal(146900),
+                unrealized_pnl=Decimal(6900),
+                unrealized_pnl_pct=Decimal("4.93"),
+                position_pct=Decimal("74.61"),
+                sellable_shares=0,
+            )
+        ],
+        total_market_value=Decimal(146900),
+        total_equity=Decimal(196900),
+        valuation_complete=True,
+    )
+    acc_ctx = StockHoldingContext(
+        stock_code="600519",
+        is_holding=True,
+        holding_shares=100,
+        source="ACCOUNT",
+        account_id=str(snapshot.account_id),
+        account_version=6,
+    )
+
+    hold_null = FinalArbitrationDecision(
+        stock_code="600519",
+        current_price=1469.0,
+        rating=RatingAction.HOLD,
+        recommended_position_pct=None,
+        stop_loss_price=1446.87,
+        target_profit_price=1500.0,
+        executive_summary="维持现有持仓",
+    )
+    res_null = check_execution_constraints(hold_null, acc_ctx, snapshot)
+    assert res_null.status == ExecutionCheckStatus.PASSED
+    assert "维持现有持仓" in res_null.reasons[0]
+
+    hold_zero_legacy = hold_null.model_copy(update={"recommended_position_pct": 0.0})
+    res_zero = check_execution_constraints(hold_zero_legacy, acc_ctx, snapshot)
+    assert res_zero.status == ExecutionCheckStatus.PASSED
+
+
 def test_aggregate_cash_constraints_blocks_combined_overspend():
     """多标的各自现金足够但合并增配超出可用资金时统一标为阻断。"""
 

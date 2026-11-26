@@ -34,6 +34,7 @@ from fin_arbiter.research.judgement.schema import (
     ExecutionCheckResult,
     ExecutionCheckStatus,
     FinalArbitrationDecision,
+    RatingAction,
 )
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -313,7 +314,6 @@ def check_execution_constraints(
     if snapshot is None:
         return _make_check(ExecutionCheckStatus.BLOCKED, "未提供可信账户快照，无法执行约束校验")
 
-    target_pct = Decimal(str(decision.recommended_position_pct))
     norm_code = normalize_stock_code(holding_context.stock_code)
     pos = next(
         (p for p in snapshot.positions if normalize_stock_code(p.stock_code) == norm_code),
@@ -323,6 +323,24 @@ def check_execution_constraints(
     held_market_value = pos.market_value if pos else Decimal(0)
     pos_px = pos.current_price if pos else None
     sellable_shares = pos.sellable_shares if pos else 0
+
+    if decision.rating == RatingAction.HOLD:
+        return _make_check(
+            ExecutionCheckStatus.PASSED,
+            "维持现有持仓，无需调整资金或股数",
+            snapshot=snapshot,
+            sellable_shares=sellable_shares,
+        )
+
+    if decision.recommended_position_pct is None:
+        return _make_check(
+            ExecutionCheckStatus.BLOCKED,
+            "未提供目标仓位占比，无法执行约束校验",
+            snapshot=snapshot,
+            sellable_shares=sellable_shares if held_quantity > 0 else None,
+        )
+
+    target_pct = Decimal(str(decision.recommended_position_pct))
 
     if held_quantity == 0 and target_pct == 0:
         return _make_check(

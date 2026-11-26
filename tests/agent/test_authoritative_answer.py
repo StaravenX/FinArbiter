@@ -131,9 +131,26 @@ def _as_hold(report):
             "recommended_position_pct": 15.0,
             "entry_price_low": None,
             "entry_price_high": None,
+            "exit_price_low": None,
+            "exit_price_high": None,
+            "executive_summary": "裁定HOLD，继续持有观察。",
+        }
+    )
+    return result
+
+
+def _as_reduce(report):
+    result = report.model_copy(deep=True)
+    result.decision = FinalArbitrationDecision.model_validate(
+        {
+            **result.decision.model_dump(),
+            "rating": "REDUCE",
+            "recommended_position_pct": 10.0,
+            "entry_price_low": None,
+            "entry_price_high": None,
             "exit_price_low": 1720.0,
             "exit_price_high": 1760.0,
-            "executive_summary": "裁定HOLD，继续持有观察。",
+            "executive_summary": "裁定REDUCE，逢反抽减仓。",
         }
     )
     return result
@@ -252,7 +269,7 @@ async def test_recommendation_evaluates_all_candidates_and_explains_no_buy(mock_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("max_steps", [1, 2])
-@pytest.mark.parametrize("rating_mode", ["BUY", "WATCH", "HOLD"])
+@pytest.mark.parametrize("rating_mode", ["BUY", "WATCH", "HOLD", "REDUCE"])
 async def test_all_terminal_paths_use_decision_and_dates(
     mock_arbitration_result, stream, max_steps, rating_mode
 ):
@@ -260,6 +277,8 @@ async def test_all_terminal_paths_use_decision_and_dates(
         report = _as_watch(mock_arbitration_result)
     elif rating_mode == "HOLD":
         report = _as_hold(mock_arbitration_result)
+    elif rating_mode == "REDUCE":
+        report = _as_reduce(mock_arbitration_result)
     else:
         report = mock_arbitration_result
 
@@ -284,6 +303,11 @@ async def test_all_terminal_paths_use_decision_and_dates(
         assert "建议仓位:" not in answer
         assert "回落至支撑位且量能确认" in answer
     elif rating_mode == "HOLD":
+        assert "维持现有仓位 (15.0%)" in answer
+        assert "减仓区间:" not in answer
+        assert "1635" in answer
+        assert "1750" in answer
+    elif rating_mode == "REDUCE":
         assert "减仓区间:" in answer
         assert "1720" in answer
     else:

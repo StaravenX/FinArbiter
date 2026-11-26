@@ -84,8 +84,11 @@ class FinalArbitrationDecision(BaseModel):
     stop_loss_price: float | None = Field(default=None, gt=0, description="防守止损价（亦为次日大幅低开时的买入保护底线）")
     risk_reward_ratio: float | None = Field(default=None, description="预期盈亏比")
 
-    recommended_position_pct: float = Field(
-        default=0.0, ge=0.0, le=100.0, description="建议仓位百分比(0-100)"
+    recommended_position_pct: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="目标总仓位百分比(0-100)；HOLD 且未知当前总仓位占比时为 null",
     )
     position_sizing_rationale: str = Field(default="", description="仓位配置与执行说明")
     executive_summary: str = Field(description="最终投资决议摘要")
@@ -109,7 +112,7 @@ class FinalArbitrationDecision(BaseModel):
         if info.context is not None:
             if (
                 self.rating in {RatingAction.WATCH, RatingAction.HIGH_RISK_AVOID}
-                and self.recommended_position_pct != 0
+                and self.recommended_position_pct not in (None, 0, 0.0)
             ):
                 raise ValueError("WATCH/HIGH_RISK_AVOID 的建议仓位须为零")
             if self.rating not in {RatingAction.BUY, RatingAction.STRONG_BUY} and (
@@ -124,6 +127,12 @@ class FinalArbitrationDecision(BaseModel):
 
         if self.rating in {RatingAction.WATCH, RatingAction.HIGH_RISK_AVOID}:
             self.recommended_position_pct = 0.0
+        elif self.rating == RatingAction.HOLD:
+            if info.context and info.context.get("current_position_pct") is not None:
+                self.recommended_position_pct = round(float(info.context["current_position_pct"]), 2)
+            elif info.context is not None and self.recommended_position_pct == 0:
+                # 未知账户总资产与持仓占比时，将 0 规范化为 null 避免误读为清仓
+                self.recommended_position_pct = None
 
         if self.rating not in {RatingAction.BUY, RatingAction.STRONG_BUY}:
             self.entry_price_low = None
@@ -149,10 +158,11 @@ class FinalArbitrationDecision(BaseModel):
 
         if self.rating in {RatingAction.BUY, RatingAction.STRONG_BUY}:
             self._validate_and_compute_buy_plan()
-        elif self.rating == RatingAction.REDUCE and (
-            self.exit_price_low is None or self.exit_price_high is None
-        ):
-            raise ValueError("减仓评估结果必须提供完整的减仓价格区间")
+        elif self.rating == RatingAction.REDUCE:
+            if self.exit_price_low is None or self.exit_price_high is None:
+                raise ValueError("减仓评估结果必须提供完整的减仓价格区间")
+            if self.recommended_position_pct is None:
+                raise ValueError("减仓评估结果必须提供目标仓位百分比")
 
         return self
 
@@ -163,7 +173,7 @@ class FinalArbitrationDecision(BaseModel):
             raise ValueError("买入评估结果必须提供完整建仓区间、止损价与目标价")
         if not stop < low <= high < target:
             raise ValueError("买入价格必须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价")
-        if self.recommended_position_pct <= 0:
+        if self.recommended_position_pct is None or self.recommended_position_pct <= 0:
             raise ValueError("买入评估结果必须提供大于零的建议仓位")
 
         if self.entry_tranches:
