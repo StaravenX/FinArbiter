@@ -7,8 +7,14 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from fin_arbiter.agent.dispatcher import DispatcherAgent
-from fin_arbiter.agent.schema import ScreenerFailureResult
+from fin_arbiter.agent.schema import DispatchCheckpointState, ScreenerFailureResult
 from fin_arbiter.agent.tools import DispatchToolExecutor, _FilterArguments
+from fin_arbiter.core.execution import (
+    BudgetExhaustedError,
+    ExecutionBudget,
+    ExecutionContext,
+    execution_context_scope,
+)
 from fin_arbiter.core.schema import AnalystReportsBundle, StockHoldingContext
 from fin_arbiter.research.analysts.team import AnalystTeam
 from fin_arbiter.research.screener.engine import MarketSnapshotUnavailableError
@@ -458,3 +464,79 @@ async def test_dispatcher_isolated_simultaneous_requests(mock_analyst_bundle):
     assert res_a.artifacts.analyst_bundles[0].stock_code == "600519"
     assert len(res_b.artifacts.analyst_bundles) == 1
     assert res_b.artifacts.analyst_bundles[0].stock_code == "000858"
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_execution_budget_guard():
+    """验证 @before_model 中间件在超出模型调用预算时中止调度。"""
+    msg_round_1 = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "resolve_stock_code", "args": {"keyword": "茅台"}, "id": "c1", "type": "tool_call"}
+        ],
+    )
+    msg_round_2 = AIMessage(content="完成")
+    model = BindableFakeChatModel(messages=iter([msg_round_1, msg_round_2]))
+
+    engine = MagicMock()
+    engine.resolve_stock_code.return_value = [
+        {"stock_code": "600519", "stock_name": "贵州茅台", "current_price": 1680.0, "industry": "白酒"}
+    ]
+    agent = DispatcherAgent(model=model, tool_executor=DispatchToolExecutor(screener_engine=engine))
+    ctx = ExecutionContext(task_id="dispatch-budget", budget=ExecutionBudget(max_model_calls=1))
+
+    with execution_context_scope(ctx), pytest.raises(BudgetExhaustedError, match="调用次数达到上限"):
+        await agent.chat_async("查茅台")
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_checkpoint_save_and_partial_tool_resume():
+    """验证检查点生命周期阶段回调及仅补跑同批次未完成工具的恢复路径。"""
+    checkpoints: list[DispatchCheckpointState] = []
+
+    engine = MagicMock()
+    engine.resolve_stock_code.side_effect = lambda kw: [
+        {"stock_code": "600519" if kw == "茅台" else "000858", "stock_name": kw, "current_price": 100.0, "industry": "白酒"}
+    ]
+    executor = DispatchToolExecutor(screener_engine=engine)
+
+    msg_round_1 = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "resolve_stock_code", "args": {"keyword": "茅台"}, "id": "call_1", "type": "tool_call"},
+            {"name": "resolve_stock_code", "args": {"keyword": "五粮液"}, "id": "call_2", "type": "tool_call"},
+        ],
+    )
+    msg_round_2 = AIMessage(content="已完成查询。")
+    model_normal = BindableFakeChatModel(messages=iter([msg_round_1, msg_round_2]))
+    agent_normal = DispatcherAgent(model=model_normal, tool_executor=executor)
+
+    events = [
+        ev
+        async for ev in agent_normal.stream_chat(
+            "查询茅台和五粮液",
+            checkpoint_saver=lambda cp: checkpoints.append(cp),
+        )
+    ]
+    assert events[-1].event == "complete"
+    assert [cp.phase for cp in checkpoints] == ["tool_planned", "tool_done", "tool_done", "round_done"]
+
+    # 模拟在第一个工具完成、第二个工具尚未完成时发生中断，随后从检查点恢复
+    engine.resolve_stock_code.reset_mock()
+    partial_cp = checkpoints[1]
+    assert len(partial_cp.completed_tool_results) == 1
+    assert partial_cp.pending_tools and len(partial_cp.pending_tools) == 2
+
+    model_resume = BindableFakeChatModel(messages=iter([AIMessage(content="恢复后总结完成。")]))
+    agent_resume = DispatcherAgent(model=model_resume, tool_executor=executor)
+
+    resumed_events = [
+        ev
+        async for ev in agent_resume.stream_chat(
+            "查询茅台和五粮液",
+            resume_state=partial_cp,
+        )
+    ]
+    assert resumed_events[-1].event == "complete"
+    assert engine.resolve_stock_code.call_count == 1
+    assert len(resumed_events[-1].data["tool_records"]) == 2

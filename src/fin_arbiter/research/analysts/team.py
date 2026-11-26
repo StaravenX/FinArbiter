@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import contextvars
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
+from fin_arbiter.core.execution import get_current_execution_context
 from fin_arbiter.research.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.research.analysts.news import NewsAnalystAgent
 from fin_arbiter.research.analysts.schema import (
@@ -47,6 +49,9 @@ class AnalystTeam:
         kwargs: dict[str, Any] | None = None,
     ) -> tuple[Any, Any, float]:
         """执行单个分析师审计并统计耗时。"""
+        ctx = get_current_execution_context()
+        if ctx is not None:
+            ctx.check_active()
         start_t = time.perf_counter()
         fact, report = agent.audit(stock_code=stock_code, **(kwargs or {}))
         return fact, report, round(time.perf_counter() - start_t, 2)
@@ -87,7 +92,11 @@ class AnalystTeam:
         with ThreadPoolExecutor(max_workers=len(selected)) as executor:
             futures = {
                 dim: executor.submit(
-                    self._run_agent, dim_specs[dim][0], stock_code, dim_specs[dim][1]
+                    contextvars.copy_context().run,
+                    self._run_agent,
+                    dim_specs[dim][0],
+                    stock_code,
+                    dim_specs[dim][1],
                 )
                 for dim in selected
             }

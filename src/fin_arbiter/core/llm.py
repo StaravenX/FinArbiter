@@ -11,6 +11,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
+from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
 
 DEFAULT_LLM_TIMEOUT = 300.0
 
@@ -27,12 +28,20 @@ def get_chat_model(
     if not mdl:
         raise ValueError("未指定模型名称，请在 .env 中配置 QUICK_MODEL_NAME 或在调用时显式指定")
 
+    ctx = get_current_execution_context()
+    effective_timeout = timeout
     kwargs: dict[str, Any] = {
         "model": mdl,
         "api_key": settings.openai_api_key or "EMPTY_API_KEY",
         "temperature": temperature,
-        "timeout": timeout,
     }
+    if ctx is not None:
+        rem = ctx.remaining_timeout()
+        if rem is not None:
+            effective_timeout = min(timeout, rem)
+        # 在预算受控模式下由调用层显式管理重试，防止底层 SDK 静默绕过计数
+        kwargs["max_retries"] = 0
+    kwargs["timeout"] = effective_timeout
     if settings.openai_api_base:
         kwargs["base_url"] = settings.openai_api_base
     if max_tokens is not None:
@@ -145,8 +154,12 @@ def generate_structured_output[T: BaseModel](
     ]
 
     last_error: Exception | None = None
+    ctx = get_current_execution_context()
     for attempt in range(2):
         try:
+            if ctx is not None:
+                ctx.remaining_timeout()
+                ctx.reserve_model_call(retrying=(attempt > 0))
             result = structured_llm.invoke(messages)
             return _validate_structured_result(
                 result,
@@ -154,6 +167,8 @@ def generate_structured_output[T: BaseModel](
                 user_prompt=user_prompt,
                 validation_context=validation_context,
             )
+        except ExecutionControlSignal:
+            raise
         except Exception as exc:
             last_error = exc
             if attempt == 0:
@@ -208,7 +223,14 @@ def chat_completion(
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_prompt),
     ]
+    ctx = get_current_execution_context()
+    if ctx is not None:
+        ctx.remaining_timeout()
+        ctx.reserve_model_call(retrying=False)
     content = _extract_message_text(llm.invoke(messages))
     if not content.strip():
+        if ctx is not None:
+            ctx.remaining_timeout()
+            ctx.reserve_model_call(retrying=True)
         content = _extract_message_text(llm.invoke(messages))
     return content

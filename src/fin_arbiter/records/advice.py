@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from fin_arbiter.core.execution import get_current_execution_context
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.records.ledger import (
     PositionState,
@@ -129,6 +130,9 @@ def default_price_provider(
     results: dict[str, dict[str, Any]] = {}
     with requests.Session() as session:
         for i in range(0, len(clean_codes), batch_size):
+            ctx = get_current_execution_context()
+            if ctx is not None:
+                ctx.check_active()
             batch = clean_codes[i : i + batch_size]
             symbol_to_norm = {to_market_symbol(c).lower(): c for c in batch}
             url = f"{_SINA_QUOTE_URL}{','.join(symbol_to_norm.keys())}"

@@ -121,3 +121,28 @@ class DispatchStreamEvent(BaseModel):
     stage: str = Field(default="研究服务", description="当前阶段说明")
     message: str = Field(default="", description="用户可见状态描述")
     data: dict[str, Any] | None = Field(default=None, description="事件载荷数据")
+
+
+class DispatchCheckpointState(BaseModel):
+    """调度智能体断点恢复状态快照。"""
+
+    step: int = Field(default=0, ge=0, description="当前工具调用轮次")
+    phase: str = Field(
+        default="round_done",
+        description="检查点阶段: tool_planned | tool_done | round_done",
+    )
+    messages: list[dict[str, Any]] = Field(
+        default_factory=list, description="完整对话消息历史"
+    )
+    artifacts: DispatchArtifacts = Field(
+        default_factory=DispatchArtifacts, description="已产出结构化业务底稿"
+    )
+    tool_records: list[ToolCallRecord] = Field(
+        default_factory=list, description="工具调用轨迹列表"
+    )
+    pending_tools: list[dict[str, Any]] | None = Field(
+        default=None, description="待执行或执行中的工具调用描述"
+    )
+    completed_tool_results: dict[str, Any] = Field(
+        default_factory=dict, description="同批次已完成工具摘要映射"
+    )

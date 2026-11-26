@@ -9,6 +9,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from fin_arbiter.agent.schema import ScreenerFailureResult
+from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.records.context import (
     build_stock_holding_context,
@@ -226,6 +227,8 @@ class DispatchToolExecutor:
                 stock_code=code,
                 dimensions=args.dimensions,
             )
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
         except Exception as exc:
             logger.exception("分析师执行失败: %s", code)
             return f"{code} 分析失败：{exc}", None
@@ -328,6 +331,8 @@ class DispatchToolExecutor:
                     holding_context=ctx,
                     include_chart=args.include_chart,
                 )
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
         except Exception as exc:
             logger.exception("综合评估执行失败: %s", code)
             reason = "研究请求超时" if isinstance(exc, TimeoutError) else "研究数据或评估处理失败"
@@ -354,10 +359,13 @@ class DispatchToolExecutor:
         fn: Callable[..., Coroutine[Any, Any, tuple[str, Any]]],
         **kwargs: Any,
     ) -> tuple[str, Any]:
-        """捕获工具执行异常并转换为模型可读提示，不吞没取消信号。"""
+        """捕获工具执行异常并转换为模型可读提示，不吞没取消或执行控制信号。"""
+        ctx = get_current_execution_context()
+        if ctx is not None:
+            ctx.check_active()
         try:
             return await fn(**kwargs)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except Exception as exc:
             logger.exception("工具 %s 执行异常", tool_name)

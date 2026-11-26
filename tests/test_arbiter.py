@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from fin_arbiter.core.execution import ExecutionContext, TaskCancelledError, execution_context_scope
 from fin_arbiter.core.schema import (
     AnalystReportsBundle,
     ArbitrationResult,
@@ -227,4 +228,72 @@ async def test_fin_arbiter_stream_pipeline(mock_pipeline_data):
     assert events[4].event == "judgement_ready"
     assert events[5].event == "complete"
     assert events[5].data["rating"] == "BUY"
+
+
+@pytest.mark.asyncio
+async def test_fin_arbiter_langgraph_resume_skips_completed_nodes(mock_pipeline_data):
+    """验证 FinArbiter 基于 LangGraph thread_id 断点恢复时跳过已完成节点。"""
+    bundle, debate_record, decision = mock_pipeline_data
+
+    mock_team = MagicMock()
+    mock_team.run_async = AsyncMock(return_value=bundle)
+    mock_arena = MagicMock()
+    mock_arena.conduct_debate = MagicMock(return_value=debate_record)
+    mock_judge = MagicMock()
+    mock_judge.judge = MagicMock(side_effect=[RuntimeError("transient error"), decision])
+
+    arbiter = FinArbiter(
+        analyst_team=mock_team,
+        debate_arena=mock_arena,
+        judge=mock_judge,
+    )
+
+    with pytest.raises(RuntimeError, match="transient error"):
+        await arbiter.arbitrate_async(stock_code="600519", thread_id="thread-resume-1")
+
+    assert mock_team.run_async.await_count == 1
+    assert mock_arena.conduct_debate.call_count == 1
+
+    resumed_events = []
+    async for ev in arbiter.stream_arbitrate(
+        stock_code="600519",
+        thread_id="thread-resume-1",
+        resume=True,
+    ):
+        resumed_events.append(ev)
+
+    assert mock_team.run_async.await_count == 1
+    assert mock_arena.conduct_debate.call_count == 1
+    assert mock_judge.judge.call_count == 2
+    assert resumed_events[-1].event == "complete"
+    assert resumed_events[-1].data["rating"] == "BUY"
+    assert resumed_events[-1].data["target_profit_price"] == 1750.0
+
+
+@pytest.mark.asyncio
+async def test_fin_arbiter_propagates_cancellation_signal(mock_pipeline_data):
+    """验证 ExecutionContext 取消信号在图节点间立即中断流程。"""
+    bundle, _, _ = mock_pipeline_data
+    ctx = ExecutionContext(task_id="arbiter-cancel")
+
+    async def _run_and_cancel(**kwargs):
+        ctx.mark_cancelled()
+        return bundle
+
+    mock_team = MagicMock()
+    mock_team.run_async = AsyncMock(side_effect=_run_and_cancel)
+    mock_arena = MagicMock()
+    mock_judge = MagicMock()
+
+    arbiter = FinArbiter(
+        analyst_team=mock_team,
+        debate_arena=mock_arena,
+        judge=mock_judge,
+    )
+
+    with execution_context_scope(ctx), pytest.raises(TaskCancelledError):
+        await arbiter.arbitrate_async(stock_code="600519")
+
+    mock_arena.conduct_debate.assert_not_called()
+    mock_judge.judge.assert_not_called()
 
