@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
@@ -52,3 +53,18 @@ def test_chart_generation_success(tmp_path):
     assert path_obj.suffix == ".png"
     # 验证渲染生成的图片文件大于 10KB
     assert path_obj.stat().st_size > 10000
+
+
+def test_chart_generation_concurrent_thread_safety(tmp_path):
+    df_a = _make_mock_kline(35)
+    df_b = _make_mock_kline(35)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_a = pool.submit(generate_candlestick_chart, df_a, "600519", tmp_path, 30)
+        f_b = pool.submit(generate_candlestick_chart, df_b, "000858", tmp_path, 30)
+        path_a = Path(f_a.result(timeout=10))
+        path_b = Path(f_b.result(timeout=10))
+
+    assert path_a.exists() and path_a.stat().st_size > 10000
+    assert path_b.exists() and path_b.stat().st_size > 10000
+    assert path_a != path_b

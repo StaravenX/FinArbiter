@@ -93,10 +93,8 @@ def _fetch_sina_pages(session: requests.Session) -> list[dict[str, Any]]:
         raise ValueError(f"全市场股票总数必须为正整数: {total_count}")
 
     total_pages = math.ceil(total_count / _SINA_PAGE_SIZE)
-    all_items: list[dict[str, Any]] = []
-    seen_symbols: set[str] = set()
 
-    for page in range(1, total_pages + 1):
+    def _fetch_single_page(page: int) -> list[dict[str, Any]]:
         params = {
             "page": str(page),
             "num": str(_SINA_PAGE_SIZE),
@@ -111,6 +109,18 @@ def _fetch_sina_pages(session: requests.Session) -> list[dict[str, Any]]:
         page_items = _safe_json_decode(resp_page.text.strip())
         if not isinstance(page_items, list):
             raise TypeError(f"第 {page} 页快照数据格式异常")
+        return page_items
+
+    if total_pages <= 1:
+        pages_results = [_fetch_single_page(1)]
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, total_pages)) as pool:
+            pages_results = list(pool.map(_fetch_single_page, range(1, total_pages + 1)))
+
+    all_items: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+
+    for page, page_items in enumerate(pages_results, start=1):
         if not page_items:
             break
 
@@ -130,17 +140,15 @@ def _fetch_sina_pages(session: requests.Session) -> list[dict[str, Any]]:
             seen_symbols.add(sym)
             all_items.append(item)
 
-        if page < total_pages:
-            time.sleep(0.1)
-
     return all_items
 
 
 def _fetch_sina_trade_dates(session: requests.Session, symbols: list[str]) -> dict[str, str]:
-    """分批从新浪实时行情接口提取交易日期，单只日期缺失或格式异常时跳过。"""
-    symbol_dates: dict[str, str] = {}
-    for idx in range(0, len(symbols), _SINA_DATE_BATCH_SIZE):
-        batch = symbols[idx : idx + _SINA_DATE_BATCH_SIZE]
+    """分批并发从新浪实时行情接口提取交易日期，单只日期缺失或格式异常时跳过。"""
+    if not symbols:
+        return {}
+
+    def _fetch_batch(batch: list[str]) -> dict[str, str]:
         url = f"{SINA_QUOTE_URL}{','.join(batch)}"
         resp_quote = None
         for attempt in range(3):
@@ -154,6 +162,7 @@ def _fetch_sina_trade_dates(session: requests.Session, symbols: list[str]) -> di
                 logger.warning("新浪行情日期接口连接失败，正在重试 (%s/3)", attempt + 1)
                 time.sleep(0.5 * (2**attempt))
 
+        assert resp_quote is not None
         content_text = resp_quote.content.decode("gb18030", errors="replace")
         batch_found: dict[str, str] = {}
         for match in _HQ_LINE_PATTERN.finditer(content_text):
@@ -169,15 +178,25 @@ def _fetch_sina_trade_dates(session: requests.Session, symbols: list[str]) -> di
             except ValueError:
                 logger.warning("跳过非法交易日期 %s: %s", q_sym, date_raw)
 
+        batch_dates: dict[str, str] = {}
         for sym in batch:
             if sym in batch_found:
-                symbol_dates[sym] = batch_found[sym]
+                batch_dates[sym] = batch_found[sym]
             else:
                 logger.warning("批次未返回股票 %s 的行情日期", sym)
+        return batch_dates
 
-        if idx + _SINA_DATE_BATCH_SIZE < len(symbols):
-            time.sleep(0.1)
+    batches = [
+        symbols[idx : idx + _SINA_DATE_BATCH_SIZE]
+        for idx in range(0, len(symbols), _SINA_DATE_BATCH_SIZE)
+    ]
+    if len(batches) == 1:
+        return _fetch_batch(batches[0])
 
+    symbol_dates: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(batches))) as pool:
+        for batch_dates in pool.map(_fetch_batch, batches):
+            symbol_dates.update(batch_dates)
     return symbol_dates
 
 
@@ -254,8 +273,8 @@ class QuantScreenerEngine:
     def __init__(
         self,
         cache_ttl_seconds: int = 300,
-        trend_pool_limit: int = 100,
-        trend_max_workers: int = 4,
+        trend_pool_limit: int = 30,
+        trend_max_workers: int = 6,
         trend_cache_ttl_seconds: int | None = None,
         history_days: int = 180,
         kline_fetcher: Callable[[str], pd.DataFrame] | None = None,

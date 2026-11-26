@@ -1,13 +1,43 @@
 """配置管理模块。"""
 
+import functools
 import os
+from typing import Any
 
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # 国内金融数据接口直连配置
 os.environ.setdefault("NO_PROXY", "*")
+
+DEFAULT_HTTP_TIMEOUT = 20.0
+
+
+def _install_default_requests_timeout() -> None:
+    """为未显式指定 timeout 的 requests 调用注入默认超时，防止第三方数据源无限挂起。"""
+    orig_request = requests.Session.request
+    if getattr(orig_request, "_fin_arbiter_default_timeout", False):
+        return
+
+    @functools.wraps(orig_request)
+    def _request_with_timeout(
+        self: requests.Session,
+        method: str | bytes,
+        url: str | bytes,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = DEFAULT_HTTP_TIMEOUT
+        return orig_request(self, method, url, *args, **kwargs)
+
+    _request_with_timeout._fin_arbiter_default_timeout = True  # type: ignore[attr-defined]
+    requests.Session.request = _request_with_timeout  # type: ignore[method-assign]
+
+
+_install_default_requests_timeout()
 
 
 class Settings:
