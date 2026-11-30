@@ -6,7 +6,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-import fin_arbiter.records.models  # noqa: F401
+import fin_arbiter.records.models
+import fin_arbiter.runtime.models  # noqa: F401
 from fin_arbiter.api.app import create_app
 from fin_arbiter.api.routes.portfolio import get_portfolio_db
 from fin_arbiter.core.config import settings
@@ -16,6 +17,12 @@ from fin_arbiter.core.database import Base
 os.environ.setdefault("OPENAI_API_KEY", "mock-test-key")
 os.environ.setdefault("QUICK_MODEL_NAME", "mock-quick-model")
 os.environ.setdefault("DEEP_MODEL_NAME", "mock-deep-model")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_database_url(monkeypatch: pytest.MonkeyPatch):
+    """默认隔离开发者本地 .env 数据库配置，避免非数据库用例在 TestClient 启动时误连库。"""
+    monkeypatch.setattr(settings, "database_url", None)
 
 
 @pytest.fixture

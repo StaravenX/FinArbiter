@@ -73,16 +73,32 @@ class FinalArbitrationDecision(BaseModel):
     )
     confidence_score: int = Field(default=50, ge=0, le=100, description="决议置信度评分(0-100)")
 
-    entry_price_low: float | None = Field(default=None, gt=0, description="建议建仓区间下沿")
-    entry_price_high: float | None = Field(default=None, gt=0, description="建议建仓区间上沿（最高可接受买入限价）")
+    entry_price_low: float | None = Field(
+        default=None, gt=0, description="建议建仓区间下沿（BUY/STRONG_BUY 必填正数，其余评级填 null）"
+    )
+    entry_price_high: float | None = Field(
+        default=None,
+        gt=0,
+        description="建议建仓区间上沿，即最高可接受买入限价（BUY/STRONG_BUY 必填正数，其余评级填 null）",
+    )
+    stop_loss_price: float | None = Field(
+        default=None,
+        gt=0,
+        description="防守止损价，亦为次日大幅低开时的买入保护底线（BUY/STRONG_BUY/HOLD 必填正数）",
+    )
+    target_profit_price: float | None = Field(
+        default=None, gt=0, description="目标止盈价（BUY/STRONG_BUY/HOLD 必填正数）"
+    )
     entry_tranches: list[EntryTranche] = Field(default_factory=list, description="可选分批价格与相对比例")
+    exit_price_low: float | None = Field(
+        default=None, gt=0, description="建议减仓触发下沿，达到或高于该价即可减仓（仅 REDUCE 必填）"
+    )
+    exit_price_high: float | None = Field(
+        default=None, gt=0, description="建议减仓参考上沿（仅 REDUCE 必填）"
+    )
     entry_reference_price: SkipJsonSchema[float | None] = Field(default=None, description="程序计算的建仓参考价")
     entry_reference_basis: SkipJsonSchema[str | None] = Field(default=None, description="参考价计算口径")
-    target_profit_price: float | None = Field(default=None, gt=0, description="目标止盈价")
-    exit_price_low: float | None = Field(default=None, gt=0, description="建议减仓触发下沿（达到或高于该价即可减仓）")
-    exit_price_high: float | None = Field(default=None, gt=0, description="建议减仓参考上沿")
-    stop_loss_price: float | None = Field(default=None, gt=0, description="防守止损价（亦为次日大幅低开时的买入保护底线）")
-    risk_reward_ratio: float | None = Field(default=None, description="预期盈亏比")
+    risk_reward_ratio: SkipJsonSchema[float | None] = Field(default=None, description="程序计算的预期盈亏比")
 
     recommended_position_pct: float | None = Field(
         default=None,
@@ -159,20 +175,65 @@ class FinalArbitrationDecision(BaseModel):
         if self.rating in {RatingAction.BUY, RatingAction.STRONG_BUY}:
             self._validate_and_compute_buy_plan()
         elif self.rating == RatingAction.REDUCE:
-            if self.exit_price_low is None or self.exit_price_high is None:
-                raise ValueError("减仓评估结果必须提供完整的减仓价格区间")
+            missing_exit = [
+                name
+                for name, val in (
+                    ("exit_price_low", self.exit_price_low),
+                    ("exit_price_high", self.exit_price_high),
+                )
+                if val is None
+            ]
+            if missing_exit:
+                raise ValueError(
+                    f"减仓评估结果必须提供完整的减仓价格区间，缺失字段: {', '.join(missing_exit)}"
+                )
             if self.recommended_position_pct is None:
                 raise ValueError("减仓评估结果必须提供目标仓位百分比")
 
         return self
 
     def _validate_and_compute_buy_plan(self) -> None:
+        if self.entry_tranches:
+            tranche_prices = [t.price for t in self.entry_tranches]
+            if self.entry_price_low is None:
+                self.entry_price_low = min(tranche_prices)
+            if self.entry_price_high is None:
+                self.entry_price_high = max(tranche_prices)
+        elif self.entry_price_low is not None and self.entry_price_high is None:
+            self.entry_price_high = self.entry_price_low
+        elif self.entry_price_high is not None and self.entry_price_low is None:
+            self.entry_price_low = self.entry_price_high
+
+        if (
+            self.entry_price_low is not None
+            and self.entry_price_high is not None
+            and self.entry_price_low > self.entry_price_high
+        ):
+            self.entry_price_low, self.entry_price_high = self.entry_price_high, self.entry_price_low
+
         low, high = self.entry_price_low, self.entry_price_high
         stop, target = self.stop_loss_price, self.target_profit_price
-        if low is None or high is None or stop is None or target is None:
-            raise ValueError("买入评估结果必须提供完整建仓区间、止损价与目标价")
+        missing = [
+            name
+            for name, val in (
+                ("entry_price_low", low),
+                ("entry_price_high", high),
+                ("stop_loss_price", stop),
+                ("target_profit_price", target),
+            )
+            if val is None
+        ]
+        if missing:
+            raise ValueError(
+                f"买入评估结果必须提供完整建仓区间、止损价与目标价，缺失字段: {', '.join(missing)}"
+            )
+        assert low is not None and high is not None and stop is not None and target is not None
         if not stop < low <= high < target:
-            raise ValueError("买入价格必须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价")
+            raise ValueError(
+                "买入价格必须满足 止损价 < 建仓下沿 <= 建仓上沿 < 目标价"
+                f"（当前: stop_loss_price={stop}, entry_price_low={low}, "
+                f"entry_price_high={high}, target_profit_price={target}）"
+            )
         if self.recommended_position_pct is None or self.recommended_position_pct <= 0:
             raise ValueError("买入评估结果必须提供大于零的建议仓位")
 

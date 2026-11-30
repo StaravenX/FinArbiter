@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -156,11 +157,14 @@ def generate_structured_output[T: BaseModel](
     last_error: Exception | None = None
     ctx = get_current_execution_context()
     for attempt in range(2):
+        raw_args: dict[str, Any] | None = None
         try:
             if ctx is not None:
                 ctx.remaining_timeout()
                 ctx.reserve_model_call(retrying=(attempt > 0))
             result = structured_llm.invoke(messages)
+            if isinstance(result, dict):
+                raw_args = _extract_raw_tool_args(result.get("raw"))
             return _validate_structured_result(
                 result,
                 response_model=response_model,
@@ -172,6 +176,13 @@ def generate_structured_output[T: BaseModel](
         except Exception as exc:
             last_error = exc
             if attempt == 0:
+                prev_hint = ""
+                if raw_args is not None:
+                    prev_json = json.dumps(raw_args, ensure_ascii=False)
+                    prev_hint = (
+                        f"上一次生成的工具参数: {prev_json}\n"
+                        "请在保留已生成有效字段的基础上补齐或修正上述报错指出的字段后再重新调用工具。\n"
+                    )
                 messages = [
                     SystemMessage(content=system_prompt),
                     HumanMessage(
@@ -179,6 +190,7 @@ def generate_structured_output[T: BaseModel](
                             f"{user_prompt}\n\n"
                             f"【输出格式校验错误反馈】\n"
                             f"上一次生成未通过校验: {exc}。\n"
+                            f"{prev_hint}"
                             "请严格遵循结构化输出字段类型与约束重新生成完整结果。"
                         )
                     ),

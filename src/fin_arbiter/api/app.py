@@ -1,5 +1,8 @@
 """FastAPI 应用程序初始化与工厂模块。"""
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -11,6 +14,21 @@ from fin_arbiter.api.routes.health import router as health_router
 from fin_arbiter.api.routes.memory import router as memory_router
 from fin_arbiter.api.routes.portfolio import router as portfolio_router
 from fin_arbiter.api.routes.screener import router as screener_router
+from fin_arbiter.api.routes.tasks import router as tasks_router
+from fin_arbiter.core.database import dispose_engine
+from fin_arbiter.runtime.manager import get_task_manager
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    """应用程序生命周期管理：启动恢复遗留任务，停机收尾并释放连接池。"""
+    manager = get_task_manager()
+    await manager.startup()
+    try:
+        yield
+    finally:
+        await manager.shutdown()
+        dispose_engine()
 
 
 def create_app() -> FastAPI:
@@ -21,6 +39,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
 
     # 1. 跨域 CORS 中间件配置
@@ -44,6 +63,7 @@ def create_app() -> FastAPI:
     api_v1_router.include_router(memory_router)
     api_v1_router.include_router(portfolio_router)
     api_v1_router.include_router(screener_router)
+    api_v1_router.include_router(tasks_router)
 
     app.include_router(api_v1_router)
 

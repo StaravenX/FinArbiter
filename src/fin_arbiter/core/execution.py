@@ -57,6 +57,12 @@ class ExecutionContext:
         on_budget_consume: Callable[[int, int], None] | None = None,
     ) -> None:
         self.task_id = task_id
+        if deadline is not None:
+            deadline = (
+                deadline.replace(tzinfo=UTC)
+                if deadline.tzinfo is None
+                else deadline.astimezone(UTC)
+            )
         self.deadline = deadline
         self.budget = budget or ExecutionBudget()
         self.usage = initial_usage or ExecutionBudgetUsage()

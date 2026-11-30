@@ -221,3 +221,76 @@ def test_generate_structured_output_reports_truncated_tool_call_and_retries():
     retry_prompt = structured.invoke.call_args_list[1].args[0][1].content
     assert "finish_reason=length" in retry_prompt
     assert "invalid_tool_calls=True" in retry_prompt
+
+
+def test_generate_structured_output_retry_includes_previous_tool_args():
+    """验证校验失败触发重试时在反馈中附带上一次的原始工具调用参数，便于就地补齐字段。"""
+    mock_model = MagicMock()
+    structured = MagicMock()
+    structured.invoke.side_effect = [
+        {
+            "raw": AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "FinalArbitrationDecision",
+                        "args": {
+                            "stock_code": "300308",
+                            "current_price": 525.45,
+                            "rating": "BUY",
+                            "entry_price_low": 495.0,
+                            "entry_price_high": 512.0,
+                            "stop_loss_price": 478.0,
+                            "recommended_position_pct": 12.0,
+                            "executive_summary": "回踩介入，目标看至610元",
+                        },
+                        "id": "call_1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+        {
+            "raw": AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "FinalArbitrationDecision",
+                        "args": {
+                            "stock_code": "300308",
+                            "current_price": 525.45,
+                            "rating": "BUY",
+                            "entry_price_low": 495.0,
+                            "entry_price_high": 512.0,
+                            "stop_loss_price": 478.0,
+                            "target_profit_price": 610.0,
+                            "recommended_position_pct": 12.0,
+                            "executive_summary": "回踩介入，目标看至610元",
+                        },
+                        "id": "call_2",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            "parsed": None,
+            "parsing_error": None,
+        },
+    ]
+    mock_model.with_structured_output.return_value = structured
+
+    decision = generate_structured_output(
+        system_prompt="sys",
+        user_prompt="【标的代码】: 300308",
+        response_model=FinalArbitrationDecision,
+        model=mock_model,
+        validation_context={"stock_code": "300308", "current_price": 525.45, "is_holding": False},
+    )
+
+    assert decision.target_profit_price == 610.0
+    assert structured.invoke.call_count == 2
+    retry_prompt = structured.invoke.call_args_list[1].args[0][1].content
+    assert "target_profit_price" in retry_prompt
+    assert "495.0" in retry_prompt
+    assert "回踩介入，目标看至610元" in retry_prompt

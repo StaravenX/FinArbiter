@@ -8,6 +8,7 @@ from fin_arbiter.api.routes.health import router as health_router
 from fin_arbiter.api.routes.memory import router as memory_router
 from fin_arbiter.api.routes.portfolio import router as portfolio_router
 from fin_arbiter.api.routes.screener import router as screener_router
+from fin_arbiter.api.routes.tasks import router as tasks_router
 
 __all__ = [
     "arbitrate_router",
@@ -18,4 +19,5 @@ __all__ = [
     "memory_router",
     "portfolio_router",
     "screener_router",
+    "tasks_router",
 ]

@@ -1,0 +1,120 @@
+"""投研任务运行时 DTO 与请求/响应契约定义。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from fin_arbiter.agent.schema import DispatchResponse
+
+
+class TaskCreateRequest(BaseModel):
+    """创建异步投研任务请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, description="用户自然语言投研问题")
+    idempotency_key: str = Field(..., min_length=1, max_length=128, description="客户端幂等键")
+    history: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="历史对话消息序列",
+    )
+    max_steps: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="最大自主思考与工具调用步数限制",
+    )
+    archive: bool = Field(
+        default=False,
+        description="是否持久化归档完整研究与裁决结果",
+    )
+    use_account: bool = Field(
+        default=False,
+        description="是否启用服务端绑定的可信账户持仓分析",
+    )
+    use_memory: bool = Field(
+        default=False,
+        description="是否启用基于历史观察结算的反思经验记忆",
+    )
+    timeout_seconds: int = Field(
+        default=900,
+        ge=10,
+        le=3600,
+        description="最大允许执行总时长预算（秒）",
+    )
+    max_model_calls: int = Field(
+        default=64,
+        ge=1,
+        le=200,
+        description="最大模型调用总次数预算",
+    )
+    max_retries: int = Field(
+        default=4,
+        ge=0,
+        le=20,
+        description="格式错误或空回复最大重试次数预算",
+    )
+
+
+class TaskCreateResponse(BaseModel):
+    """异步投研任务创建响应。"""
+
+    task_id: uuid.UUID
+    status: str
+    created_at: datetime
+
+
+class TaskEventItem(BaseModel):
+    """阶段执行事件条目。"""
+
+    seq: int
+    stage: str
+    event: str
+    message: str
+    payload: dict[str, Any] | None = None
+    created_at: datetime
+
+
+class TaskSummaryResponse(BaseModel):
+    """投研任务摘要信息。"""
+
+    id: uuid.UUID
+    idempotency_key: str
+    status: str
+    stop_reason: str | None = None
+    budget_limits: dict[str, Any]
+    budget_usage: dict[str, int]
+    error_message: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class TaskDetailResponse(TaskSummaryResponse):
+    """投研任务详情响应（含请求载荷与最近阶段事件）。"""
+
+    request_payload: dict[str, Any]
+    events: list[TaskEventItem] = Field(default_factory=list)
+
+
+class TaskListResponse(BaseModel):
+    """投研任务分页列表响应。"""
+
+    items: list[TaskSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class TaskResultResponse(BaseModel):
+    """已完成投研任务最终决策结果响应。"""
+
+    task_id: uuid.UUID
+    status: str
+    result: DispatchResponse | dict[str, Any] | None = None
+    error_message: str | None = None
+    completed_at: datetime | None = None

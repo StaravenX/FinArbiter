@@ -127,3 +127,43 @@ CREATE INDEX IF NOT EXISTS ix_agent_memories_status_available
     ON agent_memories (status, available_at);
 CREATE INDEX IF NOT EXISTS ix_agent_memories_lookup
     ON agent_memories (stock_code, industry, strategy);
+
+CREATE TABLE IF NOT EXISTS research_tasks (
+    id UUID PRIMARY KEY,
+    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    request_payload JSONB NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+    cancelled BOOLEAN NOT NULL DEFAULT false,
+    deadline TIMESTAMP WITH TIME ZONE,
+    model_calls_count INTEGER NOT NULL DEFAULT 0,
+    model_retries_count INTEGER NOT NULL DEFAULT 0,
+    stop_reason VARCHAR(64),
+    result_payload JSONB,
+    error_message TEXT,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    started_at TIMESTAMP WITH TIME ZONE,
+    completed_at TIMESTAMP WITH TIME ZONE,
+    CONSTRAINT ck_research_tasks_status CHECK (
+        status IN ('PENDING', 'RUNNING', 'CANCELLING', 'CANCELLED', 'INTERRUPTED', 'SUCCEEDED', 'FAILED')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS ix_research_tasks_status
+    ON research_tasks (status);
+CREATE INDEX IF NOT EXISTS ix_research_tasks_created_at
+    ON research_tasks (created_at);
+
+CREATE TABLE IF NOT EXISTS research_task_events (
+    id UUID PRIMARY KEY,
+    task_id UUID NOT NULL REFERENCES research_tasks (id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    stage VARCHAR(64) NOT NULL,
+    event VARCHAR(64) NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    payload JSONB,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT uq_research_task_events_task_seq UNIQUE (task_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS ix_research_task_events_task_seq
+    ON research_task_events (task_id, seq);

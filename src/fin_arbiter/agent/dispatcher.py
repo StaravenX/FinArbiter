@@ -4,12 +4,10 @@
 """
 
 import asyncio
-import inspect
-import json
 import logging
 import re
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from langchain.agents import create_agent
@@ -20,7 +18,6 @@ from langgraph.errors import GraphRecursionError
 
 from fin_arbiter.agent.schema import (
     DispatchArtifacts,
-    DispatchCheckpointState,
     DispatchResponse,
     DispatchStreamEvent,
     ScreenerFailureResult,
@@ -297,125 +294,6 @@ def _execution_control_guard(state: Any, runtime: Any) -> None:
         ctx.reserve_model_call(retrying=False)
 
 
-async def _emit_checkpoint(
-    saver: Callable[..., Any] | None,
-    *,
-    step: int,
-    phase: str,
-    messages: list[dict[str, Any]],
-    artifacts: DispatchArtifacts,
-    tool_records: list[ToolCallRecord],
-    pending_tools: list[dict[str, Any]] | None = None,
-    completed_tool_results: dict[str, Any] | None = None,
-) -> None:
-    """统一异步触发同步或异步检查点保存回调。"""
-    if saver is None:
-        return
-    state = DispatchCheckpointState(
-        step=step,
-        phase=phase,
-        messages=[dict(m) for m in messages],
-        artifacts=artifacts.model_copy(deep=True),
-        tool_records=list(tool_records),
-        pending_tools=list(pending_tools) if pending_tools is not None else None,
-        completed_tool_results=dict(completed_tool_results or {}),
-    )
-    if inspect.iscoroutinefunction(saver):
-        await saver(state)
-        return
-    res = await asyncio.to_thread(saver, state)
-    if inspect.isawaitable(res):
-        await res
-
-
-def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
-    if isinstance(raw_args, dict):
-        return raw_args
-    if isinstance(raw_args, str) and raw_args.strip():
-        try:
-            parsed = json.loads(raw_args)
-            return parsed if isinstance(parsed, dict) else {}
-        except ValueError:
-            return {}
-    return {}
-
-
-def _aimessage_to_dict(ai_msg: Any) -> dict[str, Any]:
-    tcs = getattr(ai_msg, "tool_calls", None) or []
-    msg_dict: dict[str, Any] = {
-        "role": "assistant",
-        "content": getattr(ai_msg, "content", None) or "",
-    }
-    if tcs:
-        msg_dict["tool_calls"] = [
-            {
-                "id": tc["id"],
-                "type": "function",
-                "function": {
-                    "name": tc["name"],
-                    "arguments": json.dumps(tc.get("args") or {}, ensure_ascii=False),
-                },
-            }
-            for tc in tcs
-        ]
-    return msg_dict
-
-
-def _ensure_resume_messages(
-    messages: list[dict[str, Any]],
-    pending_tools: list[dict[str, Any]],
-    completed_tool_results: dict[str, Any],
-) -> None:
-    """补全断点前模型发出的 tool_calls 声明与已完成工具的 tool 消息，避免重复追加。"""
-    declared_ids = {
-        tc.get("id")
-        for m in messages
-        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list)
-        for tc in m["tool_calls"]
-        if isinstance(tc, dict) and tc.get("id")
-    }
-    missing_declared = [
-        item for item in pending_tools if item.get("id") and item["id"] not in declared_ids
-    ]
-    if missing_declared:
-        messages.append(
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": item["id"],
-                        "type": "function",
-                        "function": {
-                            "name": item["name"],
-                            "arguments": (
-                                item["arguments"]
-                                if isinstance(item.get("arguments"), str)
-                                else json.dumps(item.get("arguments") or {}, ensure_ascii=False)
-                            ),
-                        },
-                    }
-                    for item in missing_declared
-                ],
-            }
-        )
-
-    existing_tool_ids = {
-        m.get("tool_call_id") for m in messages if m.get("role") == "tool" and m.get("tool_call_id")
-    }
-    for item in pending_tools:
-        tc_id = item["id"]
-        if tc_id in completed_tool_results and tc_id not in existing_tool_ids:
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc_id,
-                    "name": item["name"],
-                    "content": str(completed_tool_results[tc_id].get("summary", "")),
-                }
-            )
-
-
 class DispatcherAgent:
     """FinArbiter 投资研究调度智能体。"""
 
@@ -557,311 +435,108 @@ class DispatcherAgent:
             return last_response
         raise RuntimeError("研究服务未生成有效响应")
 
-    @staticmethod
-    def _record_tool_execution(
-        *,
-        tc_id: str,
-        tc_name: str,
-        fargs: dict[str, Any],
-        text_summary: str,
-        artifact_obj: Any,
-        elapsed: float,
-        artifacts: DispatchArtifacts,
-        tool_records: list[ToolCallRecord],
-        messages: list[dict[str, Any]],
-        completed_results: dict[str, Any],
-    ) -> bool:
-        """统一记录工具执行轨迹、消息与结构化产物，返回是否发生选股阻塞失败。"""
-        record = ToolCallRecord(
-            tool_call_id=tc_id,
-            tool_name=tc_name,
-            arguments=fargs,
-            output_summary=text_summary[:300],
-            elapsed=elapsed,
-        )
-        tool_records.append(record)
-        failure = _record_tool_artifact(tc_name, text_summary, artifact_obj, record, artifacts)
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tc_id,
-                "name": tc_name,
-                "content": text_summary,
-            }
-        )
-        completed_results[tc_id] = {
-            "summary": text_summary,
-            "elapsed": elapsed,
-        }
-        return failure is not None
-
-    async def _invoke_pending_tool(
-        self,
-        item: dict[str, Any],
-        tool_map: dict[str, BaseTool],
-    ) -> tuple[dict[str, Any], str, Any, float]:
-        """按名称执行单条中断遗留的工具调用。"""
-        check_execution_active()
-        tc_name = item["name"]
-        tc_id = item["id"]
-        parsed_args = _parse_tool_args(item.get("arguments", "{}"))
-        start = time.perf_counter()
-        tool_obj = tool_map.get(tc_name)
-        if tool_obj is None:
-            return item, f"工具 {tc_name} 不存在", None, 0.0
-        tool_msg = await tool_obj.ainvoke(
-            {"name": tc_name, "args": parsed_args, "id": tc_id, "type": "tool_call"}
-        )
-        elapsed = round(time.perf_counter() - start, 2)
-        return item, str(getattr(tool_msg, "content", "")), getattr(tool_msg, "artifact", None), elapsed
-
-    async def _resume_pending_tools(
-        self,
-        *,
-        step: int,
-        messages: list[dict[str, Any]],
-        artifacts: DispatchArtifacts,
-        tool_records: list[ToolCallRecord],
-        pending_tools: list[dict[str, Any]],
-        completed_tool_results: dict[str, Any],
-        tool_map: dict[str, BaseTool],
-        checkpoint_saver: Callable[..., Any] | None,
-    ) -> AsyncGenerator[DispatchStreamEvent]:
-        """补跑断点时未完成的同批工具调用并提交 round_done 检查点。"""
-        _ensure_resume_messages(messages, pending_tools, completed_tool_results)
-        unfinished = [item for item in pending_tools if item["id"] not in completed_tool_results]
-
-        if unfinished:
-            for item in unfinished:
-                yield DispatchStreamEvent(
-                    event="tool_start",
-                    stage="工具恢复调用",
-                    message=f"恢复调用工具: {item['name']}",
-                    data={"tool_name": item["name"], "arguments": _parse_tool_args(item.get("arguments", "{}"))},
-                )
-
-            tasks = [
-                asyncio.create_task(self._invoke_pending_tool(item, tool_map))
-                for item in unfinished
-            ]
-            try:
-                for fut in asyncio.as_completed(tasks):
-                    call_item, text_summary, artifact_obj, elapsed = await fut
-                    tc_id = call_item["id"]
-                    fname = call_item["name"]
-                    self._record_tool_execution(
-                        tc_id=tc_id,
-                        tc_name=fname,
-                        fargs=_parse_tool_args(call_item.get("arguments", "{}")),
-                        text_summary=text_summary,
-                        artifact_obj=artifact_obj,
-                        elapsed=elapsed,
-                        artifacts=artifacts,
-                        tool_records=tool_records,
-                        messages=messages,
-                        completed_results=completed_tool_results,
-                    )
-                    await _emit_checkpoint(
-                        checkpoint_saver,
-                        step=step,
-                        phase="tool_done",
-                        messages=messages,
-                        artifacts=artifacts,
-                        tool_records=tool_records,
-                        pending_tools=pending_tools,
-                        completed_tool_results=completed_tool_results,
-                    )
-                    yield DispatchStreamEvent(
-                        event="tool_done",
-                        stage="工具执行完毕",
-                        message=f"工具 {fname} 执行完成 (耗时 {elapsed}s)",
-                        data={"tool_name": fname, "summary": text_summary},
-                    )
-            finally:
-                remaining = [t for t in tasks if not t.done()]
-                for t in remaining:
-                    t.cancel()
-                if remaining:
-                    await asyncio.gather(*remaining, return_exceptions=True)
-
-        await _emit_checkpoint(
-            checkpoint_saver,
-            step=step + 1,
-            phase="round_done",
-            messages=messages,
-            artifacts=artifacts,
-            tool_records=tool_records,
-        )
-
     async def stream_chat(
         self,
         user_query: str,
         history: list[dict[str, Any]] | None = None,
         max_steps: int = 5,
-        resume_state: DispatchCheckpointState | None = None,
-        checkpoint_saver: Callable[..., Any] | None = None,
     ) -> AsyncGenerator[DispatchStreamEvent]:
-        """流式执行研究服务并推送思考、工具执行、检查点与终稿事件。"""
+        """流式执行研究服务并推送思考、工具执行与最终总结事件。"""
         t_start = time.perf_counter()
         check_execution_active()
 
-        if resume_state is None:
-            yield DispatchStreamEvent(
-                event="think",
-                stage="意图研判",
-                message=f"正在分析问题: '{user_query}'...",
-            )
-            messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": user_query}]
-            tool_records: list[ToolCallRecord] = []
-            artifacts = DispatchArtifacts()
-            start_step = 0
-        else:
-            messages = [dict(m) for m in resume_state.messages]
-            artifacts = resume_state.artifacts.model_copy(deep=True)
-            tool_records = list(resume_state.tool_records)
-            start_step = resume_state.step
+        yield DispatchStreamEvent(
+            event="think",
+            stage="意图研判",
+            message=f"正在分析问题: '{user_query}'...",
+        )
 
+        messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": user_query}]
+        tool_records: list[ToolCallRecord] = []
+        artifacts = DispatchArtifacts()
         tool_call_meta: dict[str, tuple[float, str, dict[str, Any]]] = {}
-        screener_failed = artifacts.screener_failure is not None
 
-        if resume_state is not None and resume_state.pending_tools:
-            tool_map = {t.name: t for t in self.tools}
-            async for ev in self._resume_pending_tools(
-                step=start_step,
-                messages=messages,
-                artifacts=artifacts,
-                tool_records=tool_records,
-                pending_tools=list(resume_state.pending_tools),
-                completed_tool_results=dict(resume_state.completed_tool_results or {}),
-                tool_map=tool_map,
-                checkpoint_saver=checkpoint_saver,
-            ):
-                yield ev
-            screener_failed = artifacts.screener_failure is not None
-            start_step += 1
-
-        tool_rounds = start_step
-        current_pending_tools: list[dict[str, Any]] = []
-        current_completed_results: dict[str, Any] = {}
+        tool_rounds = 0
+        screener_failed = False
         final_answer_text = ""
 
-        if not screener_failed:
-            remaining_steps = max(max_steps - start_step, 1)
-            try:
-                async for chunk in self.agent.astream(
-                    {"messages": messages},
-                    stream_mode="updates",
-                    config={"recursion_limit": max(2 * remaining_steps + 5, 10)},
-                ):
-                    for node, update in chunk.items():
-                        if node == "model":
-                            check_execution_active()
-                            msgs = update.get("messages", [])
-                            if not msgs:
-                                continue
-                            ai_msg = msgs[-1]
-                            tcs = getattr(ai_msg, "tool_calls", None)
-                            if not tcs:
-                                final_answer_text = ai_msg.content or ""
-                                continue
+        try:
+            async for chunk in self.agent.astream(
+                {"messages": messages},
+                stream_mode="updates",
+                config={"recursion_limit": max(2 * max_steps + 5, 10)},
+            ):
+                for node, update in chunk.items():
+                    if node == "model":
+                        check_execution_active()
+                        msgs = update.get("messages", [])
+                        if not msgs:
+                            continue
+                        ai_msg = msgs[-1]
+                        tcs = getattr(ai_msg, "tool_calls", None)
+                        if not tcs:
+                            final_answer_text = ai_msg.content or ""
+                            continue
 
-                            if tool_rounds >= max_steps:
-                                artifacts.exhausted = True
-                                break
+                        if tool_rounds >= max_steps:
+                            artifacts.exhausted = True
+                            break
 
-                            planned_step = tool_rounds
-                            tool_rounds += 1
-                            current_pending_tools = [
-                                {
-                                    "id": tc["id"],
-                                    "name": tc["name"],
-                                    "arguments": json.dumps(tc.get("args") or {}, ensure_ascii=False),
-                                }
-                                for tc in tcs
-                            ]
-                            current_completed_results = {}
-                            messages.append(_aimessage_to_dict(ai_msg))
-                            await _emit_checkpoint(
-                                checkpoint_saver,
-                                step=planned_step,
-                                phase="tool_planned",
-                                messages=messages,
-                                artifacts=artifacts,
-                                tool_records=tool_records,
-                                pending_tools=current_pending_tools,
+                        tool_rounds += 1
+                        for tc in tcs:
+                            tc_id = tc["id"]
+                            tc_name = tc["name"]
+                            tc_args = tc.get("args") or {}
+                            tool_call_meta[tc_id] = (time.perf_counter(), tc_name, tc_args)
+                            yield DispatchStreamEvent(
+                                event="tool_start",
+                                stage="工具调用",
+                                message=f"正在调用工具: {tc_name}",
+                                data={"tool_name": tc_name, "arguments": tc_args},
                             )
-                            for tc in tcs:
-                                tc_id = tc["id"]
-                                tc_name = tc["name"]
-                                tc_args = tc.get("args") or {}
-                                tool_call_meta[tc_id] = (time.perf_counter(), tc_name, tc_args)
-                                yield DispatchStreamEvent(
-                                    event="tool_start",
-                                    stage="工具调用",
-                                    message=f"正在调用工具: {tc_name}",
-                                    data={"tool_name": tc_name, "arguments": tc_args},
+
+                    elif node == "tools":
+                        check_execution_active()
+                        for tool_msg in update.get("messages", []):
+                            tc_id = getattr(tool_msg, "tool_call_id", "")
+                            t0, cached_name, fargs = tool_call_meta.get(
+                                tc_id, (time.perf_counter(), "", {})
+                            )
+                            tc_name = getattr(tool_msg, "name", None) or cached_name
+                            elapsed = round(time.perf_counter() - t0, 2)
+                            text_summary = str(getattr(tool_msg, "content", ""))
+                            artifact_obj = getattr(tool_msg, "artifact", None)
+
+                            record = ToolCallRecord(
+                                tool_call_id=tc_id,
+                                tool_name=tc_name,
+                                arguments=fargs,
+                                output_summary=text_summary[:300],
+                                elapsed=elapsed,
+                            )
+                            tool_records.append(record)
+                            if (
+                                _record_tool_artifact(
+                                    tc_name, text_summary, artifact_obj, record, artifacts
                                 )
+                                is not None
+                            ):
+                                screener_failed = True
 
-                        elif node == "tools":
-                            check_execution_active()
-                            for tool_msg in update.get("messages", []):
-                                tc_id = getattr(tool_msg, "tool_call_id", "")
-                                t0, cached_name, fargs = tool_call_meta.get(
-                                    tc_id, (time.perf_counter(), "", {})
-                                )
-                                tc_name = getattr(tool_msg, "name", None) or cached_name
-                                elapsed = round(time.perf_counter() - t0, 2)
-                                text_summary = str(getattr(tool_msg, "content", ""))
-                                artifact_obj = getattr(tool_msg, "artifact", None)
+                            yield DispatchStreamEvent(
+                                event="tool_done",
+                                stage="工具执行完毕",
+                                message=f"工具 {tc_name} 执行完成 (耗时 {elapsed}s)",
+                                data={"tool_name": tc_name, "summary": text_summary},
+                            )
 
-                                if self._record_tool_execution(
-                                    tc_id=tc_id,
-                                    tc_name=tc_name,
-                                    fargs=fargs,
-                                    text_summary=text_summary,
-                                    artifact_obj=artifact_obj,
-                                    elapsed=elapsed,
-                                    artifacts=artifacts,
-                                    tool_records=tool_records,
-                                    messages=messages,
-                                    completed_results=current_completed_results,
-                                ):
-                                    screener_failed = True
+                if artifacts.exhausted or screener_failed:
+                    break
 
-                                await _emit_checkpoint(
-                                    checkpoint_saver,
-                                    step=tool_rounds - 1,
-                                    phase="tool_done",
-                                    messages=messages,
-                                    artifacts=artifacts,
-                                    tool_records=tool_records,
-                                    pending_tools=current_pending_tools,
-                                    completed_tool_results=current_completed_results,
-                                )
-                                yield DispatchStreamEvent(
-                                    event="tool_done",
-                                    stage="工具执行完毕",
-                                    message=f"工具 {tc_name} 执行完成 (耗时 {elapsed}s)",
-                                    data={"tool_name": tc_name, "summary": text_summary},
-                                )
-
-                            if len(current_completed_results) >= len(current_pending_tools):
-                                await _emit_checkpoint(
-                                    checkpoint_saver,
-                                    step=tool_rounds,
-                                    phase="round_done",
-                                    messages=messages,
-                                    artifacts=artifacts,
-                                    tool_records=tool_records,
-                                )
-
-                    if artifacts.exhausted or screener_failed:
-                        break
-
-            except (asyncio.CancelledError, ExecutionControlSignal):
-                raise
-            except GraphRecursionError:
-                artifacts.exhausted = True
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
+        except GraphRecursionError:
+            artifacts.exhausted = True
 
         cleaned_text = re.sub(
             r"<｜[^>]+｜>.*?(?:</｜[^>]+｜>|$)", "", final_answer_text, flags=re.DOTALL

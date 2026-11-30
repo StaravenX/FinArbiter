@@ -508,3 +508,83 @@ def test_judge_pullback_limit_buy_and_target_beyond_20d_high(mock_bundle):
     assert "回踩限价 BUY" in user_prompt
     assert "近 20 日高点" in user_prompt
 
+
+def test_decision_buy_plan_derives_bounds_and_reports_missing_fields():
+    """验证 BUY 计划支持从分批建仓或单价限价自动补全区间，并在缺项时指明缺失字段名。"""
+    from_tranches = FinalArbitrationDecision(
+        stock_code="300308",
+        current_price=525.45,
+        rating=RatingAction.BUY,
+        entry_tranches=[
+            {"price": 510.0, "weight": 1.0},
+            {"price": 490.0, "weight": 3.0},
+        ],
+        stop_loss_price=470.0,
+        target_profit_price=585.0,
+        recommended_position_pct=10.0,
+        executive_summary="分批回踩建仓",
+    )
+    assert from_tranches.entry_price_low == 490.0
+    assert from_tranches.entry_price_high == 510.0
+    assert from_tranches.entry_reference_price == 495.0
+    assert from_tranches.risk_reward_ratio == 3.6
+
+    single_limit = FinalArbitrationDecision(
+        stock_code="300308",
+        current_price=525.45,
+        rating=RatingAction.BUY,
+        entry_price_high=505.0,
+        stop_loss_price=480.0,
+        target_profit_price=580.0,
+        recommended_position_pct=10.0,
+        executive_summary="单一限价回踩买入",
+    )
+    assert single_limit.entry_price_low == 505.0
+    assert single_limit.entry_price_high == 505.0
+    assert single_limit.risk_reward_ratio == 3.0
+
+    with pytest.raises(ValueError, match="缺失字段: stop_loss_price, target_profit_price"):
+        FinalArbitrationDecision(
+            stock_code="300308",
+            current_price=525.45,
+            rating=RatingAction.BUY,
+            entry_price_low=500.0,
+            entry_price_high=515.0,
+            recommended_position_pct=10.0,
+            executive_summary="缺少止损与目标价",
+        )
+
+    with pytest.raises(ValueError, match="缺失字段: entry_price_low, entry_price_high"):
+        FinalArbitrationDecision(
+            stock_code="300308",
+            current_price=525.45,
+            rating=RatingAction.BUY,
+            stop_loss_price=480.0,
+            target_profit_price=580.0,
+            recommended_position_pct=10.0,
+            executive_summary="缺少建仓区间",
+        )
+
+
+def test_decision_json_schema_groups_core_prices_before_tranches_and_exits():
+    """验证核心买卖止损止盈价格在工具 Schema 中连续紧邻且位于分批与减仓字段之前。"""
+    props = FinalArbitrationDecision.model_json_schema()["properties"]
+    keys = list(props.keys())
+
+    low_idx = keys.index("entry_price_low")
+    high_idx = keys.index("entry_price_high")
+    stop_idx = keys.index("stop_loss_price")
+    target_idx = keys.index("target_profit_price")
+    tranches_idx = keys.index("entry_tranches")
+    exit_idx = keys.index("exit_price_low")
+
+    assert [low_idx, high_idx, stop_idx, target_idx] == [
+        low_idx,
+        low_idx + 1,
+        low_idx + 2,
+        low_idx + 3,
+    ]
+    assert target_idx < tranches_idx < exit_idx
+    assert "risk_reward_ratio" not in props
+    assert "entry_reference_price" not in props
+

@@ -55,6 +55,7 @@ def get_engine(database_url: str | None = None) -> Engine | None:
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=10,
+                connect_args={"connect_timeout": 3},
             )
             _session_factory = sessionmaker(bind=_engine, expire_on_commit=False)
         return _engine
