@@ -168,3 +168,45 @@ def test_fetch_fundamental_fact_empty_raises():
             df_abstract=pd.DataFrame(),
             df_value=pd.DataFrame(),
         )
+
+
+def test_fetch_fundamental_fact_merges_iwencai_enrichment(monkeypatch):
+    """验证在线拉取路径下合并同花顺行业 PE 中位数、一致预期与股东主营信息。"""
+    import fin_arbiter.research.data.financial_data as fin_mod
+
+    monkeypatch.setattr(fin_mod.iwencai_client, "_explicit_api_key", "test-key")
+    monkeypatch.setattr(
+        fin_mod.iwencai_client,
+        "fetch_fundamental_enrichment",
+        lambda code: {
+            "industry": "通信设备",
+            "industry_pe_median": 38.52,
+            "consensus_summary": "国盛证券(2026-11-20) 评级:维持买入",
+            "governance_and_business": "股东总户数 237,107 户；主营产品: 高速光通信模块",
+        },
+    )
+    monkeypatch.setattr(
+        fin_mod.ak,
+        "stock_financial_abstract_ths",
+        lambda symbol, indicator="按报告期": _make_mock_financial_abstract(),
+    )
+    monkeypatch.setattr(fin_mod.ak, "stock_value_em", lambda symbol: _make_mock_valuation())
+    monkeypatch.setattr(
+        fin_mod.ak,
+        "stock_financial_debt_ths",
+        lambda symbol, indicator="按报告期": _make_mock_debt(),
+    )
+    monkeypatch.setattr(
+        fin_mod.ak,
+        "stock_financial_benefit_ths",
+        lambda symbol, indicator="按报告期": _make_mock_benefit(),
+    )
+    monkeypatch.setattr(fin_mod, "_extract_dividend_yield", lambda code: 0.45)
+
+    fact = fetch_fundamental_fact(stock_code="300308")
+
+    assert fact.industry == "通信设备"
+    assert fact.industry_pe_median == 38.52
+    assert "国盛证券" in (fact.consensus_summary or "")
+    assert "237,107 户" in (fact.governance_and_business or "")
+    assert "行业PE中位数=38.52" in fact.summary

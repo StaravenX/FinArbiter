@@ -112,6 +112,10 @@ class NewsAnalystAgent:
         researches_block = (
             "\n".join(f"- {re}" for re in fact.industry_macro_events) if fact.industry_macro_events else "无显著研报"
         )
+        events_section = ""
+        if fact.upcoming_calendar_events:
+            events_block = "\n".join(f"- {ev}" for ev in fact.upcoming_calendar_events)
+            events_section = f"\n【风险事件与重要节点】\n{events_block}\n"
 
         user_prompt = f"""请基于以下客观资讯、官方公告与行业研报事实，输出严谨、专业的消息面深度解读报告：
 
@@ -127,7 +131,7 @@ class NewsAnalystAgent:
 
 【行业观点与券商研报】
 {researches_block}
-
+{events_section}
 【客观事实摘要】
 {fact.summary}
 

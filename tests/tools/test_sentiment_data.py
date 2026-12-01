@@ -142,3 +142,35 @@ def test_fetch_sentiment_fact_empty_flow_raises():
     """测试空资金流数据时抛出异常。"""
     with pytest.raises(ValueError, match="资金流向数据为空"):
         fetch_sentiment_fact(stock_code="000001", flow_data=[])
+
+
+def test_fetch_sentiment_fact_iwencai_enrichment_and_fallback(monkeypatch):
+    """验证启用同花顺时注入两融指标，且免费资金源异常时可降级完成组装。"""
+    import fin_arbiter.research.data.sentiment_data as sent_mod
+
+    monkeypatch.setattr(sent_mod.iwencai_client, "_explicit_api_key", "test-key")
+    monkeypatch.setattr(
+        sent_mod.iwencai_client,
+        "fetch_sentiment_enrichment",
+        lambda code: {
+            "main_net_inflow_1d_wan": 5200.0,
+            "margin_balance_bn": 158.8,
+            "margin_net_buy_3d_wan": 6000.0,
+            "trade_date": "2026-11-30",
+            "summary_line": "最新融资余额 158.80 亿元，近2日融资净买入 +6000.00 万元",
+        },
+    )
+    monkeypatch.setattr(
+        sent_mod,
+        "fetch_stock_fund_flow",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("新浪接口超时")),
+    )
+    monkeypatch.setattr(sent_mod, "fetch_stock_hot_rank", lambda code: (12, 3))
+    monkeypatch.setattr(sent_mod, "fetch_lhb_statistic", lambda code: None)
+
+    fact = fetch_sentiment_fact(stock_code="300308")
+
+    assert fact.trade_date == "2026-11-30"
+    assert fact.main_net_inflow_1d == 5200.0
+    assert fact.margin_net_buy_3d == 6000.0
+    assert "158.80 亿元" in fact.summary

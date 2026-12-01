@@ -7,6 +7,7 @@ import akshare as ak
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import FundamentalFact
+from fin_arbiter.research.data.iwencai import iwencai_client
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
 _ROE_PERIOD_SUFFIXES = {
@@ -237,6 +238,13 @@ def _build_fundamental_summary(fact: FundamentalFact) -> str:
             debt_msg += "(偏高)"
         parts.append(debt_msg)
 
+    if fact.industry_pe_median is not None:
+        parts.append(f"行业PE中位数={fact.industry_pe_median}")
+    if fact.consensus_summary:
+        parts.append(f"机构预期: {fact.consensus_summary}。")
+    if fact.governance_and_business:
+        parts.append(f"股东与经营: {fact.governance_and_business}。")
+
     return " ".join(parts)
 
 
@@ -321,11 +329,18 @@ def fetch_fundamental_fact(
             factor = 2.0 if "0630" in report_period.replace("-", "") else 1.0
             asset_turnover = round(total_revenue_bn * factor / tot_assets_bn, 2)
 
+    iw_fund = (
+        iwencai_client.fetch_fundamental_enrichment(clean_code)
+        if (df_abstract is None and iwencai_client.is_enabled)
+        else None
+    )
+    resolved_industry = industry or (iw_fund.get("industry") if iw_fund else None)
+
     fact = FundamentalFact(
         stock_code=display_name,
         pe_ttm_source=val_metrics["pe_ttm_source"],
         pe_ttm_date=val_metrics["pe_ttm_date"],
-        industry=industry,
+        industry=resolved_industry,
         report_period=report_period,
         market_cap_bn=market_cap_bn,
         pe_ttm=pe_ttm,
@@ -352,6 +367,9 @@ def fetch_fundamental_fact(
         operating_cash_flow_bn=val_metrics["operating_cash_flow_bn"],
         cash_to_profit_ratio=cash_to_profit_ratio,
         rd_expense_ratio=rd_expense_ratio,
+        industry_pe_median=iw_fund.get("industry_pe_median") if iw_fund else None,
+        consensus_summary=iw_fund.get("consensus_summary") if iw_fund else None,
+        governance_and_business=iw_fund.get("governance_and_business") if iw_fund else None,
         summary="",
     )
     fact.summary = _build_fundamental_summary(fact)

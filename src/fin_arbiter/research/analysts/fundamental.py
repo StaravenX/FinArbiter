@@ -116,6 +116,15 @@ class FundamentalAnalystAgent:
 
     def reason(self, fact: FundamentalFact) -> FundamentalInterpretation:
         """基于 FundamentalFact 事实实体，调用 LLM 推演生成客观基本面解读报告。"""
+        extra_lines: list[str] = []
+        if fact.industry_pe_median is not None:
+            extra_lines.append(f"所属行业PE中位数: {fact.industry_pe_median} 倍")
+        if fact.consensus_summary:
+            extra_lines.append(f"机构一致预期与评级: {fact.consensus_summary}")
+        if fact.governance_and_business:
+            extra_lines.append(f"股东户数与主营结构: {fact.governance_and_business}")
+        extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
+
         user_prompt = (
             f"标的代码与名称: {fact.stock_code}\n"
             f"所属行业: {fact.industry or '未标注'}\n"
@@ -124,7 +133,7 @@ class FundamentalAnalystAgent:
             f"估值指标: PE(TTM)={fact.pe_ttm}, 近5年PE分位数={fact.pe_percentile_5y}%, PB={fact.pb}, 近5年PB分位数={fact.pb_percentile_5y}%, PS(TTM)={fact.ps_ttm}, 股息率={fact.dividend_yield}%\n"
             f"盈利质量与杜邦拆解: ROE(TTM)={fact.roe_ttm}%, 销售净利率={fact.net_margin}%, 总资产周转率(TTM)={fact.asset_turnover}次/年, 权益乘数={fact.equity_multiplier}倍, 销售毛利率={fact.gross_margin}%, 毛利率同比变动={fact.gross_margin_diff_yoy}点, 研发费用率={fact.rd_expense_ratio}%\n"
             f"主业成长性: 营业总收入={fact.total_revenue_bn}亿元, 营收同比={fact.revenue_growth_yoy}%, 归母净利润同比={fact.net_profit_growth_yoy}%, 扣非净利润同比={fact.deducted_np_growth_yoy}%\n"
-            f"偿债与现金流: 资产负债率={fact.debt_to_assets}%, 有息负债率={fact.interest_bearing_debt_ratio}%, 流动比率={fact.current_ratio}, 经营现金流净额={fact.operating_cash_flow_bn}亿元, 净现比={fact.cash_to_profit_ratio}\n"
+            f"偿债与现金流: 资产负债率={fact.debt_to_assets}%, 有息负债率={fact.interest_bearing_debt_ratio}%, 流动比率={fact.current_ratio}, 经营现金流净额={fact.operating_cash_flow_bn}亿元, 净现比={fact.cash_to_profit_ratio}{extra_block}\n"
             f"客观总结: {fact.summary}\n\n"
             "依据给定事实分析基本面和财务风险，结合杜邦三因子定性解释，以 ROE(TTM) 评估盈利能力，并按财报周期解读数据。交易建议由综合评估环节给出。"
         )

@@ -8,6 +8,7 @@ import akshare as ak
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import NewsFact
+from fin_arbiter.research.data.iwencai import iwencai_client
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
 logger = logging.getLogger(__name__)
@@ -138,6 +139,10 @@ def fetch_news_fact(
     clean_code = normalize_stock_code(stock_code)
     current_date = as_of_date or datetime.now().strftime("%Y-%m-%d")
 
+    iw_bundle: dict[str, list[str]] = {}
+    if (df_news is None or df_notices is None or df_researches is None) and iwencai_client.is_enabled:
+        iw_bundle = iwencai_client.fetch_news_bundle(clean_code, as_of_date=as_of_date) or {}
+
     # 1. 新闻数据清洗
     headline_summaries: list[str] = []
     if df_news is not None:
@@ -152,9 +157,11 @@ def fetch_news_fact(
                     f"[{item.get('source', '资讯')} {item.get('date', '')[:10]}] {item.get('title', '')}"
                 )
     else:
-        raw_news = fetch_stock_news(clean_code, max_items=5)
-        for n in raw_news:
-            headline_summaries.append(f"[{n['source']} {n['date'][:10]}] {n['title']}")
+        headline_summaries = list(iw_bundle.get("headline_summaries") or [])
+        if not headline_summaries:
+            raw_news = fetch_stock_news(clean_code, max_items=5)
+            for n in raw_news:
+                headline_summaries.append(f"[{n['source']} {n['date'][:10]}] {n['title']}")
 
     # 2. 公告数据清洗
     official_announcements: list[str] = []
@@ -170,9 +177,11 @@ def fetch_news_fact(
                     f"[{item.get('category', '公告')} {item.get('date', '')}] {item.get('title', '')}"
                 )
     else:
-        raw_notices = fetch_stock_notices(clean_code, max_items=5)
-        for no in raw_notices:
-            official_announcements.append(f"[{no['category']} {no['date']}] {no['title']}")
+        official_announcements = list(iw_bundle.get("official_announcements") or [])
+        if not official_announcements:
+            raw_notices = fetch_stock_notices(clean_code, max_items=5)
+            for no in raw_notices:
+                official_announcements.append(f"[{no['category']} {no['date']}] {no['title']}")
 
     # 3. 研报与行业宏观观点清洗
     industry_macro_events: list[str] = []
@@ -188,16 +197,21 @@ def fetch_news_fact(
                     f"[{item.get('org', '机构')} {item.get('date', '')}] 评级:{item.get('rating', '未评级')} 观点:{item.get('title', '')}"
                 )
     else:
-        raw_researches = fetch_stock_researches(clean_code, max_items=3)
-        for re_item in raw_researches:
-            industry_macro_events.append(
-                f"[{re_item['org']} {re_item['date']}] 评级:{re_item['rating']} 观点:{re_item['title']}"
-            )
+        industry_macro_events = list(iw_bundle.get("industry_macro_events") or [])
+        if not industry_macro_events:
+            raw_researches = fetch_stock_researches(clean_code, max_items=3)
+            for re_item in raw_researches:
+                industry_macro_events.append(
+                    f"[{re_item['org']} {re_item['date']}] 评级:{re_item['rating']} 观点:{re_item['title']}"
+                )
+
+    upcoming_calendar_events = list(iw_bundle.get("upcoming_calendar_events") or [])
+    event_note = f"，风险事件 {len(upcoming_calendar_events)} 条" if upcoming_calendar_events else ""
 
     # 4. 客观事实摘要合成
     summary_parts = [
         f"标的 {clean_code} 截至基准日 {current_date}：",
-        f"抓取核心新闻 {len(headline_summaries)} 条，官方公告 {len(official_announcements)} 条，机构研报 {len(industry_macro_events)} 篇；",
+        f"抓取核心新闻 {len(headline_summaries)} 条，官方公告 {len(official_announcements)} 条，机构研报 {len(industry_macro_events)} 篇{event_note}；",
         f"主要事件: {headline_summaries[0] if headline_summaries else '近期暂无高权重资讯'}；",
         f"最新公告: {official_announcements[0] if official_announcements else '近期暂无重大公告'}。",
     ]
@@ -209,6 +223,6 @@ def fetch_news_fact(
         headline_summaries=headline_summaries,
         official_announcements=official_announcements,
         industry_macro_events=industry_macro_events,
-        upcoming_calendar_events=[],
+        upcoming_calendar_events=upcoming_calendar_events,
         summary=summary,
     )

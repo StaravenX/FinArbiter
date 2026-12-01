@@ -50,5 +50,9 @@ class Settings:
     database_url: str | None = os.getenv("DATABASE_URL")
     portfolio_account_id: str | None = os.getenv("PORTFOLIO_ACCOUNT_ID")
 
+    # 同花顺问财 OpenAPI 可选数据增强配置
+    iwencai_base_url: str = os.getenv("IWENCAI_BASE_URL", "https://openapi.iwencai.com")
+    iwencai_api_key: str = os.getenv("IWENCAI_API_KEY", "")
+
 
 settings = Settings()

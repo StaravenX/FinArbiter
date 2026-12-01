@@ -1,6 +1,7 @@
 """资金流向与市场情绪数据采掘工具。"""
 
 import logging
+from datetime import datetime
 from typing import Any
 
 import akshare as ak
@@ -8,6 +9,7 @@ import pandas as pd
 import requests
 
 from fin_arbiter.research.analysts.schema import SentimentFact
+from fin_arbiter.research.data.iwencai import iwencai_client
 from fin_arbiter.research.data.market_data import normalize_stock_code, to_market_symbol
 
 logger = logging.getLogger(__name__)
@@ -164,9 +166,25 @@ def fetch_sentiment_fact(
     """
     clean_code = normalize_stock_code(stock_code)
 
-    # 1. 资金流向数据标准化
+    # 1. 资金流向数据标准化与可选问财增强
+    iw_sent: dict[str, Any] | None = None
     if flow_data is None:
-        raw_flows = fetch_stock_fund_flow(clean_code, num_days=20)
+        iw_sent = iwencai_client.fetch_sentiment_enrichment(clean_code) if iwencai_client.is_enabled else None
+        try:
+            raw_flows = fetch_stock_fund_flow(clean_code, num_days=20)
+        except Exception:
+            if iw_sent and iw_sent.get("main_net_inflow_1d_wan") is not None:
+                raw_flows = [
+                    {
+                        "opendate": iw_sent.get("trade_date") or datetime.now().strftime("%Y-%m-%d"),
+                        "netamount": float(iw_sent["main_net_inflow_1d_wan"]) * 10000.0,
+                        "ratioamount": 0.0,
+                        "cate_na": 0.0,
+                        "cate_ra": 0.0,
+                    }
+                ]
+            else:
+                raise
     elif isinstance(flow_data, pd.DataFrame):
         raw_flows = flow_data.to_dict(orient="records")
     else:
@@ -248,8 +266,11 @@ def fetch_sentiment_fact(
         f"近3日主力累计净流入 {main_net_inflow_3d:+.2f} 万元(占比 {main_inflow_pct_3d:+.2f}%)，散户累计净流入 {retail_net_inflow_3d:+.2f} 万元；",
         f"情绪倾向 {market_sentiment}；{sector_sentiment}；{lhb_summary}。",
     ]
+    margin_net_buy_3d = iw_sent.get("margin_net_buy_3d_wan") if iw_sent else None
     if hot_rank is not None:
         summary_parts.append(f"全市场人气排名第 {hot_rank} 位。")
+    if iw_sent and iw_sent.get("summary_line"):
+        summary_parts.append(f"{iw_sent['summary_line']}。")
 
     summary = "".join(summary_parts)
 
@@ -260,7 +281,7 @@ def fetch_sentiment_fact(
         main_net_inflow_3d=main_net_inflow_3d,
         main_inflow_pct_3d=main_inflow_pct_3d,
         retail_net_inflow_3d=retail_net_inflow_3d,
-        margin_net_buy_3d=None,
+        margin_net_buy_3d=margin_net_buy_3d,
         lhb_summary=lhb_summary,
         hot_rank=hot_rank,
         hot_rank_change=hot_rank_change,

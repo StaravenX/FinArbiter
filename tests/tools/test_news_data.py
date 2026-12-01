@@ -93,3 +93,38 @@ def test_fetch_news_fact_neutral_and_empty():
     assert fact.stock_code == "600519"
     assert len(fact.headline_summaries) == 0
     assert "近期暂无高权重资讯" in fact.summary
+
+
+def test_fetch_news_fact_prefers_iwencai_and_falls_back_per_channel(monkeypatch):
+    """验证启用同花顺时优先取商业源，空缺通道自动回退免费源并保留事件排雷。"""
+    import fin_arbiter.research.data.news_data as news_mod
+
+    monkeypatch.setattr(news_mod.iwencai_client, "_explicit_api_key", "test-key")
+    monkeypatch.setattr(
+        news_mod.iwencai_client,
+        "fetch_news_bundle",
+        lambda code, as_of_date=None: {
+            "headline_summaries": ["[证券时报 2026-11-30] 同花顺实时资讯"],
+            "official_announcements": [],
+            "industry_macro_events": ["[同花顺研报 2026-11-29] 维持买入"],
+            "upcoming_calendar_events": ["[事件排雷] 实际解禁股数:2274825股"],
+        },
+    )
+    monkeypatch.setattr(
+        news_mod,
+        "fetch_stock_news",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("新闻命中问财时不应重复请求免费源")),
+    )
+    monkeypatch.setattr(
+        news_mod,
+        "fetch_stock_notices",
+        lambda *args, **kwargs: [{"title": "免费兜底公告", "category": "回购", "date": "2026-11-28"}],
+    )
+
+    fact = fetch_news_fact(stock_code="300308", as_of_date="2026-12-01")
+
+    assert fact.headline_summaries == ["[证券时报 2026-11-30] 同花顺实时资讯"]
+    assert fact.official_announcements == ["[回购 2026-11-28] 免费兜底公告"]
+    assert fact.industry_macro_events == ["[同花顺研报 2026-11-29] 维持买入"]
+    assert fact.upcoming_calendar_events == ["[事件排雷] 实际解禁股数:2274825股"]
+    assert "风险事件 1 条" in fact.summary
