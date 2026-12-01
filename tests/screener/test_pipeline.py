@@ -279,3 +279,76 @@ def test_original_query_forbids_pipeline_relaxation(monkeypatch, mock_market_dat
     assert result.strategy.allow_relaxation is False
     assert result.iterations[-1].action == "RETAIN"
     planner.adjust_strategy.assert_not_called()
+
+
+def test_screener_pipeline_loosens_on_partial_pool_and_minor_unavailable():
+    """验证局部复筛池与少量次新缺失数据时仍可正常触发 LOOSEN 补齐候选。"""
+    market_df = pd.DataFrame(
+        [
+            {"代码": f"6004{i:02d}", "名称": f"科技标的{i}", "最新价": 20.0, "涨跌幅": 2.0, "成交额": float((20 - i) * 1e8), "行业": "电子"}
+            for i in range(1, 11)
+        ]
+    )
+    fetch_calls: list[str] = []
+
+    def _mock_fetcher(code: str) -> pd.DataFrame:
+        fetch_calls.append(code)
+        if code == "600401":
+            short = [20.0 + i * 0.1 for i in range(30)]
+            dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-10-22", periods=len(short))]
+            return pd.DataFrame({"date": dates, "close": short})
+        if code == "600402":
+            # 构造近20日涨幅超过 20% 的上升序列
+            series = [50.0] * 45 + [round(50.0 * (1 + i * 0.015), 2) for i in range(1, 21)]
+        else:
+            # 构造近20日涨幅约 10% 的稳步上升序列
+            series = [50.0] * 45 + [round(50.0 * (1 + i * 0.005), 2) for i in range(1, 21)]
+        dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-10-22", periods=len(series))]
+        return pd.DataFrame({"date": dates, "close": series})
+
+    strict_strategy = ScreenerStrategy(
+        strategy_name="严苛二阶段策略",
+        target_industry="电子",
+        trend_filter=True,
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_20d",
+                operator=FactorOperator.GTE,
+                value=20.0,
+                priority=FactorPriority.SECONDARY,
+            )
+        ],
+    )
+    loosened_strategy = ScreenerStrategy(
+        strategy_name="放宽二阶段策略",
+        target_industry="电子",
+        trend_filter=True,
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_20d",
+                operator=FactorOperator.GTE,
+                value=5.0,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    mock_planner = MagicMock(spec=ScreenerPlannerAgent)
+    mock_planner.compile_strategy.return_value = strict_strategy
+    mock_planner.adjust_strategy.return_value = loosened_strategy
+
+    engine = QuantScreenerEngine(kline_fetcher=_mock_fetcher, trend_pool_limit=6)
+    pipeline = AdaptiveScreenerPipeline(engine=engine, planner=mock_planner)
+
+    res = pipeline.run("帮我选3个电子行业适合买入的标的", custom_df=market_df, trend_filter=True)
+
+    assert [it.action for it in res.iterations] == ["INITIAL", "LOOSEN"]
+    assert len(res.candidates) == 5
+    assert [c.stock_code for c in res.candidates] == ["600402", "600403", "600404", "600405", "600406"]
+    assert res.trend_diagnostics["unavailable_count"] == 1
+    assert res.trend_diagnostics["unreviewed_count"] == 4
+    assert all(fetch_calls.count(code) == 1 for code in ("600402", "600403", "600404", "600405", "600406"))
+    mock_planner.adjust_strategy.assert_called_once_with(strict_strategy, 1, action="LOOSEN")

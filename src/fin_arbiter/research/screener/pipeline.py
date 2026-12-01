@@ -118,11 +118,14 @@ class AdaptiveScreenerPipeline:
                     )
                     break
 
-                if self._uses_history(strategy) and trend_diagnostics and (
-                    trend_diagnostics.get("unavailable_count", 0) > 0
-                    or trend_diagnostics.get("unreviewed_count", 0) > 0
-                ):
+                if not strategy.criteria:
                     break
+
+                if self._uses_history(strategy) and trend_diagnostics:
+                    unavailable = trend_diagnostics.get("unavailable_count", 0)
+                    reviewed = trend_diagnostics.get("reviewed_count", 0)
+                    if unavailable > 0 and reviewed > 0 and unavailable * 2 >= reviewed:
+                        break
 
                 action = "LOOSEN"
                 detail_tpl = "初筛命中 {before} 只过少，适度放宽次要约束扩容至 {after} 只"
