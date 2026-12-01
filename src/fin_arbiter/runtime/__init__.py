@@ -1,5 +1,6 @@
 """单机异步投研任务运行时模块。"""
 
+from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver, get_thread_messages
 from fin_arbiter.runtime.events import (
     format_heartbeat_comment,
     format_sse_event,
@@ -10,6 +11,8 @@ from fin_arbiter.runtime.events import (
 from fin_arbiter.runtime.manager import TaskManager, get_task_manager, run_task_pipeline
 from fin_arbiter.runtime.models import (
     TERMINAL_TASK_STATUSES,
+    LangGraphCheckpoint,
+    LangGraphCheckpointWrite,
     ResearchTask,
     ResearchTaskEvent,
     TaskStatus,
@@ -22,6 +25,8 @@ from fin_arbiter.runtime.schema import (
     TaskListResponse,
     TaskResultResponse,
     TaskSummaryResponse,
+    ThreadMessageItem,
+    ThreadMessagesResponse,
 )
 from fin_arbiter.runtime.service import (
     TaskNotFoundError,
@@ -44,8 +49,11 @@ from fin_arbiter.runtime.service import (
 
 __all__ = [
     "TERMINAL_TASK_STATUSES",
+    "LangGraphCheckpoint",
+    "LangGraphCheckpointWrite",
     "ResearchTask",
     "ResearchTaskEvent",
+    "SqlAlchemyCheckpointSaver",
     "TaskCreateRequest",
     "TaskCreateResponse",
     "TaskDetailResponse",
@@ -58,6 +66,8 @@ __all__ = [
     "TaskRuntimeError",
     "TaskStatus",
     "TaskSummaryResponse",
+    "ThreadMessageItem",
+    "ThreadMessagesResponse",
     "claim_pending_task",
     "create_research_task",
     "fetch_task_batch_and_status",
@@ -70,6 +80,7 @@ __all__ = [
     "get_task_events",
     "get_task_manager",
     "get_task_max_seq",
+    "get_thread_messages",
     "is_task_cancelled",
     "list_research_tasks",
     "reap_stale_running_tasks",

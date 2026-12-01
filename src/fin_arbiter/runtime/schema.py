@@ -18,6 +18,12 @@ class TaskCreateRequest(BaseModel):
 
     query: str = Field(..., min_length=1, description="用户自然语言投研问题")
     idempotency_key: str = Field(..., min_length=1, max_length=128, description="客户端幂等键")
+    thread_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="对话会话线程 ID；传入相同 ID 可延续多轮上下文或在中断后继续执行",
+    )
     history: list[dict[str, Any]] | None = Field(
         default=None,
         description="历史对话消息序列",
@@ -64,6 +70,7 @@ class TaskCreateResponse(BaseModel):
     """异步投研任务创建响应。"""
 
     task_id: uuid.UUID
+    thread_id: str | None = None
     status: str
     created_at: datetime
 
@@ -84,6 +91,7 @@ class TaskSummaryResponse(BaseModel):
 
     id: uuid.UUID
     idempotency_key: str
+    thread_id: str | None = None
     status: str
     stop_reason: str | None = None
     budget_limits: dict[str, Any]
@@ -118,3 +126,20 @@ class TaskResultResponse(BaseModel):
     result: DispatchResponse | dict[str, Any] | None = None
     error_message: str | None = None
     completed_at: datetime | None = None
+
+
+class ThreadMessageItem(BaseModel):
+    """会话线程持久化消息条目。"""
+
+    role: str
+    content: str
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class ThreadMessagesResponse(BaseModel):
+    """会话线程历史消息列表响应。"""
+
+    thread_id: str
+    messages: list[ThreadMessageItem] = Field(default_factory=list)

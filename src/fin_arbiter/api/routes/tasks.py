@@ -6,11 +6,12 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, sessionmaker
 
 from fin_arbiter.api.routes.portfolio import _map_portfolio_errors, get_portfolio_db
+from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver, get_thread_messages
 from fin_arbiter.runtime.events import resolve_event_cursor, task_events_stream_generator
 from fin_arbiter.runtime.manager import get_task_manager
 from fin_arbiter.runtime.models import TERMINAL_TASK_STATUSES, ResearchTask, TaskStatus
@@ -22,6 +23,8 @@ from fin_arbiter.runtime.schema import (
     TaskListResponse,
     TaskResultResponse,
     TaskSummaryResponse,
+    ThreadMessageItem,
+    ThreadMessagesResponse,
 )
 from fin_arbiter.runtime.service import (
     TaskPayloadConflictError,
@@ -43,6 +46,7 @@ def _to_summary(task: ResearchTask) -> TaskSummaryResponse:
     return TaskSummaryResponse(
         id=task.id,
         idempotency_key=task.idempotency_key,
+        thread_id=task.thread_id,
         status=task.status,
         stop_reason=task.stop_reason,
         budget_limits=extract_budget_limits(task.request_payload),
@@ -110,6 +114,7 @@ async def create_task_endpoint(
 
     return TaskCreateResponse(
         task_id=task.id,
+        thread_id=task.thread_id,
         status=task.status,
         created_at=task.created_at,
     )
@@ -123,6 +128,7 @@ async def create_task_endpoint(
 def list_tasks_endpoint(
     db: Annotated[Session, Depends(get_portfolio_db)],
     task_status: Annotated[str | None, Query(alias="status", description="按状态筛选")] = None,
+    thread_id: Annotated[str | None, Query(description="按会话线程 ID 筛选")] = None,
     limit: Annotated[int, Query(ge=1, le=100, description="分页大小")] = 20,
     offset: Annotated[int, Query(ge=0, description="偏移量")] = 0,
 ) -> TaskListResponse:
@@ -131,6 +137,7 @@ def list_tasks_endpoint(
         tasks, total = list_research_tasks(
             db,
             status=task_status,
+            thread_id=thread_id,
             limit=limit,
             offset=offset,
         )
@@ -140,6 +147,41 @@ def list_tasks_endpoint(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get(
+    "/threads/{thread_id}/messages",
+    response_model=ThreadMessagesResponse,
+    summary="获取会话线程持久化多轮对话历史",
+)
+def get_thread_messages_endpoint(
+    thread_id: str,
+    db: Annotated[Session, Depends(get_portfolio_db)],
+) -> ThreadMessagesResponse:
+    """读取指定 thread_id 在 LangGraph 检查点中的多轮对话消息。"""
+    with _map_portfolio_errors():
+        session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        raw_messages = get_thread_messages(thread_id, session_factory=session_factory)
+    return ThreadMessagesResponse(
+        thread_id=thread_id,
+        messages=[ThreadMessageItem.model_validate(item) for item in raw_messages],
+    )
+
+
+@router.delete(
+    "/threads/{thread_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="清空指定会话线程的检查点上下文",
+)
+def delete_thread_endpoint(
+    thread_id: str,
+    db: Annotated[Session, Depends(get_portfolio_db)],
+) -> Response:
+    """删除指定 thread_id 的全部持久化检查点，下次对话将从空白上下文开始。"""
+    with _map_portfolio_errors():
+        session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        SqlAlchemyCheckpointSaver(session_factory=session_factory).delete_thread(thread_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(

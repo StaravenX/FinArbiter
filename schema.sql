@@ -131,6 +131,7 @@ CREATE INDEX IF NOT EXISTS ix_agent_memories_lookup
 CREATE TABLE IF NOT EXISTS research_tasks (
     id UUID PRIMARY KEY,
     idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    thread_id VARCHAR(128),
     request_payload JSONB NOT NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
     cancelled BOOLEAN NOT NULL DEFAULT false,
@@ -152,6 +153,8 @@ CREATE INDEX IF NOT EXISTS ix_research_tasks_status
     ON research_tasks (status);
 CREATE INDEX IF NOT EXISTS ix_research_tasks_created_at
     ON research_tasks (created_at);
+CREATE INDEX IF NOT EXISTS ix_research_tasks_thread_id
+    ON research_tasks (thread_id);
 
 CREATE TABLE IF NOT EXISTS research_task_events (
     id UUID PRIMARY KEY,
@@ -167,3 +170,32 @@ CREATE TABLE IF NOT EXISTS research_task_events (
 
 CREATE INDEX IF NOT EXISTS ix_research_task_events_task_seq
     ON research_task_events (task_id, seq);
+
+CREATE TABLE IF NOT EXISTS langgraph_checkpoints (
+    thread_id VARCHAR(128) NOT NULL,
+    checkpoint_ns VARCHAR(128) NOT NULL DEFAULT '',
+    checkpoint_id VARCHAR(128) NOT NULL,
+    parent_checkpoint_id VARCHAR(128),
+    checkpoint_type VARCHAR(64) NOT NULL,
+    checkpoint_blob BYTEA NOT NULL,
+    metadata_type VARCHAR(64) NOT NULL,
+    metadata_blob BYTEA NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_langgraph_checkpoints_thread_ns_id
+    ON langgraph_checkpoints (thread_id, checkpoint_ns, checkpoint_id DESC);
+
+CREATE TABLE IF NOT EXISTS langgraph_checkpoint_writes (
+    thread_id VARCHAR(128) NOT NULL,
+    checkpoint_ns VARCHAR(128) NOT NULL DEFAULT '',
+    checkpoint_id VARCHAR(128) NOT NULL,
+    task_id VARCHAR(128) NOT NULL,
+    idx INTEGER NOT NULL,
+    channel VARCHAR(128) NOT NULL,
+    value_type VARCHAR(64) NOT NULL,
+    value_blob BYTEA NOT NULL,
+    task_path VARCHAR(256) NOT NULL DEFAULT '',
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);

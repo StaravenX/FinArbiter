@@ -35,6 +35,7 @@ from fin_arbiter.records.context import (
     resolve_account_binding,
 )
 from fin_arbiter.records.ledger import ensure_utc
+from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver
 from fin_arbiter.runtime.models import ResearchTask, TaskStatus
 from fin_arbiter.runtime.service import (
     claim_pending_task,
@@ -87,6 +88,7 @@ async def run_task_pipeline(
             logger.warning("任务不可领取或已开始执行: task_id=%s", task_id)
             return
         payload = dict(task.request_payload)
+        thread_id = task.thread_id
         deadline = task.deadline
         started_at = ensure_utc(task.started_at) or datetime.now(UTC)
 
@@ -132,7 +134,9 @@ async def run_task_pipeline(
         if use_memory:
             memory_ctx = MemoryContext(as_of=started_at, use_memory=True)
 
-        active_dispatcher = dispatcher or DispatcherAgent()
+        active_dispatcher = dispatcher or DispatcherAgent(
+            checkpointer=SqlAlchemyCheckpointSaver(session_factory=factory)
+        )
         seq = 0
         completed = False
         has_errored = False
@@ -150,6 +154,7 @@ async def run_task_pipeline(
                 user_query=query,
                 history=history,
                 max_steps=max_steps,
+                thread_id=thread_id,
             )
             async for ev in events_iter:
                 exec_ctx.check_active()

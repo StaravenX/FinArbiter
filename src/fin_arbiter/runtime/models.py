@@ -15,6 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -61,6 +62,7 @@ class ResearchTask(Base):
         ),
         Index("ix_research_tasks_status", "status"),
         Index("ix_research_tasks_created_at", "created_at"),
+        Index("ix_research_tasks_thread_id", "thread_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -69,6 +71,7 @@ class ResearchTask(Base):
         default=uuid.uuid4,
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     request_payload: Mapped[dict[str, Any]] = mapped_column(_JSONVariant, nullable=False)
     status: Mapped[str] = mapped_column(
         String(32),
@@ -121,3 +124,38 @@ class ResearchTaskEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     task: Mapped[ResearchTask] = relationship("ResearchTask", back_populates="events")
+
+
+class LangGraphCheckpoint(Base):
+    """LangGraph 对话会话持久化检查点实体。"""
+
+    __tablename__ = "langgraph_checkpoints"
+    __table_args__ = (
+        Index("ix_langgraph_checkpoints_thread_ns_id", "thread_id", "checkpoint_ns", "checkpoint_id"),
+    )
+
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(128), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    parent_checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    checkpoint_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    checkpoint_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    metadata_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    metadata_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LangGraphCheckpointWrite(Base):
+    """LangGraph 检查点中间写入记录实体。"""
+
+    __tablename__ = "langgraph_checkpoint_writes"
+
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(128), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idx: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel: Mapped[str] = mapped_column(String(128), nullable=False)
+    value_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    value_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    task_path: Mapped[str] = mapped_column(String(256), nullable=False, default="")

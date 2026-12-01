@@ -35,6 +35,7 @@ def build_request_payload(req: TaskCreateRequest) -> dict[str, Any]:
     """提取任务请求的规范化持久化快照。"""
     return {
         "query": req.query,
+        "thread_id": req.thread_id,
         "history": req.history,
         "max_steps": req.max_steps,
         "archive": req.archive,
@@ -70,6 +71,7 @@ def create_research_task(
 
     task = ResearchTask(
         idempotency_key=req.idempotency_key,
+        thread_id=req.thread_id or str(uuid.uuid4()),
         request_payload=payload,
         status=TaskStatus.PENDING.value,
         created_at=datetime.now(UTC),
@@ -98,13 +100,18 @@ def list_research_tasks(
     session: Session,
     *,
     status: str | None = None,
+    thread_id: str | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[ResearchTask], int]:
     """分页查询投研任务列表与总数。"""
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
-    filters = [ResearchTask.status == status] if status is not None else []
+    filters = []
+    if status is not None:
+        filters.append(ResearchTask.status == status)
+    if thread_id is not None:
+        filters.append(ResearchTask.thread_id == thread_id)
 
     total = session.scalar(select(func.count()).select_from(ResearchTask).where(*filters)) or 0
     rows = list(

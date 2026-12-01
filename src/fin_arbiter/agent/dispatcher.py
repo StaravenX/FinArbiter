@@ -7,13 +7,16 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import before_model
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
 from fin_arbiter.agent.schema import (
@@ -303,9 +306,11 @@ class DispatcherAgent:
         model_name: str | None = None,
         tool_executor: DispatchToolExecutor | None = None,
         tools: list[BaseTool] | None = None,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
     ) -> None:
         self.executor = tool_executor or DispatchToolExecutor()
         self.tools = tools or self.executor.create_tools()
+        self.checkpointer = checkpointer
 
         if isinstance(model, BaseChatModel):
             self.model: BaseChatModel = model
@@ -318,6 +323,7 @@ class DispatcherAgent:
             tools=self.tools,
             system_prompt=SYSTEM_PROMPT,
             middleware=[_execution_control_guard],
+            checkpointer=self.checkpointer,
         )
 
     @staticmethod
@@ -415,11 +421,55 @@ class DispatcherAgent:
         displayed = artifacts.model_copy(update={"arbitration_reports": list(reports.values())})
         return cls._with_data_dates("\n\n".join(blocks), displayed)
 
+    async def _repair_dangling_tool_calls(self, config: dict[str, Any]) -> list[Any]:
+        """检查会话最新快照中是否存在因中断遗留的未闭合 tool_calls，并自动补全 ToolMessage。"""
+        state = await self.agent.aget_state(config)
+        existing_messages = list((state.values or {}).get("messages") or [])
+        if not existing_messages:
+            return []
+
+        last_ai_idx = -1
+        for idx in range(len(existing_messages) - 1, -1, -1):
+            if isinstance(existing_messages[idx], AIMessage):
+                last_ai_idx = idx
+                break
+        if last_ai_idx < 0:
+            return existing_messages
+
+        last_ai = existing_messages[last_ai_idx]
+        tool_calls = getattr(last_ai, "tool_calls", None) or []
+        if not tool_calls:
+            return existing_messages
+
+        answered_ids = {
+            m.tool_call_id
+            for m in existing_messages[last_ai_idx + 1 :]
+            if isinstance(m, ToolMessage)
+        }
+        repair_messages = [
+            ToolMessage(
+                content="上次执行被中断，该工具调用未完成。",
+                tool_call_id=tc["id"],
+                name=tc.get("name", ""),
+            )
+            for tc in tool_calls
+            if tc.get("id") and tc["id"] not in answered_ids
+        ]
+        if repair_messages:
+            await self.agent.aupdate_state(
+                config,
+                {"messages": repair_messages},
+                as_node="tools",
+            )
+            existing_messages.extend(repair_messages)
+        return existing_messages
+
     async def chat_async(
         self,
         user_query: str,
         history: list[dict[str, Any]] | None = None,
         max_steps: int = 5,
+        thread_id: str | None = None,
     ) -> DispatchResponse:
         """执行端到端自主决策流程并返回完整结构化响应。"""
         last_response: DispatchResponse | None = None
@@ -427,6 +477,7 @@ class DispatcherAgent:
             user_query=user_query,
             history=history,
             max_steps=max_steps,
+            thread_id=thread_id,
         ):
             if event.event == "complete" and event.data:
                 last_response = DispatchResponse.model_validate(event.data)
@@ -440,6 +491,7 @@ class DispatcherAgent:
         user_query: str,
         history: list[dict[str, Any]] | None = None,
         max_steps: int = 5,
+        thread_id: str | None = None,
     ) -> AsyncGenerator[DispatchStreamEvent]:
         """流式执行研究服务并推送思考、工具执行与最终总结事件。"""
         t_start = time.perf_counter()
@@ -451,7 +503,20 @@ class DispatcherAgent:
             message=f"正在分析问题: '{user_query}'...",
         )
 
-        messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": user_query}]
+        run_config: dict[str, Any] = {"recursion_limit": max(2 * max_steps + 5, 10)}
+        has_saved_thread = False
+        if self.checkpointer is not None:
+            effective_thread_id = thread_id or str(uuid.uuid4())
+            run_config["configurable"] = {"thread_id": effective_thread_id}
+            if thread_id is not None:
+                existing_messages = await self._repair_dangling_tool_calls(run_config)
+                has_saved_thread = bool(existing_messages)
+
+        messages: list[dict[str, Any]] = (
+            [{"role": "user", "content": user_query}]
+            if has_saved_thread
+            else [*(history or []), {"role": "user", "content": user_query}]
+        )
         tool_records: list[ToolCallRecord] = []
         artifacts = DispatchArtifacts()
         tool_call_meta: dict[str, tuple[float, str, dict[str, Any]]] = {}
@@ -464,7 +529,7 @@ class DispatcherAgent:
             async for chunk in self.agent.astream(
                 {"messages": messages},
                 stream_mode="updates",
-                config={"recursion_limit": max(2 * max_steps + 5, 10)},
+                config=run_config,
             ):
                 for node, update in chunk.items():
                     if node == "model":
