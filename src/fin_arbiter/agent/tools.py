@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -17,6 +18,12 @@ from fin_arbiter.records.context import (
 )
 from fin_arbiter.research.analysts.schema import AnalystDimension, AnalystReportsBundle
 from fin_arbiter.research.analysts.team import AnalystTeam
+from fin_arbiter.research.data.web_search import (
+    WebSearchResult,
+    WebSearchUnavailableError,
+    format_web_search_summary,
+    run_web_fact_search,
+)
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.screener.engine import (
     MarketSnapshotUnavailableError,
@@ -105,10 +112,35 @@ class _ArbitrateArguments(_ToolArguments):
         default=None, ge=0, le=100, description="当前持仓仓位占比百分比(0~100)"
     )
     include_chart: StrictBool = Field(default=False, description="是否绘制K线形态图表")
+    supplementary_facts: str | None = Field(
+        default=None,
+        description="可选的联网检索补充客观事实摘要，将在多空辩论与终审阶段作为参考事实注入",
+    )
 
 
 class _AccountPositionsArguments(_ToolArguments):
     pass
+
+
+class _WebSearchArguments(_ToolArguments):
+    query: str = Field(
+        min_length=1,
+        description="检索关键词，建议包含标的简称/代码、产业链/产品或事件关键词（如 '贵州茅台 飞天批价 产能'）",
+    )
+    start_date: str | None = Field(
+        default=None,
+        description="可选起始日期（YYYY-MM-DD）",
+    )
+    end_date: str | None = Field(
+        default=None,
+        description="可选截止日期（YYYY-MM-DD），传入后将丢弃超期条目防止未来信息泄露",
+    )
+    max_results: int = Field(
+        default=6,
+        ge=1,
+        le=15,
+        description="最大召回条数，默认 6",
+    )
 
 
 _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
@@ -147,6 +179,14 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
             "返回评估评级、目标价、止损价与建议仓位。"
         ),
     ),
+    (
+        "web_search",
+        _WebSearchArguments,
+        (
+            "联网检索相关动态与突发事件客观事实，"
+            "自动过滤越界日期并剥离看多/看空网文情绪；仅作增量事实补充，不可替代量化行情与财报数据。"
+        ),
+    ),
 )
 
 
@@ -159,6 +199,7 @@ class DispatchToolExecutor:
         analyst_team: AnalystTeam | None = None,
         arbitrate_handler: Callable[..., Coroutine[Any, Any, ArbitrationResult]] | None = None,
         screener_pipeline: AdaptiveScreenerPipeline | None = None,
+        web_search_handler: Callable[..., WebSearchResult] | None = None,
         max_arbitrate_concurrency: int = 3,
     ) -> None:
         self.screener_engine = screener_engine or QuantScreenerEngine()
@@ -167,6 +208,7 @@ class DispatchToolExecutor:
         )
         self.analyst_team = analyst_team or AnalystTeam()
         self.arbitrate_handler = arbitrate_handler
+        self.web_search_handler = web_search_handler or run_web_fact_search
         self._default_arbiter: FinArbiter | None = None
         self._arbitrate_semaphore = asyncio.Semaphore(max(1, max_arbitrate_concurrency))
 
@@ -326,10 +368,16 @@ class DispatchToolExecutor:
 
         try:
             async with self._arbitrate_semaphore:
+                extra_kwargs = (
+                    {"supplementary_facts": args.supplementary_facts.strip()}
+                    if args.supplementary_facts and args.supplementary_facts.strip()
+                    else {}
+                )
                 res: ArbitrationResult = await handler(
                     stock_code=code,
                     holding_context=ctx,
                     include_chart=args.include_chart,
+                    **extra_kwargs,
                 )
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
@@ -352,6 +400,37 @@ class DispatchToolExecutor:
             chk = res.execution_check
             lines.append(f"执行约束校验: {chk.status} ({'; '.join(chk.reasons)})")
         return "\n".join(lines), res
+
+    async def web_search(self, **kwargs: Any) -> tuple[str, Any]:
+        """执行联网客观事实检索（带时间窗过滤与去观点化提炼）。"""
+        args = _WebSearchArguments.model_validate(kwargs)
+        try:
+            start_dt = date.fromisoformat(args.start_date.strip()) if args.start_date else None
+            end_dt = date.fromisoformat(args.end_date.strip()) if args.end_date else None
+        except ValueError:
+            return "【联网检索参数错误】日期格式无效，请使用 YYYY-MM-DD。", None
+
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            return "【联网检索参数错误】start_date 不能晚于 end_date。", None
+
+        try:
+            res = await asyncio.to_thread(
+                self.web_search_handler,
+                args.query.strip(),
+                start_date=start_dt,
+                end_date=end_dt,
+                max_results=args.max_results,
+            )
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
+        except WebSearchUnavailableError as exc:
+            logger.warning("联网检索服务不可用: %s", exc)
+            return f"【联网检索不可用】{exc}", None
+        except Exception as exc:
+            logger.exception("联网检索执行失败: %s", args.query)
+            return f"【联网检索失败】{exc}", None
+
+        return format_web_search_summary(res), res
 
     async def _safe_tool_call(
         self,

@@ -54,5 +54,10 @@ class Settings:
     iwencai_base_url: str = os.getenv("IWENCAI_BASE_URL", "https://openapi.iwencai.com")
     iwencai_api_key: str = os.getenv("IWENCAI_API_KEY", "")
 
+    # 联网客观事实检索可选配置（bocha / tavily）
+    web_search_provider: str = os.getenv("WEB_SEARCH_PROVIDER", "")
+    web_search_api_key: str = os.getenv("WEB_SEARCH_API_KEY", "")
+    web_search_base_url: str = os.getenv("WEB_SEARCH_BASE_URL", "")
+
 
 settings = Settings()

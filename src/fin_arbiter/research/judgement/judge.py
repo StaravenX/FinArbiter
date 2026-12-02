@@ -83,6 +83,7 @@ class JudgementJudge:
         holding_context: StockHoldingContext | None = None,
         current_price: float | None = None,
         memory_evidence: str | None = None,
+        supplementary_facts: str | None = None,
     ) -> FinalArbitrationDecision:
         """统筹全部事实研报与多空备忘录，做出投资与风险评估。"""
         if bundle is not None:
@@ -108,6 +109,7 @@ class JudgementJudge:
             sentiment=sentiment_report,  # type: ignore[arg-type]
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_ctx,
+            supplementary_facts=supplementary_facts,
         )
 
         memo_str = self._format_memo(debate_memo)

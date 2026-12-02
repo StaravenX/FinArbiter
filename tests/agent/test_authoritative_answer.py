@@ -34,7 +34,13 @@ def _make_mock_executor(handler) -> MagicMock:
         return await fn(**kwargs)
 
     executor._safe_tool_call = AsyncMock(side_effect=_safe_tool_call)
-    for tool_name in ("resolve_stock_code", "filter_stocks", "run_analysts", "arbitrate_stock"):
+    for tool_name in (
+        "resolve_stock_code",
+        "filter_stocks",
+        "run_analysts",
+        "arbitrate_stock",
+        "web_search",
+    ):
 
         async def _invoke(_name: str = tool_name, **kwargs):
             return await handler(_name, kwargs)

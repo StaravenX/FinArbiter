@@ -17,6 +17,7 @@ from fin_arbiter.core.execution import (
 )
 from fin_arbiter.core.schema import AnalystReportsBundle, StockHoldingContext
 from fin_arbiter.research.analysts.team import AnalystTeam
+from fin_arbiter.research.data.web_search import ExtractedWebFact, WebSearchResult
 from fin_arbiter.research.screener.engine import MarketSnapshotUnavailableError
 from fin_arbiter.research.screener.industry import IndustryLookupError
 from fin_arbiter.research.screener.schema import ScreenerStrategy, ScreeningResult
@@ -241,6 +242,7 @@ async def test_create_tools_returns_native_tools():
         "run_analysts",
         "get_account_positions",
         "arbitrate_stock",
+        "web_search",
     ]
     assert all(t.response_format == "content_and_artifact" for t in tools)
 
@@ -487,3 +489,71 @@ async def test_dispatcher_execution_budget_guard():
 
     with execution_context_scope(ctx), pytest.raises(BudgetExhaustedError, match="调用次数达到上限"):
         await agent.chat_async("查茅台")
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_web_search_card_and_arbitrate_follow_up(mock_arbitration_result):
+    """验证主控先联网追查客观事实并输出 SSE 卡片，再将其传入 arbitrate_stock 完成综合评估。"""
+    ws_result = WebSearchResult(
+        query="贵州茅台 最新批价",
+        provider="bocha",
+        raw_hit_count=2,
+        time_filtered_out=0,
+        facts=[
+            ExtractedWebFact(
+                event_date="2026-10-15",
+                category="INDUSTRY",
+                fact="飞天茅台散瓶批价稳于 2250 元附近，渠道库存去化平稳。",
+                source="财联社",
+                url="https://example.com/maotai",
+            )
+        ],
+        summary="飞天茅台批价稳于 2250 元附近。",
+    )
+    ws_handler = MagicMock(return_value=ws_result)
+    arb_handler = AsyncMock(return_value=mock_arbitration_result)
+
+    executor = DispatchToolExecutor(
+        web_search_handler=ws_handler,
+        arbitrate_handler=arb_handler,
+    )
+    msg_1 = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "web_search", "args": {"query": "贵州茅台 最新批价"}, "id": "ws1", "type": "tool_call"}
+        ],
+    )
+    msg_2 = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "arbitrate_stock",
+                "args": {
+                    "stock_code": "600519",
+                    "supplementary_facts": "2026-10-15 飞天茅台散瓶批价稳于 2250 元附近",
+                },
+                "id": "arb1",
+                "type": "tool_call",
+            }
+        ],
+    )
+    msg_3 = AIMessage(content="综合分析完成。")
+    model = BindableFakeChatModel(messages=iter([msg_1, msg_2, msg_3]))
+
+    agent = DispatcherAgent(model=model, tool_executor=executor)
+    events = [ev async for ev in agent.stream_chat("结合最新批价评估一下 600519 能不能买")]
+
+    tool_done_events = [ev for ev in events if ev.event == "tool_done"]
+    assert len(tool_done_events) == 2
+    ws_card = tool_done_events[0].data["card"]
+    assert ws_card["type"] == "web_search_facts"
+    assert ws_card["facts"][0]["source"] == "财联社"
+
+    arb_handler.assert_awaited_once()
+    assert "2250 元" in arb_handler.call_args.kwargs["supplementary_facts"]
+
+    complete_ev = events[-1]
+    assert complete_ev.event == "complete"
+    assert len(complete_ev.data["artifacts"]["web_search_results"]) == 1
+    assert "【联网补充事实】" in complete_ev.data["answer"]
+    assert "2250 元" in complete_ev.data["answer"]

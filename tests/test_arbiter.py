@@ -297,3 +297,27 @@ async def test_fin_arbiter_propagates_cancellation_signal(mock_pipeline_data):
     mock_arena.conduct_debate.assert_not_called()
     mock_judge.judge.assert_not_called()
 
+
+@pytest.mark.asyncio
+async def test_fin_arbiter_passes_supplementary_facts_to_debate_and_judge(mock_pipeline_data):
+    """验证 supplementary_facts 透传至多空辩论与终审裁决环节。"""
+    bundle, debate_record, decision = mock_pipeline_data
+
+    mock_team = MagicMock()
+    mock_team.run_async = AsyncMock(return_value=bundle)
+    mock_arena = MagicMock()
+    mock_arena.conduct_debate.return_value = debate_record
+    mock_judge = MagicMock()
+    mock_judge.judge.return_value = decision
+
+    arbiter = FinArbiter(
+        analyst_team=mock_team,
+        debate_arena=mock_arena,
+        judge=mock_judge,
+    )
+    sup = "2026-10-15 公司中标海外 5 亿元储能订单。"
+    await arbiter.arbitrate_async(stock_code="600519", supplementary_facts=sup)
+
+    assert mock_arena.conduct_debate.call_args.kwargs["supplementary_facts"] == sup
+    assert mock_judge.judge.call_args.kwargs["supplementary_facts"] == sup
+

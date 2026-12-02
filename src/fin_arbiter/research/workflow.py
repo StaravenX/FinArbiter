@@ -46,6 +46,7 @@ class _ArbitrationGraphState(TypedDict, total=False):
     stock_code: str
     holding_context: StockHoldingContext
     include_chart: bool
+    supplementary_facts: str | None
     start_all: float
     stage_elapsed: dict[str, float]
     bundle: AnalystReportsBundle
@@ -146,6 +147,8 @@ class FinArbiter:
             check_execution_active()
             t1 = time.perf_counter()
             loop = asyncio.get_running_loop()
+            sup_facts = state.get("supplementary_facts")
+            extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
             debate_record: FullDebateRecord = await loop.run_in_executor(
                 None,
                 copy_context().run,
@@ -153,6 +156,7 @@ class FinArbiter:
                     stock_code=state["stock_code"],
                     bundle=state["bundle"],
                     holding_context=state["holding_context"],
+                    **extra_kwargs,
                 ),
             )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
@@ -172,6 +176,8 @@ class FinArbiter:
                 fetch_memory_evidence_for_judge,
                 state["stock_code"],
             )
+            sup_facts = state.get("supplementary_facts")
+            extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
             decision: FinalArbitrationDecision = await loop.run_in_executor(
                 None,
                 copy_context().run,
@@ -182,6 +188,7 @@ class FinArbiter:
                     holding_context=state["holding_context"],
                     current_price=state["bundle"].technical_fact.current_price,
                     memory_evidence=evidence_text,
+                    **extra_kwargs,
                 ),
             )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
@@ -224,6 +231,7 @@ class FinArbiter:
         stock_code: str,
         holding_context: StockHoldingContext | None,
         include_chart: bool,
+        supplementary_facts: str | None,
         thread_id: str | None,
         resume: bool,
     ) -> tuple[_ArbitrationGraphState | None, dict[str, Any]]:
@@ -237,6 +245,7 @@ class FinArbiter:
                 "stock_code": stock_code,
                 "holding_context": holding_ctx,
                 "include_chart": include_chart,
+                "supplementary_facts": supplementary_facts,
                 "start_all": time.perf_counter(),
                 "stage_elapsed": {},
             }
@@ -249,6 +258,7 @@ class FinArbiter:
         holding_context: StockHoldingContext | None = None,
         include_chart: bool = False,
         *,
+        supplementary_facts: str | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> ArbitrationResult:
@@ -257,6 +267,7 @@ class FinArbiter:
             stock_code=stock_code,
             holding_context=holding_context,
             include_chart=include_chart,
+            supplementary_facts=supplementary_facts,
             thread_id=thread_id,
             resume=resume,
         )
@@ -279,6 +290,7 @@ class FinArbiter:
         holding_context: StockHoldingContext | None = None,
         include_chart: bool = False,
         *,
+        supplementary_facts: str | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> AsyncGenerator[ArbitrateStreamEvent]:
@@ -287,6 +299,7 @@ class FinArbiter:
             stock_code=stock_code,
             holding_context=holding_context,
             include_chart=include_chart,
+            supplementary_facts=supplementary_facts,
             thread_id=thread_id,
             resume=resume,
         )

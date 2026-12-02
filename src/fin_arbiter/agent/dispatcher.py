@@ -38,18 +38,20 @@ from fin_arbiter.records.context import get_current_account_binding
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningResult
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是投资研究助手。
-你可自由调用 5 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
+你可自由调用 6 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
 1. `resolve_stock_code`: 在全市场行情表中按股票名称或代码片段查询 6 位代码。
 2. `filter_stocks`: 执行自适应选股初筛（策略解析、本地多因子初筛与动态调参收敛）。
 3. `run_analysts`: 对单只股票按需并发调用指定维度分析师（`fundamental`/`technical`/`sentiment`/`news`），仅做事实采掘与解读。
 4. `get_account_positions`: 读取当前服务端绑定的可信投资组合账户可用资金、持仓明细与账本版本。
-5. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算）。
+5. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算），支持通过 `supplementary_facts` 传入联网核查补充事实。
+6. `web_search`: 联网检索产业链动态（订单、产能、上下游需求）与异动突发事件客观事实，自动剔除网文观点并支持时间窗过滤。
 
 【调度准则】：
 - 持仓与账户事实：
@@ -59,9 +61,10 @@ SYSTEM_PROMPT = """你是投资研究助手。
   * 若用户给出股票代码，以该代码为准直接调用下游工具；
   * 用户提供中文名称时先调用 `resolve_stock_code` 核对代码；名称有歧义或匹配多只股票时先向用户确认；
   * 若查询无结果或给定代码查不出有效数据，直接告知用户未查询到对应标的。
-- 事实解读需求：
+- 事实解读与联网追查：
   * 若用户询问单只股票的客观分析解读（非买卖决策建议），调用 `run_analysts`；
-  * 用户明确只问特定维度（如“基本面怎么样”、“技术走势如何”）时，通过 `dimensions` 仅传入对应维度列表以节省耗时；仅在需要全面解读时省略 `dimensions`。
+  * 用户明确只问特定维度（如“基本面怎么样”、“技术走势如何”）时，通过 `dimensions` 仅传入对应维度列表以节省耗时；仅在需要全面解读时省略 `dimensions`；
+  * 当需要补充产业链订单/产能、上下游景气度或突发异动背景（或初步分析存在产业链事实缺口）时，按需调用 `web_search`；若随后进入综合评估，可将提炼后的客观事实摘要填入 `arbitrate_stock` 的 `supplementary_facts` 参数；`web_search` 不可替代固定量化行情、财报与账本数据。
 - 深度决策与推荐编排：
   * 用户询问单只股票“能不能买/卖”或涉及持仓成本分析时，直接调用 `arbitrate_stock`；
   * 用户仅要求“初筛/筛选”候选名单时，只调用 `filter_stocks` 即可；
@@ -281,6 +284,8 @@ def _record_tool_artifact(
         artifacts.account_positions = artifact_obj
     elif tc_name == "run_analysts" and artifact_obj is not None:
         artifacts.analyst_bundles.append(artifact_obj)
+    elif tc_name == "web_search" and isinstance(artifact_obj, WebSearchResult):
+        artifacts.web_search_results.append(artifact_obj)
     elif tc_name == "arbitrate_stock":
         if artifact_obj is not None:
             artifacts.arbitration_reports.append(artifact_obj)
@@ -410,6 +415,14 @@ class DispatcherAgent:
 
         for bundle in artifacts.analyst_bundles:
             blocks.append(_format_analyst_bundle(bundle))
+
+        fact_lines = [
+            f"- [{item.event_date}][{item.category}] {item.fact}（来源: {item.source}）"
+            for ws in artifacts.web_search_results
+            for item in ws.facts
+        ]
+        if fact_lines:
+            blocks.append("【联网补充事实】\n" + "\n".join(dict.fromkeys(fact_lines)))
 
         if artifacts.exhausted:
             notice = (
@@ -588,11 +601,26 @@ class DispatcherAgent:
                             ):
                                 screener_failed = True
 
+                            tool_done_data: dict[str, Any] = {
+                                "tool_name": tc_name,
+                                "summary": text_summary,
+                            }
+                            if tc_name == "web_search" and isinstance(artifact_obj, WebSearchResult):
+                                tool_done_data["card"] = {
+                                    "type": "web_search_facts",
+                                    "query": artifact_obj.query,
+                                    "provider": artifact_obj.provider,
+                                    "start_date": artifact_obj.start_date,
+                                    "end_date": artifact_obj.end_date,
+                                    "facts": [f.model_dump(mode="json") for f in artifact_obj.facts],
+                                    "limitations": list(artifact_obj.limitations),
+                                }
+
                             yield DispatchStreamEvent(
                                 event="tool_done",
                                 stage="工具执行完毕",
                                 message=f"工具 {tc_name} 执行完成 (耗时 {elapsed}s)",
-                                data={"tool_name": tc_name, "summary": text_summary},
+                                data=tool_done_data,
                             )
 
                 if artifacts.exhausted or screener_failed:

@@ -19,8 +19,20 @@ from fin_arbiter.research.data.sentiment_data import (
     fetch_stock_fund_flow,
     fetch_stock_hot_rank,
 )
+from fin_arbiter.research.data.web_search import (
+    ExtractedWebFact,
+    RawSearchHit,
+    WebSearchResult,
+    WebSearchUnavailableError,
+    format_web_search_summary,
+    run_web_fact_search,
+)
 
 __all__ = [
+    "ExtractedWebFact",
+    "RawSearchHit",
+    "WebSearchResult",
+    "WebSearchUnavailableError",
     "calculate_technical_indicators",
     "fetch_daily_kline",
     "fetch_fundamental_fact",
@@ -32,8 +44,10 @@ __all__ = [
     "fetch_stock_news",
     "fetch_stock_notices",
     "fetch_stock_researches",
+    "format_web_search_summary",
     "generate_candlestick_chart",
     "normalize_stock_code",
+    "run_web_fact_search",
     "to_market_symbol",
 ]
 

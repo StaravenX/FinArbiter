@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate
 
@@ -93,6 +94,9 @@ class DispatchArtifacts(BaseModel):
     )
     screener_failure: ScreenerFailureResult | None = Field(
         default=None, description="选股初筛失败记录"
+    )
+    web_search_results: list[WebSearchResult] = Field(
+        default_factory=list, description="联网客观事实检索结果列表"
     )
     exhausted: bool = Field(default=False, description="工具调度是否触及最大步数上限")
 
