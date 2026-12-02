@@ -18,6 +18,7 @@ from fin_arbiter.core.execution import (
 from fin_arbiter.core.schema import AnalystReportsBundle, StockHoldingContext
 from fin_arbiter.research.analysts.team import AnalystTeam
 from fin_arbiter.research.data.web_search import ExtractedWebFact, WebSearchResult
+from fin_arbiter.research.sandbox import PythonAnalysisResult, SandboxChartArtifact
 from fin_arbiter.research.screener.engine import MarketSnapshotUnavailableError
 from fin_arbiter.research.screener.industry import IndustryLookupError
 from fin_arbiter.research.screener.schema import ScreenerStrategy, ScreeningResult
@@ -243,6 +244,7 @@ async def test_create_tools_returns_native_tools():
         "get_account_positions",
         "arbitrate_stock",
         "web_search",
+        "run_python_analysis",
     ]
     assert all(t.response_format == "content_and_artifact" for t in tools)
 
@@ -557,3 +559,83 @@ async def test_dispatcher_web_search_card_and_arbitrate_follow_up(mock_arbitrati
     assert len(complete_ev.data["artifacts"]["web_search_results"]) == 1
     assert "【联网补充事实】" in complete_ev.data["answer"]
     assert "2250 元" in complete_ev.data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_python_analysis_card_and_arbitrate_follow_up(mock_arbitration_result):
+    """验证主控先调用沙箱计算并输出 SSE 卡片，再将量化结果传入 arbitrate_stock 完成综合评估。"""
+    sbx_result = PythonAnalysisResult(
+        title="600519 区间最大回撤测算",
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="60日最大回撤: -8.65%",
+        structured_output={"max_drawdown_pct": -8.65, "volatility_pct": 18.2},
+        charts=[
+            SandboxChartArtifact(
+                filename="abc_drawdown.png",
+                path="C:/charts/sandbox/abc_drawdown.png",
+                mime_type="image/png",
+                size_bytes=2048,
+            )
+        ],
+        staged_files=["/data/kline_600519.csv", "/data/manifest.json"],
+        elapsed=1.2,
+    )
+    sbx_handler = MagicMock(return_value=sbx_result)
+    arb_handler = AsyncMock(return_value=mock_arbitration_result)
+
+    executor = DispatchToolExecutor(
+        python_analysis_handler=sbx_handler,
+        arbitrate_handler=arb_handler,
+    )
+    msg_1 = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "run_python_analysis",
+                "args": {
+                    "title": "600519 区间最大回撤测算",
+                    "code": "print('calc')",
+                    "stock_codes": ["600519"],
+                },
+                "id": "sbx1",
+                "type": "tool_call",
+            }
+        ],
+    )
+    msg_2 = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "arbitrate_stock",
+                "args": {
+                    "stock_code": "600519",
+                    "supplementary_facts": "60日最大回撤 -8.65%，年化波动率 18.2%",
+                },
+                "id": "arb1",
+                "type": "tool_call",
+            }
+        ],
+    )
+    msg_3 = AIMessage(content="综合分析完成。")
+    model = BindableFakeChatModel(messages=iter([msg_1, msg_2, msg_3]))
+
+    agent = DispatcherAgent(model=model, tool_executor=executor)
+    events = [ev async for ev in agent.stream_chat("帮我算一下 600519 回撤再做评估")]
+
+    tool_done_events = [ev for ev in events if ev.event == "tool_done"]
+    assert len(tool_done_events) == 2
+    sbx_card = tool_done_events[0].data["card"]
+    assert sbx_card["type"] == "python_analysis"
+    assert sbx_card["status"] == "SUCCEEDED"
+    assert sbx_card["structured_output"]["max_drawdown_pct"] == -8.65
+    assert sbx_card["charts"][0]["filename"] == "abc_drawdown.png"
+
+    arb_handler.assert_awaited_once()
+    assert "-8.65%" in arb_handler.call_args.kwargs["supplementary_facts"]
+
+    complete_ev = events[-1]
+    assert complete_ev.event == "complete"
+    assert len(complete_ev.data["artifacts"]["analysis_results"]) == 1
+    assert "【量化计算与图表】" in complete_ev.data["answer"]
+    assert "abc_drawdown.png" in complete_ev.data["answer"]

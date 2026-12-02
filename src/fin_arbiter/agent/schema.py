@@ -10,6 +10,7 @@ from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.judgement.schema import ArbitrationResult
+from fin_arbiter.research.sandbox import PythonAnalysisResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate
 
 
@@ -97,6 +98,9 @@ class DispatchArtifacts(BaseModel):
     )
     web_search_results: list[WebSearchResult] = Field(
         default_factory=list, description="联网客观事实检索结果列表"
+    )
+    analysis_results: list[PythonAnalysisResult] = Field(
+        default_factory=list, description="隔离沙箱数值计算与绘图结果列表"
     )
     exhausted: bool = Field(default=False, description="工具调度是否触及最大步数上限")
 

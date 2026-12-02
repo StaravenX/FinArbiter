@@ -40,18 +40,20 @@ from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.judgement.schema import ArbitrationResult
+from fin_arbiter.research.sandbox import PythonAnalysisResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningResult
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是投资研究助手。
-你可自由调用 6 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
+你可自由调用 7 个原子工具，根据用户的自然语言意图自主规划调度与组合顺序：
 1. `resolve_stock_code`: 在全市场行情表中按股票名称或代码片段查询 6 位代码。
 2. `filter_stocks`: 执行自适应选股初筛（策略解析、本地多因子初筛与动态调参收敛）。
 3. `run_analysts`: 对单只股票按需并发调用指定维度分析师（`fundamental`/`technical`/`sentiment`/`news`），仅做事实采掘与解读。
 4. `get_account_positions`: 读取当前服务端绑定的可信投资组合账户可用资金、持仓明细与账本版本。
-5. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算），支持通过 `supplementary_facts` 传入联网核查补充事实。
+5. `arbitrate_stock`: 单只股票综合评估（四维分析 -> 多空辩论 -> 风险与价格区间测算），支持通过 `supplementary_facts` 传入联网或沙箱计算补充事实。
 6. `web_search`: 联网检索产业链动态（订单、产能、上下游需求）与异动突发事件客观事实，自动剔除网文观点并支持时间窗过滤。
+7. `run_python_analysis`: 在断网隔离 Docker 沙箱中执行 Python 精确二次数值计算（区间回撤、分位统计、相关性、财报拆算等）与自定义图表绘制。
 
 【调度准则】：
 - 持仓与账户事实：
@@ -61,10 +63,12 @@ SYSTEM_PROMPT = """你是投资研究助手。
   * 若用户给出股票代码，以该代码为准直接调用下游工具；
   * 用户提供中文名称时先调用 `resolve_stock_code` 核对代码；名称有歧义或匹配多只股票时先向用户确认；
   * 若查询无结果或给定代码查不出有效数据，直接告知用户未查询到对应标的。
-- 事实解读与联网追查：
+- 事实解读、联网追查与精确计算：
   * 若用户询问单只股票的客观分析解读（非买卖决策建议），调用 `run_analysts`；
   * 用户明确只问特定维度（如“基本面怎么样”、“技术走势如何”）时，通过 `dimensions` 仅传入对应维度列表以节省耗时；仅在需要全面解读时省略 `dimensions`；
-  * 当需要补充产业链订单/产能、上下游景气度或突发异动背景（或初步分析存在产业链事实缺口）时，按需调用 `web_search`；若随后进入综合评估，可将提炼后的客观事实摘要填入 `arbitrate_stock` 的 `supplementary_facts` 参数；`web_search` 不可替代固定量化行情、财报与账本数据。
+  * 当需要补充产业链订单/产能、上下游景气度或突发异动背景（或初步分析存在产业链事实缺口）时，按需调用 `web_search`；
+  * 当需要精确二次数值计算（如多区间回撤、相关性矩阵、波动率/分位重算、财报结构拆算）或自定义图表可视化时，调用 `run_python_analysis` 交由沙箱计算，严禁心算估算；该工具严禁用于历史策略回测或外部联网请求；
+  * 若后续进入综合评估，可将 `web_search` 与 `run_python_analysis` 产出的客观事实摘要合并填入 `arbitrate_stock` 的 `supplementary_facts` 参数；二者均不可替代固定量化行情、财报与账本数据。
 - 深度决策与推荐编排：
   * 用户询问单只股票“能不能买/卖”或涉及持仓成本分析时，直接调用 `arbitrate_stock`；
   * 用户仅要求“初筛/筛选”候选名单时，只调用 `filter_stocks` 即可；
@@ -286,6 +290,8 @@ def _record_tool_artifact(
         artifacts.analyst_bundles.append(artifact_obj)
     elif tc_name == "web_search" and isinstance(artifact_obj, WebSearchResult):
         artifacts.web_search_results.append(artifact_obj)
+    elif tc_name == "run_python_analysis" and isinstance(artifact_obj, PythonAnalysisResult):
+        artifacts.analysis_results.append(artifact_obj)
     elif tc_name == "arbitrate_stock":
         if artifact_obj is not None:
             artifacts.arbitration_reports.append(artifact_obj)
@@ -423,6 +429,22 @@ class DispatcherAgent:
         ]
         if fact_lines:
             blocks.append("【联网补充事实】\n" + "\n".join(dict.fromkeys(fact_lines)))
+
+        if artifacts.analysis_results:
+            analysis_lines = []
+            for item in artifacts.analysis_results:
+                chart_desc = (
+                    "；图表: " + ", ".join(c.path for c in item.charts) if item.charts else ""
+                )
+                output_snippet = ""
+                if item.structured_output is not None:
+                    output_snippet = f"；结果: {item.structured_output}"
+                elif item.stdout.strip():
+                    output_snippet = f"；输出: {item.stdout.strip().splitlines()[0][:120]}"
+                analysis_lines.append(
+                    f"- [{item.status}] {item.title}{output_snippet}{chart_desc}"
+                )
+            blocks.append("【量化计算与图表】\n" + "\n".join(analysis_lines))
 
         if artifacts.exhausted:
             notice = (
@@ -614,6 +636,21 @@ class DispatcherAgent:
                                     "end_date": artifact_obj.end_date,
                                     "facts": [f.model_dump(mode="json") for f in artifact_obj.facts],
                                     "limitations": list(artifact_obj.limitations),
+                                }
+                            elif tc_name == "run_python_analysis" and isinstance(
+                                artifact_obj, PythonAnalysisResult
+                            ):
+                                tool_done_data["card"] = {
+                                    "type": "python_analysis",
+                                    "title": artifact_obj.title,
+                                    "status": artifact_obj.status,
+                                    "stdout": artifact_obj.stdout,
+                                    "structured_output": artifact_obj.structured_output,
+                                    "charts": [
+                                        c.model_dump(mode="json") for c in artifact_obj.charts
+                                    ],
+                                    "staged_files": list(artifact_obj.staged_files),
+                                    "warnings": list(artifact_obj.warnings),
                                 }
 
                             yield DispatchStreamEvent(

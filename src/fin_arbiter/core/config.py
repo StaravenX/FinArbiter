@@ -40,6 +40,16 @@ def _install_default_requests_timeout() -> None:
 _install_default_requests_timeout()
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 class Settings:
     openai_api_base: str | None = os.getenv("OPENAI_API_BASE")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
@@ -54,10 +64,18 @@ class Settings:
     iwencai_base_url: str = os.getenv("IWENCAI_BASE_URL", "https://openapi.iwencai.com")
     iwencai_api_key: str = os.getenv("IWENCAI_API_KEY", "")
 
-    # 联网客观事实检索可选配置（bocha / tavily）
+    # 联网客观事实检索可选配置（bocha / tavily / searxng）
     web_search_provider: str = os.getenv("WEB_SEARCH_PROVIDER", "")
     web_search_api_key: str = os.getenv("WEB_SEARCH_API_KEY", "")
     web_search_base_url: str = os.getenv("WEB_SEARCH_BASE_URL", "")
+
+    # 轻量 Docker 计算与绘图沙箱配置
+    sandbox_docker_image: str = os.getenv("SANDBOX_DOCKER_IMAGE", "fin-arbiter-sandbox:latest")
+    sandbox_timeout_seconds: int = _env_int("SANDBOX_TIMEOUT_SECONDS", 30)
+    sandbox_memory_limit: str = os.getenv("SANDBOX_MEMORY_LIMIT", "512m")
+    sandbox_cpu_limit: str = os.getenv("SANDBOX_CPU_LIMIT", "1.0")
+    sandbox_pids_limit: int = _env_int("SANDBOX_PIDS_LIMIT", 64)
+    sandbox_output_dir: str = os.getenv("SANDBOX_OUTPUT_DIR", "charts/sandbox")
 
 
 settings = Settings()

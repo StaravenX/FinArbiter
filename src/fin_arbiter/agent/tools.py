@@ -25,6 +25,12 @@ from fin_arbiter.research.data.web_search import (
     run_web_fact_search,
 )
 from fin_arbiter.research.judgement.schema import ArbitrationResult
+from fin_arbiter.research.sandbox import (
+    PythonAnalysisResult,
+    SandboxUnavailableError,
+    format_python_analysis_summary,
+    run_python_analysis,
+)
 from fin_arbiter.research.screener.engine import (
     MarketSnapshotUnavailableError,
     QuantScreenerEngine,
@@ -114,7 +120,7 @@ class _ArbitrateArguments(_ToolArguments):
     include_chart: StrictBool = Field(default=False, description="是否绘制K线形态图表")
     supplementary_facts: str | None = Field(
         default=None,
-        description="可选的联网检索补充客观事实摘要，将在多空辩论与终审阶段作为参考事实注入",
+        description="可选的联网检索或沙箱计算补充客观事实摘要，将在多空辩论与终审阶段作为参考事实注入",
     )
 
 
@@ -140,6 +146,41 @@ class _WebSearchArguments(_ToolArguments):
         ge=1,
         le=15,
         description="最大召回条数，默认 6",
+    )
+
+
+class _PythonAnalysisArguments(_ToolArguments):
+    title: str = Field(
+        default="量化计算分析",
+        min_length=1,
+        description="本次数值计算或图表绘制的简短标题",
+    )
+    code: str = Field(
+        min_length=1,
+        description=(
+            "待在隔离沙箱中执行的 Python 脚本正文。可从 /data 读取预置的 manifest.json、"
+            "kline_<代码>.csv、fundamental_<代码>.json 与 <dataset>.json；"
+            "可将结构化结果写入 /output/result.json，图表保存为 /output/*.png 或 .svg"
+        ),
+    )
+    stock_codes: list[str] | None = Field(
+        default=None,
+        max_length=5,
+        description="可选需要预置行情与基本面数据的 6 位 A 股代码列表，最多 5 只",
+    )
+    kline_days: int = Field(
+        default=250,
+        ge=10,
+        le=1200,
+        description="为 stock_codes 预置前复权日K线的最近交易日天数，默认 250",
+    )
+    include_financials: StrictBool = Field(
+        default=False,
+        description="是否为 stock_codes 同步预置基本面财务快照 fundamental_<代码>.json",
+    )
+    datasets: dict[str, Any] | None = Field(
+        default=None,
+        description="可选自定义结构化 JSON 数据集映射，每个键名将保存为 /data/<key>.json",
     )
 
 
@@ -187,6 +228,15 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
             "自动过滤越界日期并剥离看多/看空网文情绪；仅作增量事实补充，不可替代量化行情与财报数据。"
         ),
     ),
+    (
+        "run_python_analysis",
+        _PythonAnalysisArguments,
+        (
+            "在断网隔离沙箱中运行 Python（numpy/pandas/matplotlib/scipy）执行精确二次数值计算与自定义图表绘制。"
+            "宿主机可预置净数据至只读目录 /data，脚本可将结构化结果写入 /output/result.json、图表保存至 /output/*.png；"
+            "严禁用于常规历史回测或联网抓取。"
+        ),
+    ),
 )
 
 
@@ -200,6 +250,7 @@ class DispatchToolExecutor:
         arbitrate_handler: Callable[..., Coroutine[Any, Any, ArbitrationResult]] | None = None,
         screener_pipeline: AdaptiveScreenerPipeline | None = None,
         web_search_handler: Callable[..., WebSearchResult] | None = None,
+        python_analysis_handler: Callable[..., PythonAnalysisResult] | None = None,
         max_arbitrate_concurrency: int = 3,
     ) -> None:
         self.screener_engine = screener_engine or QuantScreenerEngine()
@@ -209,6 +260,7 @@ class DispatchToolExecutor:
         self.analyst_team = analyst_team or AnalystTeam()
         self.arbitrate_handler = arbitrate_handler
         self.web_search_handler = web_search_handler or run_web_fact_search
+        self.python_analysis_handler = python_analysis_handler or run_python_analysis
         self._default_arbiter: FinArbiter | None = None
         self._arbitrate_semaphore = asyncio.Semaphore(max(1, max_arbitrate_concurrency))
 
@@ -431,6 +483,33 @@ class DispatchToolExecutor:
             return f"【联网检索失败】{exc}", None
 
         return format_web_search_summary(res), res
+
+    async def run_python_analysis(self, **kwargs: Any) -> tuple[str, Any]:
+        """在轻量 Docker 隔离沙箱中运行 Python 数值计算与自定义图表绘制。"""
+        args = _PythonAnalysisArguments.model_validate(kwargs)
+        try:
+            res = await asyncio.to_thread(
+                self.python_analysis_handler,
+                args.code,
+                title=args.title.strip(),
+                stock_codes=args.stock_codes,
+                kline_days=args.kline_days,
+                include_financials=args.include_financials,
+                datasets=args.datasets,
+            )
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
+        except SandboxUnavailableError as exc:
+            logger.warning("隔离计算沙箱不可用: %s", exc)
+            return f"【隔离计算沙箱不可用】{exc}", None
+        except ValueError as exc:
+            logger.warning("沙箱计算参数或数据预置失败: %s", exc)
+            return f"【沙箱计算参数错误】{exc}", None
+        except Exception as exc:
+            logger.exception("沙箱计算执行失败: %s", args.title)
+            return f"【沙箱计算失败】{exc}", None
+
+        return format_python_analysis_summary(res), res
 
     async def _safe_tool_call(
         self,

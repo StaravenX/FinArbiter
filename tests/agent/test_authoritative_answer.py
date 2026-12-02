@@ -40,6 +40,7 @@ def _make_mock_executor(handler) -> MagicMock:
         "run_analysts",
         "arbitrate_stock",
         "web_search",
+        "run_python_analysis",
     ):
 
         async def _invoke(_name: str = tool_name, **kwargs):
