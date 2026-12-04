@@ -354,8 +354,7 @@ _DISTILL_SYSTEM_PROMPT = """你是一名客观金融情报信息清洗员。
 1. 严禁输出任何网文情绪词、看多/看空观点、投资建议、买入/卖出呼吁、分析师主观目标价或情绪推测；
 2. 纯情绪评论贴或无实质事实的网文直接丢弃并计入 filtered_opinion_count；相同事件合并去重；
 3. 每条事实必须填写 hit_index（对应输入条目编号 [1]、[2]...），不得合并多个无关来源或编造编号；
-4. event_date 优先从输入日期或正文披露的明确年月日提取（YYYY-MM-DD），无明确日期统一填 '未知'；
-5. category 仅可选: INDUSTRY（行业供需景气）、COMPANY_EVENT（公司订单产能公告）、POLICY（监管宏观政策）、SUPPLY_CHAIN（上下游原料价格）、OTHER（其他）。"""
+4. event_date 优先从输入日期或正文披露的明确年月日提取（YYYY-MM-DD），无明确日期统一填 '未知'。"""
 
 
 def _fallback_facts_from_hits(hits: list[RawSearchHit]) -> list[ExtractedWebFact]:

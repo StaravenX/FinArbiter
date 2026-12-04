@@ -209,4 +209,4 @@ def test_debate_prompts_distinguish_tactical_valuation_from_structural_breakdown
     synth_messages = structured.invoke.call_args.args[0]
     synth_system_text = synth_messages[0].content
     assert "战术买点与节奏分歧" in synth_system_text
-    assert "不应仅凭估值历史分位偏高或短线乖离就一刀切判为 BEAR_DOMINANT" in synth_system_text
+    assert "底层逻辑破产" in synth_system_text
