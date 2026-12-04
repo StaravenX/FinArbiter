@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _WEB_SEARCH_TIMEOUT = 15.0
+_MAX_DISTILL_SNIPPET_CHARS = 1000
+_MAX_DISTILLED_FACTS = 8
 _ZH_DATE_RE = re.compile(r"(20\d{2}|19\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _SEP_DATE_RE = re.compile(r"(20\d{2}|19\d{2})[-/](\d{1,2})[-/](\d{1,2})")
 _COMPACT_DATE_RE = re.compile(r"\b(20\d{2}|19\d{2})(\d{2})(\d{2})\b")
@@ -69,8 +71,17 @@ class WebSearchResult(BaseModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class _DistilledFactItem(BaseModel):
+    hit_index: int | None = Field(default=None, ge=1, description="对应原始条目序号 [1..N]")
+    event_date: str = Field(default="未知", description="事件发生日期 YYYY-MM-DD 或 '未知'")
+    category: FactCategory = Field(default="OTHER", description="事实类别")
+    fact: str = Field(..., min_length=1, description="客观事件或数据描述，剥离看多/看空观点")
+    source: str = Field(default="", description="信源站点或发布方")
+    url: str = Field(default="", description="可核验原文链接")
+
+
 class _DistilledFactsOutput(BaseModel):
-    facts: list[ExtractedWebFact] = Field(default_factory=list)
+    facts: list[_DistilledFactItem] = Field(default_factory=list)
     filtered_opinion_count: int = Field(default=0, ge=0)
     summary: str = Field(default="")
 
@@ -337,13 +348,14 @@ def filter_hits_by_date_window(
 
 
 _DISTILL_SYSTEM_PROMPT = """你是一名客观金融情报信息清洗员。
-你的唯一任务是从原始网页搜索命中中提炼可核验的客观事件、数字、公告、订单、产能、上下游动向与政策变化。
+你的唯一任务是从原始网页搜索命中中提炼最多 8 条高信息量的可核验客观事件、数字、公告、订单、产能、上下游动向与政策变化。
 
 【规则】：
 1. 严禁输出任何网文情绪词、看多/看空观点、投资建议、买入/卖出呼吁、分析师主观目标价或情绪推测；
-2. 仅保留可归因到具体来源与原文链接的客观事实；纯情绪评论贴或无实质事实的网文直接丢弃并计入 filtered_opinion_count；
-3. event_date 必须源自输入条目的 published_date 或正文明确披露的日期（YYYY-MM-DD），无明确日期统一填 '未知'；
-4. url 和 source 必须原样取自输入条目，严禁编造或改写链接。"""
+2. 纯情绪评论贴或无实质事实的网文直接丢弃并计入 filtered_opinion_count；相同事件合并去重；
+3. 每条事实必须填写 hit_index（对应输入条目编号 [1]、[2]...），不得合并多个无关来源或编造编号；
+4. event_date 优先从输入日期或正文披露的明确年月日提取（YYYY-MM-DD），无明确日期统一填 '未知'；
+5. category 仅可选: INDUSTRY（行业供需景气）、COMPANY_EVENT（公司订单产能公告）、POLICY（监管宏观政策）、SUPPLY_CHAIN（上下游原料价格）、OTHER（其他）。"""
 
 
 def _fallback_facts_from_hits(hits: list[RawSearchHit]) -> list[ExtractedWebFact]:
@@ -386,9 +398,12 @@ def distill_objective_facts(
     allowed_hits = {h.url: h for h in hits if h.url}
     lines = []
     for idx, hit in enumerate(hits, start=1):
+        snippet = hit.snippet.strip()
+        if len(snippet) > _MAX_DISTILL_SNIPPET_CHARS:
+            snippet = snippet[:_MAX_DISTILL_SNIPPET_CHARS] + "..."
         lines.append(
             f"[{idx}] 日期={hit.published_date or '未知'} | 来源={hit.source or '未知'} | URL={hit.url}\n"
-            f"标题={hit.title}\n摘要={hit.snippet}"
+            f"标题={hit.title}\n摘要={snippet}"
         )
     user_prompt = (
         f"【检索主题】: {query}\n"
@@ -404,6 +419,7 @@ def distill_objective_facts(
             model=model,
             model_name=model_name or settings.quick_model,
             temperature=0.1,
+            max_tokens=2048,
         )
     except ExecutionControlSignal:
         raise
@@ -414,20 +430,46 @@ def distill_objective_facts(
         return facts, f"检索到 {len(facts)} 条联网信息（模型提炼降级）。", limitations
 
     valid_facts: list[ExtractedWebFact] = []
-    for fact in distilled.facts:
-        if allowed_hits and fact.url not in allowed_hits:
-            continue
-        parsed_ev_date = parse_published_date(fact.event_date)
+    for item in distilled.facts:
+        if len(valid_facts) >= _MAX_DISTILLED_FACTS:
+            break
+        matched_hit: RawSearchHit | None = None
+        if item.hit_index is not None:
+            if not 1 <= item.hit_index <= len(hits):
+                continue
+            matched_hit = hits[item.hit_index - 1]
+            resolved_url = matched_hit.url
+            resolved_source = matched_hit.source or item.source or _extract_host(resolved_url)
+        else:
+            if allowed_hits and item.url not in allowed_hits:
+                continue
+            matched_hit = allowed_hits.get(item.url)
+            resolved_url = item.url
+            resolved_source = item.source or (matched_hit.source if matched_hit else "")
+
+        raw_date = item.event_date
+        if (not raw_date or raw_date == "未知") and matched_hit is not None and matched_hit.published_date:
+            raw_date = matched_hit.published_date
+        parsed_ev_date = parse_published_date(raw_date)
         if end_date is not None and parsed_ev_date is not None and parsed_ev_date > end_date:
             continue
         clean_date = parsed_ev_date.isoformat() if parsed_ev_date else "未知"
-        src = fact.source or (allowed_hits[fact.url].source if fact.url in allowed_hits else "")
         valid_facts.append(
-            fact.model_copy(update={"event_date": clean_date, "source": src or "未知来源"})
+            ExtractedWebFact(
+                event_date=clean_date,
+                category=item.category,
+                fact=item.fact,
+                source=resolved_source or "未知来源",
+                url=resolved_url,
+            )
         )
 
     if distilled.filtered_opinion_count > 0:
         limitations.append(f"已过滤 {distilled.filtered_opinion_count} 条偏观点/情绪类信息")
+
+    if not valid_facts and distilled.filtered_opinion_count < len(hits):
+        valid_facts = _fallback_facts_from_hits(hits[:6])
+        limitations.append("模型提炼结果未命中有效条目索引，已降级展示原始网页摘要")
 
     summary = distilled.summary.strip() or f"提炼出 {len(valid_facts)} 条可核验客观事实。"
     return valid_facts, summary, limitations

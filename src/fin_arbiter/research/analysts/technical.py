@@ -117,6 +117,17 @@ class TechnicalAnalystAgent:
 
     def reason(self, fact: TechnicalFact) -> TechnicalInterpretation:
         """基于 TechnicalFact 事实实体，调用 LLM 推演生成客观技术形态解读报告。"""
+        extra_risk_lines = []
+        if fact.period_high is not None and fact.drawdown_from_high_pct is not None:
+            extra_risk_lines.append(
+                f"窗口高点与回撤: 统计窗口最高 {fact.period_high} 元，现价距高点回撤 {fact.drawdown_from_high_pct:+.2f}%"
+            )
+        if fact.atr_14 is not None:
+            extra_risk_lines.append(
+                f"波动幅度量化: ATR(14)={fact.atr_14} 元（约占现价 {fact.atr_14_pct}%）"
+            )
+        extra_block = "\n".join(extra_risk_lines)
+        extra_section = f"\n{extra_block}" if extra_block else ""
         user_prompt = (
             f"标的代码: {fact.stock_code}\n"
             f"交易日期: {fact.trade_date}\n"
@@ -126,7 +137,7 @@ class TechnicalAnalystAgent:
             f"均线形态定性: {fact.ma_trend}\n"
             f"成交量配合: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%, 量价特征={fact.volume_price_pattern}\n"
             f"震荡与动量指标: RSI-14={fact.rsi_14}, MACD信号={fact.macd_signal}, 布林带状态={fact.bollinger_status}\n"
-            f"价格区间与波动: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元, ATR波动率={fact.atr_14_pct}%\n"
+            f"价格区间与波动: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元, ATR波动率={fact.atr_14_pct}%{extra_section}\n"
             f"客观总结: {fact.summary}\n\n"
             "依据技术事实分析均线、量价和近20日波动，给出支撑位、阻力位与破位线；若现价临近近 20 日高点，结合 ATR 与均线趋势一并给出突破扩展阻力位；交易决策由综合评估环节给出。"
         )

@@ -86,13 +86,22 @@ def calculate_technical_indicators(
     # 6. 布林带 (20, 2)
     bollinger_status = _evaluate_bollinger_status(close, ma20)
 
-    # 7. 近20日价格波动区间（客观统计）
+    # 7. 价格波动区间与高点回撤（客观统计）
     recent_20 = df.tail(20)
     recent_20d_low = round(float(recent_20["low"].min()), 2)
     recent_20d_high = round(float(recent_20["high"].max()), 2)
+    raw_period_high = float(high.max())
+    period_high = round(raw_period_high, 2) if raw_period_high > 0 else None
+    drawdown_from_high_pct = (
+        round(float((current_price - raw_period_high) / raw_period_high * 100), 2)
+        if raw_period_high > 0
+        else None
+    )
 
-    # 8. ATR-14 波动率
-    atr_14_pct = _calculate_atr_14_pct(high, low, close, current_price)
+    # 8. ATR-14 绝对波动幅与波动率
+    raw_atr_14 = _calculate_atr_14(high, low, close) if current_price > 0 else None
+    atr_14 = round(raw_atr_14, 2) if raw_atr_14 is not None else None
+    atr_14_pct = round(raw_atr_14 / current_price * 100, 2) if raw_atr_14 is not None else None
 
     # 9. 客观技术面事实提炼
     summary = _generate_technical_summary(
@@ -105,6 +114,8 @@ def calculate_technical_indicators(
         vol_ratio_5d=vol_ratio_5d,
         recent_20d_low=recent_20d_low,
         recent_20d_high=recent_20d_high,
+        period_high=period_high,
+        drawdown_from_high_pct=drawdown_from_high_pct,
         atr_14_pct=atr_14_pct,
     )
 
@@ -129,6 +140,9 @@ def calculate_technical_indicators(
         bollinger_status=bollinger_status,
         recent_20d_low=recent_20d_low,
         recent_20d_high=recent_20d_high,
+        period_high=period_high,
+        drawdown_from_high_pct=drawdown_from_high_pct,
+        atr_14=atr_14,
         atr_14_pct=atr_14_pct,
         chart_path=chart_path,
         summary=summary,
@@ -242,20 +256,30 @@ def _evaluate_bollinger_status(close: pd.Series, ma20: float) -> str:
     return f"中轨与下轨间运行{squeeze_tag}"
 
 
+def _calculate_atr_14(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+) -> float | None:
+    if len(close) < 14:
+        return None
+    tr1 = high - low
+    tr2 = (high - close.shift(1)).abs()
+    tr3 = (low - close.shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    return float(tr.rolling(14).mean().iloc[-1])
+
+
 def _calculate_atr_14_pct(
     high: pd.Series,
     low: pd.Series,
     close: pd.Series,
     current_price: float,
 ) -> float | None:
-    if len(close) < 14 or current_price <= 0:
+    if current_price <= 0:
         return None
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr14 = float(tr.rolling(14).mean().iloc[-1])
-    return round(atr14 / current_price * 100, 2)
+    atr14 = _calculate_atr_14(high, low, close)
+    return round(atr14 / current_price * 100, 2) if atr14 is not None else None
 
 
 def _generate_technical_summary(
@@ -268,15 +292,22 @@ def _generate_technical_summary(
     vol_ratio_5d: float | None,
     recent_20d_low: float | None,
     recent_20d_high: float | None,
+    period_high: float | None,
+    drawdown_from_high_pct: float | None,
     atr_14_pct: float | None,
 ) -> str:
     bias_str = f"偏离MA20乖离率{bias_ma20:+.2f}%" if bias_ma20 is not None else "均线数据不足"
     vol_str = f"，5日量比{vol_ratio_5d:.2f}" if vol_ratio_5d is not None else ""
+    drawdown_str = (
+        f"，区间高点{period_high}元(回撤{drawdown_from_high_pct:+.2f}%)"
+        if period_high is not None and drawdown_from_high_pct is not None
+        else ""
+    )
     atr_str = f"，ATR波动率{atr_14_pct:.2f}%" if atr_14_pct is not None else ""
 
     return (
         f"{ma_trend}，现价{current_price}元({bias_str})；"
         f"RSI(14)={rsi_14:.1f}，MACD呈{macd_signal}；"
         f"量价形态为{volume_price_pattern}{vol_str}；"
-        f"近20日价格区间[{recent_20d_low}, {recent_20d_high}]元{atr_str}。"
+        f"近20日价格区间[{recent_20d_low}, {recent_20d_high}]元{drawdown_str}{atr_str}。"
     )

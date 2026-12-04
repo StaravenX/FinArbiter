@@ -127,7 +127,7 @@ class FinArbiter:
         async def _node_analysts(state: _ArbitrationGraphState) -> dict[str, Any]:
             check_execution_active()
             t0 = time.perf_counter()
-            tech_kwargs = {"include_chart": True} if state.get("include_chart") else None
+            tech_kwargs = {"generate_chart": True} if state.get("include_chart") else None
             bundle: AnalystReportsBundle = await self.analyst_team.run_async(
                 stock_code=state["stock_code"],
                 technical_kwargs=tech_kwargs,

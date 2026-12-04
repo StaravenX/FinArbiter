@@ -173,7 +173,7 @@ class FinalArbitrationDecision(BaseModel):
             self.exit_price_low, self.exit_price_high = self.exit_price_high, self.exit_price_low
 
         if self.rating in {RatingAction.BUY, RatingAction.STRONG_BUY}:
-            self._validate_and_compute_buy_plan()
+            self._validate_and_compute_buy_plan(info.context)
         elif self.rating == RatingAction.REDUCE:
             missing_exit = [
                 name
@@ -192,7 +192,7 @@ class FinalArbitrationDecision(BaseModel):
 
         return self
 
-    def _validate_and_compute_buy_plan(self) -> None:
+    def _validate_and_compute_buy_plan(self, context: dict[str, Any] | None = None) -> None:
         if self.entry_tranches:
             tranche_prices = [t.price for t in self.entry_tranches]
             if self.entry_price_low is None:
@@ -249,6 +249,19 @@ class FinalArbitrationDecision(BaseModel):
 
         self.entry_reference_price = reference
         self.risk_reward_ratio = round((target - reference) / (reference - stop), 2)
+
+        raw_atr_pct = context.get("atr_14_pct") if isinstance(context, dict) else None
+        if isinstance(raw_atr_pct, (int, float)) and raw_atr_pct > 0:
+            atr_pct = float(raw_atr_pct)
+            atr_yuan = self.current_price * atr_pct / 100.0
+            stop_atr_mult = (reference - stop) / atr_yuan
+            if stop_atr_mult < 0.8:
+                max_stop = round(reference - 0.8 * atr_yuan, 2)
+                raise ValueError(
+                    f"买入止损距离过窄（当前仅 {stop_atr_mult:.2f} 倍 ATR14，ATR14≈{atr_yuan:.2f}元/{atr_pct}%），"
+                    f"易被日常波动噪音扫损并虚高盈亏比；请将 stop_loss_price 放宽至 <= {max_stop} 元（至少 0.8 倍 ATR14），"
+                    "若放宽止损后盈亏比不佳请改为 WATCH。"
+                )
 
 
 class ArbitrationResult(BaseModel):

@@ -102,6 +102,9 @@ class TechnicalFact(BaseModel):
 
     recent_20d_low: float | None = Field(default=None, description="近20日最低价")
     recent_20d_high: float | None = Field(default=None, description="近20日最高价")
+    period_high: float | None = Field(default=None, description="统计窗口内最高价")
+    drawdown_from_high_pct: float | None = Field(default=None, description="现价距窗口高点回撤百分比(%)")
+    atr_14: float | None = Field(default=None, description="14日ATR绝对值(元)")
     atr_14_pct: float | None = Field(default=None, description="14日ATR占现价百分比(%)")
 
     chart_path: str | None = Field(default=None, description="K线图本地路径")
