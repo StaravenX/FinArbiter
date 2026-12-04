@@ -20,10 +20,12 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
 from fin_arbiter.agent.schema import (
+    CodeBlock,
     DispatchArtifacts,
     DispatchResponse,
     DispatchStreamEvent,
     ScreenerFailureResult,
+    ThinkingStep,
     ToolCallRecord,
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
@@ -66,9 +68,9 @@ SYSTEM_PROMPT = """你是投资研究助手。
 - 事实解读、联网追查与精确计算：
   * 若用户询问单只股票的客观分析解读（非买卖决策建议），调用 `run_analysts`；
   * 用户明确只问特定维度（如“基本面怎么样”、“技术走势如何”）时，通过 `dimensions` 仅传入对应维度列表以节省耗时；仅在需要全面解读时省略 `dimensions`；
-  * 当需要补充产业链订单/产能、上下游景气度或突发异动背景（或初步分析存在产业链事实缺口）时，按需调用 `web_search`；
-  * 当需要精确二次数值计算（如多区间回撤、相关性矩阵、波动率/分位重算、财报结构拆算）或自定义图表可视化时，调用 `run_python_analysis` 交由沙箱计算，严禁心算估算；该工具严禁用于历史策略回测或外部联网请求；
-  * 若后续进入综合评估，可将 `web_search` 与 `run_python_analysis` 产出的客观事实摘要合并填入 `arbitrate_stock` 的 `supplementary_facts` 参数；二者均不可替代固定量化行情、财报与账本数据。
+  * 常规个股新闻、官方公告、券商研报与排雷事件已由分析师内置获取；仅当需要追查产业链上下游动态（订单、产能、批价、竞争格局）或特定异动诱因时，才按需调用 `web_search`；
+  * 当需要精确二次数值计算时，调用 `run_python_analysis` 交由沙箱计算，严禁心算估算；如需将沙箱计算结论作为裁决依据，**应优先在调用 `arbitrate_stock` 之前执行沙箱计算**并填入 `supplementary_facts`；若在 `arbitrate_stock` 之后补跑沙箱并发现足以改变交易计划的重大风险冲突，必须携带新量化事实重新调用一次 `arbitrate_stock(supplementary_facts=...)` 刷新权威裁决；该工具严禁用于历史策略回测或外部联网请求；
+  * 进入综合评估时，可将 `web_search` 与 `run_python_analysis` 产出的客观事实摘要合并填入 `arbitrate_stock` 的 `supplementary_facts` 参数；二者均不可替代固定量化行情、财报与账本数据。
 - 深度决策与推荐编排：
   * 用户询问单只股票“能不能买/卖”或涉及持仓成本分析时，直接调用 `arbitrate_stock`；
   * 用户仅要求“初筛/筛选”候选名单时，只调用 `filter_stocks` 即可；
@@ -79,7 +81,71 @@ SYSTEM_PROMPT = """你是投资研究助手。
   * 用户明确禁止放宽筛选条件时传 `allow_relaxation=False`；
   * 工具失败或缺少指定因子、行业时，如实说明原因并保留用户约束，不擅自篡改筛选条件。
 - 数据日期：展示行情日、资金日、资讯基准日与财报期，缺失项标为未知或未获取。
+- 思考透明：每次调用工具前，先用 1~2 句简明说明当前判断与下一步计划（不编造未获取的数据），再发起工具调用。
 """
+
+_THINK_TAG_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.IGNORECASE | re.DOTALL)
+_INTERNAL_TOKEN_RE = re.compile(r"<｜[^>]+｜>.*?(?:</｜[^>]+｜>|$)", re.DOTALL)
+
+
+def _extract_thinking_and_text(ai_msg: Any) -> tuple[str, str]:
+    """拆解模型响应中的推理文本与对外可见正文。"""
+    thinking_parts: list[str] = []
+    extra = getattr(ai_msg, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        for key in ("reasoning_content", "reasoning"):
+            val = extra.get(key)
+            if isinstance(val, str) and val.strip():
+                thinking_parts.append(val.strip())
+
+    raw_content = getattr(ai_msg, "content", "")
+    text_parts: list[str] = []
+    if isinstance(raw_content, str):
+        if raw_content:
+            text_parts.append(raw_content)
+    elif isinstance(raw_content, list):
+        for item in raw_content:
+            if isinstance(item, str):
+                if item:
+                    text_parts.append(item)
+            elif isinstance(item, dict):
+                block_type = str(item.get("type") or "").lower()
+                if block_type in {"thinking", "reasoning"}:
+                    block_val = item.get("thinking") or item.get("reasoning") or item.get("text")
+                    if isinstance(block_val, str) and block_val.strip():
+                        thinking_parts.append(block_val.strip())
+                elif isinstance(item.get("text"), str):
+                    text_parts.append(item["text"])
+
+    combined_text = "\n".join(text_parts)
+    for match in _THINK_TAG_RE.finditer(combined_text):
+        snippet = match.group(1).strip()
+        if snippet:
+            thinking_parts.append(snippet)
+
+    visible = _THINK_TAG_RE.sub("", combined_text)
+    visible = _INTERNAL_TOKEN_RE.sub("", visible).strip()
+    reasoning = "\n".join(dict.fromkeys(thinking_parts))
+    return reasoning, visible
+
+
+def _build_python_code_blocks(tool_calls: list[dict[str, Any]]) -> list[CodeBlock]:
+    """从本轮工具调用中提取沙箱待执行的 Python 脚本。"""
+    blocks: list[CodeBlock] = []
+    for tc in tool_calls:
+        if tc.get("name") != "run_python_analysis":
+            continue
+        args = tc.get("args") or {}
+        code = str(args.get("code") or "")
+        if code.strip():
+            blocks.append(
+                CodeBlock(
+                    title=str(args.get("title") or "量化计算分析"),
+                    language="python",
+                    code=code,
+                )
+            )
+    return blocks
 
 
 def _format_value(number: float | None) -> str:
@@ -553,6 +619,7 @@ class DispatcherAgent:
             else [*(history or []), {"role": "user", "content": user_query}]
         )
         tool_records: list[ToolCallRecord] = []
+        thinking_steps: list[ThinkingStep] = []
         artifacts = DispatchArtifacts()
         tool_call_meta: dict[str, tuple[float, str, dict[str, Any]]] = {}
 
@@ -574,13 +641,56 @@ class DispatcherAgent:
                             continue
                         ai_msg = msgs[-1]
                         tcs = getattr(ai_msg, "tool_calls", None)
+                        reasoning_text, visible_text = _extract_thinking_and_text(ai_msg)
                         if not tcs:
-                            final_answer_text = ai_msg.content or ""
+                            if reasoning_text:
+                                step = ThinkingStep(
+                                    round=tool_rounds + 1,
+                                    stage="综合推理",
+                                    content="",
+                                    reasoning=reasoning_text,
+                                )
+                                thinking_steps.append(step)
+                                yield DispatchStreamEvent(
+                                    event="think",
+                                    stage="综合推理",
+                                    message="已完成综合推理，正在汇总结论...",
+                                    data=step.model_dump(mode="json"),
+                                )
+                            final_answer_text = visible_text
                             continue
 
                         if tool_rounds >= max_steps:
                             artifacts.exhausted = True
                             break
+
+                        plan_text = visible_text
+                        code_blocks = _build_python_code_blocks(tcs)
+                        if plan_text or reasoning_text or code_blocks:
+                            planned_tools = [tc["name"] for tc in tcs]
+                            step = ThinkingStep(
+                                round=tool_rounds + 1,
+                                stage="推理规划",
+                                content=plan_text,
+                                reasoning=reasoning_text,
+                                planned_tools=planned_tools,
+                                code_blocks=code_blocks,
+                            )
+                            thinking_steps.append(step)
+                            if plan_text:
+                                think_message = plan_text
+                            elif code_blocks:
+                                think_message = (
+                                    f"准备执行沙箱代码: {', '.join(cb.title for cb in code_blocks)}"
+                                )
+                            else:
+                                think_message = f"准备调用工具: {', '.join(planned_tools)}"
+                            yield DispatchStreamEvent(
+                                event="think",
+                                stage="推理规划",
+                                message=think_message,
+                                data=step.model_dump(mode="json"),
+                            )
 
                         tool_rounds += 1
                         for tc in tcs:
@@ -588,11 +698,25 @@ class DispatcherAgent:
                             tc_name = tc["name"]
                             tc_args = tc.get("args") or {}
                             tool_call_meta[tc_id] = (time.perf_counter(), tc_name, tc_args)
+                            tool_start_data: dict[str, Any] = {
+                                "tool_name": tc_name,
+                                "arguments": tc_args,
+                            }
+                            tool_start_msg = f"正在调用工具: {tc_name}"
+                            if tc_name == "run_python_analysis" and tc_args.get("code"):
+                                code_title = str(tc_args.get("title") or "量化计算分析")
+                                tool_start_data["card"] = {
+                                    "type": "python_analysis_code",
+                                    "title": code_title,
+                                    "stock_codes": tc_args.get("stock_codes") or [],
+                                    "code": str(tc_args["code"]),
+                                }
+                                tool_start_msg = f"正在调用沙箱计算: {code_title}"
                             yield DispatchStreamEvent(
                                 event="tool_start",
                                 stage="工具调用",
-                                message=f"正在调用工具: {tc_name}",
-                                data={"tool_name": tc_name, "arguments": tc_args},
+                                message=tool_start_msg,
+                                data=tool_start_data,
                             )
 
                     elif node == "tools":
@@ -643,6 +767,7 @@ class DispatcherAgent:
                                 tool_done_data["card"] = {
                                     "type": "python_analysis",
                                     "title": artifact_obj.title,
+                                    "code": artifact_obj.code or str(fargs.get("code") or ""),
                                     "status": artifact_obj.status,
                                     "stdout": artifact_obj.stdout,
                                     "structured_output": artifact_obj.structured_output,
@@ -668,9 +793,7 @@ class DispatcherAgent:
         except GraphRecursionError:
             artifacts.exhausted = True
 
-        cleaned_text = re.sub(
-            r"<｜[^>]+｜>.*?(?:</｜[^>]+｜>|$)", "", final_answer_text, flags=re.DOTALL
-        ).strip() or "投研分析完成。"
+        cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)
         answer = self._finalize_answer(cleaned_text, artifacts, max_steps=max_steps)
 
@@ -681,6 +804,7 @@ class DispatcherAgent:
             data=DispatchResponse(
                 query=user_query,
                 answer=answer,
+                thinking_steps=thinking_steps,
                 tool_records=tool_records,
                 artifacts=artifacts,
                 total_elapsed=round(time.perf_counter() - t_start, 2),

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
@@ -15,6 +17,58 @@ from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
 
 DEFAULT_LLM_TIMEOUT = 300.0
+
+
+def _extract_reasoning_field(payload: Any) -> str:
+    """从 OpenAI 兼容消息或增量 delta 中提取推理文本。"""
+    if payload is None:
+        return ""
+    if isinstance(payload, Mapping):
+        value = payload.get("reasoning_content") or payload.get("reasoning")
+    else:
+        value = getattr(payload, "reasoning_content", None) or getattr(payload, "reasoning", None)
+    return value if isinstance(value, str) else ""
+
+
+class _ReasoningChatOpenAI(ChatOpenAI):
+    """透传 OpenAI 兼容接口扩展推理字段（reasoning_content / reasoning）的 ChatOpenAI 子类。"""
+
+    def _create_chat_result(
+        self,
+        response: dict[str, Any] | Any,
+        generation_info: dict[str, Any] | None = None,
+    ) -> ChatResult:
+        result = super()._create_chat_result(response, generation_info=generation_info)
+        raw_choices = (
+            response.get("choices") if isinstance(response, Mapping) else getattr(response, "choices", None)
+        ) or []
+        for gen, choice in zip(result.generations, raw_choices, strict=False):
+            raw_msg = (
+                choice.get("message") if isinstance(choice, Mapping) else getattr(choice, "message", None)
+            )
+            if (reasoning := _extract_reasoning_field(raw_msg)) and isinstance(gen.message, AIMessage):
+                gen.message.additional_kwargs["reasoning_content"] = reasoning
+        return result
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict[str, Any],
+        default_chunk_class: type[Any],
+        base_generation_info: dict[str, Any] | None,
+    ) -> ChatGenerationChunk | None:
+        gen_chunk = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if gen_chunk is None or not isinstance(chunk, Mapping):
+            return gen_chunk
+        choices = chunk.get("choices") or (chunk.get("chunk") or {}).get("choices") or []
+        if not choices:
+            return gen_chunk
+        first = choices[0]
+        delta = first.get("delta") if isinstance(first, Mapping) else getattr(first, "delta", None)
+        if reasoning := _extract_reasoning_field(delta):
+            gen_chunk.message.additional_kwargs["reasoning_content"] = reasoning
+        return gen_chunk
 
 
 def get_chat_model(
@@ -47,7 +101,7 @@ def get_chat_model(
         kwargs["base_url"] = settings.openai_api_base
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
-    return ChatOpenAI(**kwargs)
+    return _ReasoningChatOpenAI(**kwargs)
 
 
 def _extract_raw_tool_args(raw_msg: Any) -> dict[str, Any] | None:

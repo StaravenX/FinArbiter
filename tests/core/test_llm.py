@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_openai import ChatOpenAI
 
 from fin_arbiter.core.llm import (
@@ -294,3 +294,49 @@ def test_generate_structured_output_retry_includes_previous_tool_args():
     assert "target_profit_price" in retry_prompt
     assert "495.0" in retry_prompt
     assert "回踩介入，目标看至610元" in retry_prompt
+
+
+def test_reasoning_chat_openai_preserves_reasoning_content(monkeypatch):
+    """验证模型层透传非流式与流式响应中的 reasoning_content / reasoning 字段。"""
+    from fin_arbiter.core import llm as llm_module
+
+    monkeypatch.setattr(llm_module.settings, "openai_api_key", "test-api-key")
+    monkeypatch.setattr(llm_module.settings, "quick_model", "deepseek-reasoner")
+    model = get_chat_model()
+    assert isinstance(model, ChatOpenAI)
+
+    chat_res = model._create_chat_result(
+        {
+            "model": "deepseek-reasoner",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "最终结论",
+                        "reasoning_content": "逐步核对财报增速",
+                    },
+                }
+            ],
+        }
+    )
+    msg = chat_res.generations[0].message
+    assert isinstance(msg, AIMessage)
+    assert msg.additional_kwargs["reasoning_content"] == "逐步核对财报增速"
+
+    gen_chunk = model._convert_chunk_to_generation_chunk(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "", "reasoning": "流式思考片段"},
+                    "finish_reason": None,
+                }
+            ]
+        },
+        AIMessageChunk,
+        None,
+    )
+    assert gen_chunk is not None
+    assert gen_chunk.message.additional_kwargs["reasoning_content"] == "流式思考片段"

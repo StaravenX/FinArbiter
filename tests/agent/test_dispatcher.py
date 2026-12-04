@@ -639,3 +639,82 @@ async def test_dispatcher_python_analysis_card_and_arbitrate_follow_up(mock_arbi
     assert len(complete_ev.data["artifacts"]["analysis_results"]) == 1
     assert "【量化计算与图表】" in complete_ev.data["answer"]
     assert "abc_drawdown.png" in complete_ev.data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_streams_thinking_steps_and_sandbox_code():
+    """验证调度流分轮推送思考过程、沙箱前置/后置代码卡片，并在终稿剥离 <think> 标签。"""
+    py_code = "import pandas as pd\nprint('drawdown=-8.65%')"
+    sbx_result = PythonAnalysisResult(
+        title="600519 区间回撤测算",
+        code=py_code,
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="drawdown=-8.65%",
+        structured_output={"max_drawdown_pct": -8.65},
+        staged_files=["/data/kline_600519.csv"],
+        elapsed=0.6,
+    )
+    executor = DispatchToolExecutor(python_analysis_handler=MagicMock(return_value=sbx_result))
+
+    msg_1 = AIMessage(
+        content="<think>先检查回撤</think>我将拉取茅台日线并用沙箱画回撤图。",
+        additional_kwargs={"reasoning_content": "先算60日最大回撤"},
+        tool_calls=[
+            {
+                "name": "run_python_analysis",
+                "args": {
+                    "title": "600519 区间回撤测算",
+                    "code": py_code,
+                    "stock_codes": ["600519"],
+                },
+                "id": "sbx_think_1",
+                "type": "tool_call",
+            }
+        ],
+    )
+    msg_2 = AIMessage(content="<think>结果已确认</think>茅台60日最大回撤为 -8.65%。")
+    model = BindableFakeChatModel(messages=iter([msg_1, msg_2]))
+
+    agent = DispatcherAgent(model=model, tool_executor=executor)
+    events = [ev async for ev in agent.stream_chat("算一下茅台60日最大回撤")]
+
+    think_events = [ev for ev in events if ev.event == "think"]
+    # 第 0 条为初始意图研判，第 1 条为第 1 轮推理规划（含代码），第 2 条为终轮综合推理
+    assert len(think_events) == 3
+    plan_think = think_events[1]
+    assert plan_think.stage == "推理规划"
+    assert plan_think.message == "我将拉取茅台日线并用沙箱画回撤图。"
+    assert plan_think.data["content"] == "我将拉取茅台日线并用沙箱画回撤图。"
+    assert "先算60日最大回撤" not in plan_think.data["content"]
+    assert "先算60日最大回撤" in plan_think.data["reasoning"]
+    assert "先检查回撤" in plan_think.data["reasoning"]
+    assert plan_think.data["planned_tools"] == ["run_python_analysis"]
+    assert plan_think.data["code_blocks"][0]["code"] == py_code
+
+    final_think = think_events[2]
+    assert final_think.stage == "综合推理"
+    assert final_think.message == "已完成综合推理，正在汇总结论..."
+    assert final_think.data["content"] == ""
+    assert "结果已确认" in final_think.data["reasoning"]
+
+    tool_start_ev = next(ev for ev in events if ev.event == "tool_start")
+    assert tool_start_ev.data["card"]["type"] == "python_analysis_code"
+    assert tool_start_ev.data["card"]["code"] == py_code
+
+    tool_done_ev = next(ev for ev in events if ev.event == "tool_done")
+    assert tool_done_ev.data["card"]["type"] == "python_analysis"
+    assert tool_done_ev.data["card"]["code"] == py_code
+
+    # 验证事件顺序：第 1 轮思考早于 tool_start
+    assert events.index(plan_think) < events.index(tool_start_ev)
+
+    complete_ev = events[-1]
+    assert complete_ev.event == "complete"
+    assert "<think>" not in complete_ev.data["answer"]
+    assert "茅台60日最大回撤为 -8.65%。" in complete_ev.data["answer"]
+    assert len(complete_ev.data["thinking_steps"]) == 2
+    assert complete_ev.data["thinking_steps"][0]["content"] == "我将拉取茅台日线并用沙箱画回撤图。"
+    assert "先算60日最大回撤" in complete_ev.data["thinking_steps"][0]["reasoning"]
+    assert complete_ev.data["thinking_steps"][0]["code_blocks"][0]["code"] == py_code
+    assert complete_ev.data["artifacts"]["analysis_results"][0]["code"] == py_code

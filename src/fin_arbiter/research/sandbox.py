@@ -106,6 +106,7 @@ class PythonAnalysisResult(BaseModel):
     """隔离沙箱数值计算与绘图结果。"""
 
     title: str = Field(default="量化计算分析")
+    code: str = Field(default="")
     status: Literal["SUCCEEDED", "FAILED", "TIMEOUT"]
     exit_code: int | None = None
     stdout: str = Field(default="")
@@ -520,6 +521,7 @@ def run_python_analysis(
             )
             return PythonAnalysisResult(
                 title=title.strip() or "量化计算分析",
+                code=code,
                 status="TIMEOUT",
                 exit_code=None,
                 stdout=_truncate_text(exc.stdout, _MAX_STDOUT_CHARS),
@@ -551,6 +553,7 @@ def run_python_analysis(
 
         return PythonAnalysisResult(
             title=title.strip() or "量化计算分析",
+            code=code,
             status="SUCCEEDED" if proc.returncode == 0 else "FAILED",
             exit_code=proc.returncode,
             stdout=_truncate_text(raw_stdout, _MAX_STDOUT_CHARS),

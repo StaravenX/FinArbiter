@@ -59,6 +59,27 @@ class ScreenerFailureResult(BaseModel):
         return f"【行情数据不可用】{self.message.strip()}"
 
 
+class CodeBlock(BaseModel):
+    """模型生成的待执行代码块。"""
+
+    title: str = Field(default="", description="代码块标题")
+    language: str = Field(default="python", description="编程语言")
+    code: str = Field(default="", description="源代码正文")
+
+
+class ThinkingStep(BaseModel):
+    """主控调度单轮思考过程记录。"""
+
+    round: int = Field(ge=1, description="推理轮次")
+    stage: str = Field(default="推理规划", description="当前思考阶段")
+    content: str = Field(default="", description="面向用户的简明行动与规划说明")
+    reasoning: str = Field(default="", description="模型原生推理独白（用于折叠展示或排错）")
+    planned_tools: list[str] = Field(default_factory=list, description="本轮计划调用的工具列表")
+    code_blocks: list[CodeBlock] = Field(
+        default_factory=list, description="本轮生成并待执行的沙箱代码块列表"
+    )
+
+
 class ToolCallRecord(BaseModel):
     """单次工具调用执行轨迹记录。"""
 
@@ -110,6 +131,9 @@ class DispatchResponse(BaseModel):
 
     query: str = Field(description="用户输入原始诉求")
     answer: str = Field(description="最终投研结论或综合回复")
+    thinking_steps: list[ThinkingStep] = Field(
+        default_factory=list, description="模型分轮思考过程与代码生成轨迹"
+    )
     tool_records: list[ToolCallRecord] = Field(
         default_factory=list, description="工具调用轨迹列表"
     )

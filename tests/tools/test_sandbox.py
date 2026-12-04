@@ -139,6 +139,7 @@ def test_run_python_analysis_stages_data_and_collects_artifacts(tmp_path: Path):
     )
 
     assert res.status == "SUCCEEDED"
+    assert res.code == "print('ok')"
     assert res.exit_code == 0
     assert res.structured_output == {"max_drawdown_pct": -12.34, "corr": 0.68}
     assert "max_drawdown=-12.34%" in res.stdout
@@ -213,6 +214,7 @@ def test_run_python_analysis_timeout_oom_and_docker_unavailable(tmp_path: Path):
         command_runner=_timeout_runner,
     )
     assert timeout_res.status == "TIMEOUT"
+    assert timeout_res.code == "import time; time.sleep(60)"
     assert "partial line" in timeout_res.stdout
     assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
 
