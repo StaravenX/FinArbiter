@@ -42,8 +42,19 @@ class AdviceOutcome(str, enum.Enum):
     LOSS = "LOSS"
     BREAK_EVEN = "BREAK_EVEN"
     WATCH_OBSERVED = "WATCH_OBSERVED"
+    MISSED_OPPORTUNITY = "MISSED_OPPORTUNITY"
     UNEXECUTED = "UNEXECUTED"
     INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
+
+
+class SettlementTrigger(str, enum.Enum):
+    """观察结算触发原因。"""
+
+    MATURITY = "MATURITY"
+    ACTUAL_LIQUIDATION = "ACTUAL_LIQUIDATION"
+    STRATEGY_EXIT = "STRATEGY_EXIT"
+    STOP_LOSS_HIT = "STOP_LOSS_HIT"
+    TARGET_PROFIT_HIT = "TARGET_PROFIT_HIT"
 
 
 class ReflectionType(str, enum.Enum):
@@ -158,6 +169,15 @@ class AdviceEvaluationResult(BaseMemorySchema):
     simulated_fees: Decimal = Decimal(0)
     position_exposure_pct: Decimal | None = None
     unfilled_reason: str | None = None
+    stock_return_pct: Decimal | None = None
+    benchmark_return_pct: Decimal | None = None
+    excess_return_pct: Decimal | None = None
+    atr_pct_baseline: Decimal | None = None
+    volatility_multiple: Decimal | None = None
+    settlement_trigger: SettlementTrigger = SettlementTrigger.MATURITY
+    effective_end_date: date | None = None
+    needs_deep_reflection: bool = False
+    reflection_gate_reasons: list[str] = Field(default_factory=list)
     narrative: str
 
 
@@ -180,7 +200,7 @@ class MemoryCreateRequest(BaseMemorySchema):
     """创建观察计划请求。"""
 
     decision_id: uuid.UUID
-    observation_days: int = Field(ge=1, le=250)
+    observation_days: int | None = Field(default=None, ge=1, le=250)
     industry: str | None = Field(default=None, max_length=64)
     strategy: str | None = Field(default=None, max_length=64)
 
@@ -191,6 +211,15 @@ class SettlementCreateRequest(BaseMemorySchema):
     backtest_run_id: uuid.UUID | None = None
     replay_run_id: uuid.UUID | None = None
     as_of: AwareDatetime | None = None
+    benchmark_return_pct: Decimal | None = None
+
+
+class BatchSettleRequest(BaseMemorySchema):
+    """盘后批量扫描并结算到期观察记忆请求。"""
+
+    stock_code: str | None = Field(default=None, max_length=16)
+    as_of: AwareDatetime | None = None
+    limit: int = Field(default=50, ge=1, le=200)
 
 
 class ReflectionGenerateRequest(BaseMemorySchema):
@@ -269,3 +298,15 @@ class MemoryProvenanceRecord(BaseMemorySchema):
     injected_text_snapshot: str | None = None
     status: str = "DISABLED"
     error_reason: str | None = None
+
+
+class BatchSettleResponse(BaseMemorySchema):
+    """批量结算扫描结果响应。"""
+
+    as_of: datetime
+    scanned_count: int
+    settled_count: int
+    insufficient_data_count: int
+    skipped_not_due: int
+    deep_reflection_candidate_ids: list[uuid.UUID] = Field(default_factory=list)
+    items: list[AgentMemoryResponse] = Field(default_factory=list)

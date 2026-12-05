@@ -27,7 +27,11 @@ from fin_arbiter.core.execution import (
     TaskCancelledError,
     execution_context_scope,
 )
-from fin_arbiter.memory.service import MemoryContext, memory_context_scope
+from fin_arbiter.memory.service import (
+    MemoryContext,
+    ensure_observations_for_decisions,
+    memory_context_scope,
+)
 from fin_arbiter.records.archives import extract_model_info, save_research_archive
 from fin_arbiter.records.context import (
     AccountBindingError,
@@ -199,7 +203,7 @@ async def run_task_pipeline(
             seq += 1
 
             def _archive_callback(sess: Session, resp: DispatchResponse) -> DispatchResponse:
-                return save_research_archive(
+                persisted = save_research_archive(
                     session=sess,
                     query=query,
                     request_payload=payload,
@@ -208,6 +212,9 @@ async def run_task_pipeline(
                     completed_at=datetime.now(UTC),
                     model_info=_build_model_info(use_memory, started_at),
                 )
+                if use_memory and persisted.archive and persisted.archive.decision_ids:
+                    ensure_observations_for_decisions(sess, persisted.archive.decision_ids)
+                return persisted
 
             with factory() as sess:
                 succeeded = finish_task_success(

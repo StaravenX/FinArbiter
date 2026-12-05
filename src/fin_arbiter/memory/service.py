@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -30,6 +30,7 @@ from fin_arbiter.memory.schema import (
     ActualExecutionResult,
     AdviceEvaluationResult,
     AgentMemoryResponse,
+    BatchSettleRequest,
     MemoryCreateRequest,
     MemoryProvenanceRecord,
     MemorySearchItem,
@@ -39,14 +40,18 @@ from fin_arbiter.memory.schema import (
     ReflectionGenerateRequest,
     ReflectionType,
     SettlementCreateRequest,
+    SettlementTrigger,
     StructuredReflectionAnalysis,
 )
 from fin_arbiter.memory.settlement import (
     calculate_available_at,
     compute_trading_calendar_timeline,
+    detect_early_settlement,
     determine_memory_status,
     evaluate_actual_execution,
     evaluate_advice_settlement,
+    evaluate_reflection_gate,
+    resolve_observation_days,
 )
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive, LedgerEntry, ResearchArchive
@@ -117,18 +122,26 @@ def create_memory_observation(
         raise MemoryNotFoundError(f"评估结果档案不存在: {request.decision_id}")
     decision, completed_at = row
 
+    obs_days = resolve_observation_days(decision, request.observation_days)
     start_date, due_date, due_at = compute_trading_calendar_timeline(
         reference_time=completed_at,
-        observation_days=request.observation_days,
+        observation_days=obs_days,
     )
     now = datetime.now(UTC)
-    industry = (request.industry or "").strip() or "UNKNOWN"
+    payload_industry = (
+        ((decision.report_payload or {}).get("bundle") or {}).get("fundamental_fact") or {}
+    ).get("industry")
+    industry = (
+        (request.industry or "").strip()
+        or (str(payload_industry).strip() if payload_industry else "")
+        or "UNKNOWN"
+    )
     strategy = (request.strategy or "").strip() or "UNKNOWN"
 
     memory = AgentMemory(
         id=uuid.uuid4(),
         decision_id=decision.id,
-        observation_days=request.observation_days,
+        observation_days=obs_days,
         industry=industry,
         strategy=strategy,
         start_date=start_date,
@@ -145,6 +158,26 @@ def create_memory_observation(
     session.add(memory)
     session.flush()
     return _to_response(memory)
+
+
+def ensure_observations_for_decisions(
+    session: Session,
+    decision_ids: list[uuid.UUID],
+) -> list[AgentMemoryResponse]:
+    """为新归档的裁决批量幂等创建观察计划。"""
+    unique_ids = list(dict.fromkeys(decision_ids))
+    if not unique_ids:
+        return []
+    existing_ids = set(
+        session.execute(
+            select(AgentMemory.decision_id).where(AgentMemory.decision_id.in_(unique_ids))
+        ).scalars()
+    )
+    created: list[AgentMemoryResponse] = []
+    for dec_id in unique_ids:
+        if dec_id not in existing_ids:
+            created.append(create_memory_observation(session, MemoryCreateRequest(decision_id=dec_id)))
+    return created
 
 
 def get_memory(session: Session, memory_id: uuid.UUID) -> AgentMemoryResponse:
@@ -230,6 +263,68 @@ def _load_linked_trades(
     return result
 
 
+def _load_subsequent_exit_decisions(
+    session: Session,
+    decision: DecisionArchive,
+    after_completed_at: datetime | None,
+    cutoff: datetime,
+) -> list[dict[str, Any]]:
+    if after_completed_at is None:
+        return []
+    after_utc = ensure_utc(after_completed_at) or after_completed_at
+    cutoff_utc = ensure_utc(cutoff) or cutoff
+    rows = session.execute(
+        select(DecisionArchive, ResearchArchive.completed_at)
+        .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .where(
+            DecisionArchive.stock_code == decision.stock_code,
+            DecisionArchive.id != decision.id,
+            DecisionArchive.rating.in_(["HIGH_RISK_AVOID", "REDUCE"]),
+            ResearchArchive.completed_at > after_utc,
+            ResearchArchive.completed_at <= cutoff_utc,
+        )
+        .order_by(ResearchArchive.completed_at.asc())
+    ).all()
+    return [
+        {
+            "id": d.id,
+            "rating": d.rating,
+            "recommended_position_pct": ((d.report_payload or {}).get("decision") or {}).get(
+                "recommended_position_pct"
+            ),
+            "completed_at": ensure_utc(comp_at) or comp_at,
+        }
+        for d, comp_at in rows
+    ]
+
+
+def _extract_run_bars_and_unfilled(
+    backtest_run: BacktestRun | None,
+    stock_code: str,
+    start_date: date,
+    end_date: date,
+) -> tuple[list[dict[str, Any]], str | None]:
+    if backtest_run is None:
+        return [], None
+    bundle = ((backtest_run.frozen_input or {}).get("request") or {}).get("data_bundle") or {}
+    obs_bars: list[dict[str, Any]] = []
+    for bar in bundle.get("bars") or []:
+        if bar.get("stock_code") != stock_code:
+            continue
+        td = str(bar.get("trade_date") or "")[:10]
+        if start_date.isoformat() <= td <= end_date.isoformat():
+            obs_bars.append(bar)
+    unfilled_reason = next(
+        (
+            od.get("rejection_reason") or "未成交"
+            for od in ((backtest_run.result_payload or {}).get("orders") or [])
+            if od.get("status") in ("REJECTED", "EXPIRED")
+        ),
+        None,
+    )
+    return obs_bars, unfilled_reason
+
+
 def settle_memory(
     session: Session,
     memory_id: uuid.UUID,
@@ -242,11 +337,14 @@ def settle_memory(
     if memory is None:
         raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
 
-    decision = session.execute(
-        select(DecisionArchive).where(DecisionArchive.id == memory.decision_id)
-    ).scalar_one_or_none()
-    if decision is None:
+    dec_row = session.execute(
+        select(DecisionArchive, ResearchArchive.completed_at)
+        .outerjoin(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .where(DecisionArchive.id == memory.decision_id)
+    ).first()
+    if dec_row is None:
         raise InvalidMemoryOperationError(f"关联裁决档案已丢失: {memory.decision_id}")
+    decision, orig_completed_at = dec_row
 
     backtest_run: BacktestRun | None = None
     if request.backtest_run_id is not None:
@@ -265,23 +363,64 @@ def settle_memory(
             raise InvalidMemoryOperationError(f"未找到账本回放记录: {request.replay_run_id}")
 
     now = ensure_utc(request.as_of) or datetime.now(UTC)
+    linked_trades = _load_linked_trades(session, decision.id, cutoff=now)
+    subsequent_exits = _load_subsequent_exit_decisions(session, decision, orig_completed_at, now)
+    run_bars, unfilled_reason = _extract_run_bars_and_unfilled(
+        backtest_run, decision.stock_code, memory.start_date, memory.due_date
+    )
+
+    trigger, effective_end_date, effective_due_at = detect_early_settlement(
+        decision=decision,
+        start_date=memory.start_date,
+        due_date=memory.due_date,
+        due_at=memory.due_at,
+        obs_bars=run_bars,
+        linked_trades=linked_trades,
+        subsequent_exit_decisions=subsequent_exits,
+        cutoff_time=now,
+        unfilled_reason=unfilled_reason,
+    )
+
     advice_res, advice_gaps, advice_avail_at = evaluate_advice_settlement(
         decision=decision,
         backtest_run=backtest_run,
         start_date=memory.start_date,
         due_date=memory.due_date,
+        effective_end_date=effective_end_date,
+        benchmark_return_pct=request.benchmark_return_pct,
+        settlement_trigger=trigger,
     )
-    linked_trades = _load_linked_trades(session, decision.id, cutoff=now)
     actual_res, actual_gaps = evaluate_actual_execution(
         linked_trades=linked_trades,
         replay_run=replay_run,
         decision=decision,
         start_date=memory.start_date,
-        due_at=memory.due_at,
+        due_at=effective_due_at,
         cutoff_time=now,
     )
+    needs_deep, gate_reasons = evaluate_reflection_gate(decision, advice_res, actual_res)
+    advice_res = advice_res.model_copy(
+        update={
+            "needs_deep_reflection": needs_deep,
+            "reflection_gate_reasons": gate_reasons,
+        }
+    )
 
-    overall_status = determine_memory_status(memory.due_at, advice_res, now)
+    overall_status = determine_memory_status(effective_due_at, advice_res, now)
+    snapshot_bars = [
+        b
+        for b in run_bars
+        if memory.start_date.isoformat()
+        <= str(b.get("trade_date") or "")[:10]
+        <= effective_end_date.isoformat()
+    ]
+    snapshot_payload: dict[str, Any] = {"observation_bars": snapshot_bars}
+    if trigger != SettlementTrigger.MATURITY and overall_status == MemoryStatus.SETTLED:
+        snapshot_payload["original_due_date"] = memory.due_date.isoformat()
+        snapshot_payload["original_due_at"] = (ensure_utc(memory.due_at) or memory.due_at).isoformat()
+        memory.due_date = effective_end_date
+        memory.due_at = effective_due_at
+
     memory.status = overall_status.value
     memory.backtest_run_id = request.backtest_run_id
     memory.replay_run_id = request.replay_run_id
@@ -291,18 +430,8 @@ def settle_memory(
     memory.actual_result = serialize_canonical(actual_res.model_dump(mode="json"))
     memory.data_gaps = [*advice_gaps, *actual_gaps]
     memory.updated_at = now
+    memory.evidence_snapshot = serialize_canonical(snapshot_payload)
 
-    obs_bars: list[dict[str, Any]] = []
-    if backtest_run is not None:
-        bundle = ((backtest_run.frozen_input or {}).get("request") or {}).get("data_bundle") or {}
-        for bar in bundle.get("bars") or []:
-            if bar.get("stock_code") != decision.stock_code:
-                continue
-            td = str(bar.get("trade_date") or "")[:10]
-            if memory.start_date.isoformat() <= td <= memory.due_date.isoformat():
-                obs_bars.append(bar)
-
-    memory.evidence_snapshot = serialize_canonical({"observation_bars": obs_bars})
     if overall_status == MemoryStatus.SETTLED:
         summary_text, limitations = build_fact_reflection_summary(
             stock_code=memory.stock_code,
@@ -428,12 +557,14 @@ class MemoryContext:
         use_memory: bool = True,
         max_memories: int = 3,
         max_chars: int = 1500,
+        lazy_settle: bool = True,
         session_factory: Callable[[], Generator[Session]] | None = None,
     ) -> None:
         self.as_of = ensure_utc(as_of) or as_of
         self.use_memory = use_memory
         self.max_memories = max_memories
         self.max_chars = max_chars
+        self.lazy_settle = lazy_settle
         self.session_factory = session_factory
 
 
@@ -469,6 +600,36 @@ def fetch_memory_evidence_for_judge(
     as_of = ctx.as_of or datetime.now(UTC)
 
     def _run_query(s: Session) -> tuple[str | None, MemoryProvenanceRecord]:
+        if ctx.lazy_settle:
+            has_pending = (
+                s.execute(
+                    select(AgentMemory.id)
+                    .where(
+                        AgentMemory.stock_code == stock_code,
+                        AgentMemory.status == MemoryStatus.PENDING.value,
+                    )
+                    .limit(1)
+                ).first()
+                is not None
+            )
+            if has_pending:
+                from fin_arbiter.memory.batch import settle_due_memories
+
+                try:
+                    batch_res = settle_due_memories(
+                        s,
+                        BatchSettleRequest(stock_code=stock_code, as_of=as_of, limit=10),
+                    )
+                    if batch_res.settled_count or batch_res.insufficient_data_count:
+                        if session is None:
+                            s.commit()
+                        else:
+                            s.flush()
+                except Exception as exc:
+                    logger.warning("评估前按需懒结算 %s 失败: %s", stock_code, exc)
+                    if session is None:
+                        s.rollback()
+
         resp = search_memories(
             s,
             MemorySearchQuery(stock_code=stock_code, as_of=as_of, limit=ctx.max_memories, offset=0),

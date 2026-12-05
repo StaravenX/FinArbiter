@@ -13,8 +13,11 @@ from sqlalchemy.orm import Session
 
 from fin_arbiter.api.dto.base import ApiResponse
 from fin_arbiter.api.routes.portfolio import _map_portfolio_errors, get_portfolio_db
+from fin_arbiter.memory.batch import settle_due_memories
 from fin_arbiter.memory.schema import (
     AgentMemoryResponse,
+    BatchSettleRequest,
+    BatchSettleResponse,
     MemoryCreateRequest,
     MemorySearchQuery,
     MemorySearchResponse,
@@ -109,6 +112,27 @@ def search_memories_endpoint(
     )
     with _map_memory_errors():
         data = search_memories(session, query)
+    return ApiResponse(data=data)
+
+
+@router.post("/settle-due", response_model=ApiResponse[BatchSettleResponse])
+def settle_due_memories_endpoint(
+    request: BatchSettleRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[BatchSettleResponse]:
+    """扫描到期或满足提前结算条件的观察记忆并执行批量结算。"""
+    if request.stock_code:
+        try:
+            norm_code = normalize_stock_code(request.stock_code)
+            request = request.model_copy(update={"stock_code": norm_code})
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    with _map_memory_errors(), session.begin():
+        data = settle_due_memories(session, request)
     return ApiResponse(data=data)
 
 

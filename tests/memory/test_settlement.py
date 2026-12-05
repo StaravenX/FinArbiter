@@ -8,18 +8,24 @@ from decimal import Decimal
 
 from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.memory.schema import (
+    ActualExecutionResult,
     ActualExecutionStatus,
+    AdviceEvaluationResult,
     AdviceOutcome,
     AdviceSettlementStatus,
     MemoryStatus,
+    SettlementTrigger,
 )
 from fin_arbiter.memory.settlement import (
     SHANGHAI,
     calculate_available_at,
     compute_trading_calendar_timeline,
+    detect_early_settlement,
     determine_memory_status,
     evaluate_actual_execution,
     evaluate_advice_settlement,
+    evaluate_reflection_gate,
+    resolve_observation_days,
 )
 from fin_arbiter.records.models import DecisionArchive
 
@@ -202,3 +208,145 @@ def test_memory_status_and_pit_available_at():
     assert determine_memory_status(due, advice_ok, due + timedelta(minutes=1)) == MemoryStatus.SETTLED
 
     assert calculate_available_at(due, avail, _stamp(24, 15, 1).astimezone(UTC)) == avail
+
+
+def test_resolve_observation_days_maps_holding_horizon():
+    for horizon, expected in (("SHORT_TERM", 10), ("MEDIUM_TERM", 30), ("LONG_TERM", 60)):
+        dec = _sample_decision("BUY")
+        dec.report_payload["decision"]["holding_horizon"] = horizon
+        assert resolve_observation_days(dec) == expected
+
+    no_horizon_dec = _sample_decision("WATCH")
+    assert resolve_observation_days(no_horizon_dec) == 30
+    assert resolve_observation_days(no_horizon_dec, override_days=7) == 7
+
+
+def test_watch_missed_opportunity_vs_watch_observed():
+    start_d, due_d = date(2026, 4, 20), date(2026, 4, 24)
+    watch_dec = _sample_decision("WATCH")
+    watch_dec.report_payload["decision"]["current_price"] = 100.0
+    watch_dec.report_payload["bundle"] = {"technical_fact": {"atr_14": 3.0, "current_price": 100.0}}
+
+    rally_run = _sample_sim_run(watch_dec.id)
+    rally_run.frozen_input["request"]["data_bundle"]["bars"] = [
+        {
+            "stock_code": "600519",
+            "trade_date": "2026-04-24",
+            "open_price": "101",
+            "close_price": "116",
+            "close_available_at": _stamp(24, 15, 5).isoformat(),
+        }
+    ]
+    res_missed, _, _ = evaluate_advice_settlement(
+        watch_dec, rally_run, start_d, due_d, benchmark_return_pct=Decimal("2.00")
+    )
+    assert res_missed.outcome == AdviceOutcome.MISSED_OPPORTUNITY
+    assert res_missed.stock_return_pct == Decimal("16.00")
+    assert res_missed.excess_return_pct == Decimal("14.00")
+    assert res_missed.volatility_multiple == Decimal("5.33")
+    need_ref, reasons = evaluate_reflection_gate(
+        watch_dec, res_missed, ActualExecutionResult(status=ActualExecutionStatus.NOT_EXECUTED, has_linked_trades=False, narrative="")
+    )
+    assert need_ref is True
+    assert reasons
+
+    # 小幅上涨跑输大盘仍记为空仓观望达标
+    mild_run = _sample_sim_run(watch_dec.id)
+    mild_run.frozen_input["request"]["data_bundle"]["bars"][0]["close_price"] = "104"
+    res_ok, _, _ = evaluate_advice_settlement(
+        watch_dec, mild_run, start_d, due_d, benchmark_return_pct=Decimal("5.00")
+    )
+    assert res_ok.outcome == AdviceOutcome.WATCH_OBSERVED
+
+
+def test_early_settlement_triggers_and_add_on_buy_coexistence():
+    dec = _sample_decision("BUY")
+    dec.report_payload["decision"].update({"stop_loss_price": 9.2, "target_profit_price": 12.5})
+    start_d, due_d, due_at = date(2026, 4, 20), date(2026, 4, 24), _stamp(24, 15).astimezone(UTC)
+
+    # 1. 实盘清仓优先触发提前结算
+    trades = [
+        {"id": "b1", "kind": "BUY", "quantity": 200, "price": "10", "occurred_at": _stamp(20, 10).isoformat()},
+        {"id": "s1", "kind": "SELL", "quantity": 200, "price": "10.5", "occurred_at": _stamp(21, 14).isoformat()},
+    ]
+    trig_liq, end_liq, _ = detect_early_settlement(
+        dec, start_d, due_d, due_at, linked_trades=trades, cutoff_time=_stamp(25)
+    )
+    assert trig_liq == SettlementTrigger.ACTUAL_LIQUIDATION
+    assert end_liq == date(2026, 4, 21)
+
+    # 2. 后续加仓 BUY 与部分 REDUCE 不触发提前结算；明确清仓/规避触发 STRATEGY_EXIT
+    add_on = [{"rating": "BUY", "recommended_position_pct": 25, "completed_at": _stamp(21, 16)}]
+    partial_reduce = [{"rating": "REDUCE", "recommended_position_pct": 10, "completed_at": _stamp(22, 16)}]
+    assert detect_early_settlement(dec, start_d, due_d, due_at, subsequent_exit_decisions=add_on, cutoff_time=_stamp(25))[0] == SettlementTrigger.MATURITY
+    assert detect_early_settlement(dec, start_d, due_d, due_at, subsequent_exit_decisions=partial_reduce, cutoff_time=_stamp(25))[0] == SettlementTrigger.MATURITY
+
+    clear_exit = [{"rating": "REDUCE", "recommended_position_pct": 0, "completed_at": _stamp(22, 16)}]
+    trig_exit, end_exit, _ = detect_early_settlement(
+        dec, start_d, due_d, due_at, subsequent_exit_decisions=clear_exit, cutoff_time=_stamp(25)
+    )
+    assert trig_exit == SettlementTrigger.STRATEGY_EXIT
+    assert end_exit == date(2026, 4, 22)
+
+    # 3. 止损与止盈触发
+    stop_bars = [
+        {"stock_code": "600519", "trade_date": "2026-04-21", "low_price": "9.10", "high_price": "10.2", "close_price": "9.3", "close_available_at": _stamp(21, 15).isoformat()},
+    ]
+    trig_stop, end_stop, _ = detect_early_settlement(dec, start_d, due_d, due_at, obs_bars=stop_bars, cutoff_time=_stamp(25))
+    assert trig_stop == SettlementTrigger.STOP_LOSS_HIT
+    assert end_stop == date(2026, 4, 21)
+
+    tp_bars = [
+        {"stock_code": "600519", "trade_date": "2026-04-22", "low_price": "10.0", "high_price": "12.8", "close_price": "12.6", "close_available_at": _stamp(22, 15).isoformat()},
+    ]
+    trig_tp, end_tp, _ = detect_early_settlement(dec, start_d, due_d, due_at, obs_bars=tp_bars, cutoff_time=_stamp(25))
+    assert trig_tp == SettlementTrigger.TARGET_PROFIT_HIT
+    assert end_tp == date(2026, 4, 22)
+
+
+def test_reflection_gate_atr_high_vol_vs_low_vol_and_execution_deviation():
+    dec = _sample_decision("BUY")
+    no_trade = ActualExecutionResult(status=ActualExecutionStatus.NOT_EXECUTED, has_linked_trades=False, narrative="")
+
+    # 同样亏损 -7%：高波科技 (ATR 6%) 不触发门控；低波红利 (ATR 1.2%) 触发门控
+    tech_adv = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=AdviceOutcome.LOSS,
+        simulated_return_pct=Decimal("-7.00"),
+        atr_pct_baseline=Decimal("6.00"),
+        volatility_multiple=Decimal("1.17"),
+        narrative="loss",
+    )
+    need_tech, _ = evaluate_reflection_gate(dec, tech_adv, no_trade)
+    assert need_tech is False
+
+    div_adv = tech_adv.model_copy(update={"atr_pct_baseline": Decimal("1.20"), "volatility_multiple": Decimal("5.83")})
+    need_div, div_reasons = evaluate_reflection_gate(dec, div_adv, no_trade)
+    assert need_div is True
+    assert any("ATR" in r for r in div_reasons)
+
+    # STRONG_BUY 反向亏损与高滑点均触发门控
+    sb_dec = _sample_decision("STRONG_BUY")
+    mild_loss = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=AdviceOutcome.LOSS,
+        simulated_return_pct=Decimal("-2.00"),
+        narrative="small loss",
+    )
+    assert evaluate_reflection_gate(sb_dec, mild_loss, no_trade)[0] is True
+
+    win_adv = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=AdviceOutcome.PROFIT,
+        simulated_return_pct=Decimal("4.00"),
+        narrative="win",
+    )
+    high_slip = ActualExecutionResult(
+        status=ActualExecutionStatus.SETTLED,
+        has_linked_trades=True,
+        slippage_pct=Decimal("3.50"),
+        narrative="slippage",
+    )
+    need_slip, slip_reasons = evaluate_reflection_gate(dec, win_adv, high_slip)
+    assert need_slip is True
+    assert any("滑点" in r for r in slip_reasons)

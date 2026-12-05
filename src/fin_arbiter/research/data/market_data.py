@@ -162,3 +162,21 @@ def fetch_daily_kline(
     df["turnover_rate"] = pd.to_numeric(df["turnover_rate"], errors="coerce").round(4)
 
     return df[_TARGET_COLUMNS].tail(days).reset_index(drop=True)
+
+
+def fetch_index_daily_kline(symbol: str = "sh000300", days: int = 180) -> pd.DataFrame:
+    """获取宽基指数日K线数据；网络异常或无数据时返回空表以便上游降级。"""
+    try:
+        df = _fetch_tencent_daily_kline(symbol=symbol, days=days, adjust="")
+    except Exception as exc:
+        logger.warning("获取指数 %s 日K线失败: %s", symbol, exc)
+        return pd.DataFrame()
+
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    df = df.sort_values("date").reset_index(drop=True)
+    cols = ["date", "open", "high", "low", "close", "volume", "amount"]
+    return df[cols].tail(days).reset_index(drop=True)

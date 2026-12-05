@@ -1,5 +1,6 @@
 """单表观察结算与防未来函数反思记忆模块。"""
 
+from fin_arbiter.memory.batch import settle_due_memories
 from fin_arbiter.memory.generation import (
     EvidenceCatalog,
     EvidenceItem,
@@ -18,6 +19,8 @@ from fin_arbiter.memory.schema import (
     AdviceOutcome,
     AdviceSettlementStatus,
     AgentMemoryResponse,
+    BatchSettleRequest,
+    BatchSettleResponse,
     MemoryCreateRequest,
     MemoryProvenanceRecord,
     MemorySearchItem,
@@ -27,6 +30,7 @@ from fin_arbiter.memory.schema import (
     ReflectionGenerateRequest,
     ReflectionType,
     SettlementCreateRequest,
+    SettlementTrigger,
     StructuredReflectionAnalysis,
 )
 from fin_arbiter.memory.service import (
@@ -35,6 +39,7 @@ from fin_arbiter.memory.service import (
     MemoryNotFoundError,
     MemoryServiceError,
     create_memory_observation,
+    ensure_observations_for_decisions,
     fetch_memory_evidence_for_judge,
     generate_memory_reflection,
     get_current_memory_context,
@@ -44,8 +49,15 @@ from fin_arbiter.memory.service import (
     search_memories,
     settle_memory,
 )
+from fin_arbiter.memory.settlement import (
+    HORIZON_OBSERVATION_DAYS,
+    detect_early_settlement,
+    evaluate_reflection_gate,
+    resolve_observation_days,
+)
 
 __all__ = [
+    "HORIZON_OBSERVATION_DAYS",
     "ActualExecutionResult",
     "ActualExecutionStatus",
     "AdviceEvaluationResult",
@@ -53,6 +65,8 @@ __all__ = [
     "AdviceSettlementStatus",
     "AgentMemory",
     "AgentMemoryResponse",
+    "BatchSettleRequest",
+    "BatchSettleResponse",
     "EvidenceCatalog",
     "EvidenceItem",
     "EvidenceValidationError",
@@ -70,10 +84,14 @@ __all__ = [
     "ReflectionGenerationError",
     "ReflectionType",
     "SettlementCreateRequest",
+    "SettlementTrigger",
     "StructuredReflectionAnalysis",
     "build_evidence_catalog",
     "build_fact_reflection_summary",
     "create_memory_observation",
+    "detect_early_settlement",
+    "ensure_observations_for_decisions",
+    "evaluate_reflection_gate",
     "fetch_memory_evidence_for_judge",
     "generate_memory_reflection",
     "generate_structured_reflection",
@@ -81,7 +99,9 @@ __all__ = [
     "get_memory",
     "list_memories",
     "memory_context_scope",
+    "resolve_observation_days",
     "search_memories",
+    "settle_due_memories",
     "settle_memory",
     "validate_reflection_analysis",
 ]

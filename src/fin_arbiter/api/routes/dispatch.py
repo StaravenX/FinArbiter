@@ -23,8 +23,13 @@ from fin_arbiter.core.config import settings
 from fin_arbiter.core.database import (
     DatabaseUnavailableError,
     DatabaseUnconfiguredError,
+    get_session_factory,
 )
-from fin_arbiter.memory.service import MemoryContext, memory_context_scope
+from fin_arbiter.memory.service import (
+    MemoryContext,
+    ensure_observations_for_decisions,
+    memory_context_scope,
+)
 from fin_arbiter.records.archives import archive_dispatch_result, extract_model_info
 from fin_arbiter.records.context import (
     AccountBinding,
@@ -87,6 +92,29 @@ def _archive_model_info(req: DispatchChatRequest, started_at: datetime) -> dict[
     return info
 
 
+async def _auto_create_observations_if_needed(
+    req: DispatchChatRequest,
+    res: DispatchResponse,
+) -> None:
+    """在开启记忆归档时为新产出裁决自动建立观察计划。"""
+    if not (req.archive and req.use_memory and res.archive and res.archive.decision_ids):
+        return
+
+    decision_ids = list(res.archive.decision_ids)
+
+    def _sync_create() -> None:
+        factory = get_session_factory()
+        with factory() as session, session.begin():
+            ensure_observations_for_decisions(session, decision_ids)
+
+    try:
+        await asyncio.to_thread(_sync_create)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("归档后自动创建观察计划失败: %s", exc)
+
+
 @router.post(
     "/chat",
     response_model=DispatchChatResponse,
@@ -121,6 +149,7 @@ async def chat_endpoint(
             completed_at=datetime.now(UTC),
             model_info=_archive_model_info(req, started_at),
         )
+        await _auto_create_observations_if_needed(req, res)
 
     return DispatchChatResponse(
         code=status.HTTP_200_OK,
@@ -165,6 +194,7 @@ async def stream_endpoint(
                         completed_at=datetime.now(UTC),
                         model_info=_archive_model_info(req, started_at),
                     )
+                    await _auto_create_observations_if_needed(req, persisted)
                     ev = DispatchStreamEvent(
                         event=ev.event,
                         stage=ev.stage,

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -13,7 +14,18 @@ from fin_arbiter.agent.dispatcher import DispatcherAgent
 from fin_arbiter.agent.schema import DispatchArtifacts, DispatchResponse
 from fin_arbiter.api.routes.dispatch import get_dispatcher
 from fin_arbiter.core.config import settings
-from fin_arbiter.memory.service import get_current_memory_context
+from fin_arbiter.memory.models import AgentMemory
+from fin_arbiter.memory.schema import MemoryCreateRequest, MemoryStatus
+from fin_arbiter.memory.service import (
+    MemoryContext,
+    create_memory_observation,
+    ensure_observations_for_decisions,
+    fetch_memory_evidence_for_judge,
+    get_current_memory_context,
+    memory_context_scope,
+)
+from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+from tests.archives.test_archives import _sample_report
 from tests.memory.test_generation_and_retrieval import _seed_settled_case, _valid_analysis
 
 
@@ -114,3 +126,195 @@ def test_dispatch_use_memory_validation_and_scope(
     ctx = captured.get("ctx")
     assert ctx is not None
     assert ctx.use_memory is True
+
+
+def _mock_kline_df(rows: list[dict[str, object]]) -> pd.DataFrame:
+    return pd.DataFrame(rows)
+
+
+def test_settle_due_endpoint_batch_dedup_and_no_repeat(
+    portfolio_client: TestClient,
+    sqlite_session_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证 /memories/settle-due 未到期跳过、并发止损同向去重及提前收口不重复结算。"""
+    t_res = datetime(2026, 4, 17, 16, 0, tzinfo=UTC)
+    report_passed = _sample_report("300308").model_dump(mode="json")
+    report_passed["execution_check"] = {"status": "PASSED", "reasons": []}
+    report_passed["decision"].update(
+        {
+            "rating": "BUY",
+            "holding_horizon": "MEDIUM_TERM",
+            "current_price": 100.0,
+            "entry_price_low": 98.0,
+            "entry_price_high": 102.0,
+            "stop_loss_price": 95.0,
+            "target_profit_price": 130.0,
+            "recommended_position_pct": 20.0,
+        }
+    )
+
+    with sqlite_session_factory() as s, s.begin():
+        research = ResearchArchive(
+            id=uuid.uuid4(),
+            query="评估300308",
+            stock_codes=["300308"],
+            started_at=t_res - timedelta(minutes=2),
+            completed_at=t_res,
+            request_payload={"query": "评估300308"},
+            response_payload={"answer": "买入"},
+            model_info={"quick_model": "q", "deep_model": "d"},
+        )
+        # 未到期且不触及止损的观察档案
+        rep_unmature = _sample_report("600519").model_dump(mode="json")
+        rep_unmature["execution_check"] = {"status": "PASSED", "reasons": []}
+        rep_unmature["decision"].update(
+            {"rating": "BUY", "holding_horizon": "MEDIUM_TERM", "stop_loss_price": 50.0, "target_profit_price": 9999.0}
+        )
+        dec_unmature = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research.id,
+            ordinal=0,
+            stock_code="600519",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=rep_unmature,
+        )
+        dec_a = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research.id,
+            ordinal=1,
+            stock_code="300308",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=report_passed,
+        )
+        dec_b = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research.id,
+            ordinal=2,
+            stock_code="300308",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=report_passed,
+        )
+        s.add_all([research, dec_unmature, dec_a, dec_b])
+        s.flush()
+
+        ensure_observations_for_decisions(s, [dec_unmature.id, dec_a.id, dec_b.id])
+        m_a = s.query(AgentMemory).filter_by(decision_id=dec_a.id).one()
+        m_b = s.query(AgentMemory).filter_by(decision_id=dec_b.id).one()
+        m_b.created_at = m_a.created_at + timedelta(seconds=10)
+        id_a, id_b = m_a.id, m_b.id
+
+    def fake_stock_kline(code: str, days: int = 180, adjust: str = "") -> pd.DataFrame:
+        _ = days, adjust
+        if code == "600519":
+            return _mock_kline_df(
+                [
+                    {"date": "2026-04-20", "open": 1680, "high": 1690, "low": 1670, "close": 1685, "volume": 1000},
+                    {"date": "2026-04-22", "open": 1685, "high": 1695, "low": 1675, "close": 1690, "volume": 1000},
+                ]
+            )
+        return _mock_kline_df(
+            [
+                {"date": "2026-04-20", "open": 100, "high": 102, "low": 99, "close": 101, "volume": 5000},
+                {"date": "2026-04-21", "open": 101, "high": 101, "low": 97, "close": 98, "volume": 5000},
+                {"date": "2026-04-22", "open": 97, "high": 98, "low": 90, "close": 92, "volume": 8000},
+            ]
+        )
+
+    fake_idx_df = _mock_kline_df(
+        [
+            {"date": "2026-04-20", "open": 3800, "high": 3820, "low": 3790, "close": 3805, "volume": 1e6},
+            {"date": "2026-04-22", "open": 3800, "high": 3810, "low": 3750, "close": 3760, "volume": 1e6},
+        ]
+    )
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_daily_kline", fake_stock_kline)
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_index_daily_kline", lambda *_a, **_kw: fake_idx_df)
+
+    resp = portfolio_client.post("/api/v1/memories/settle-due", json={"as_of": "2026-04-23T08:00:00Z"})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["scanned_count"] == 3
+    assert data["settled_count"] == 2
+    assert data["skipped_not_due"] == 1
+    assert data["deep_reflection_candidate_ids"] == [str(id_b)]
+
+    by_id = {item["id"]: item for item in data["items"]}
+    assert by_id[str(id_a)]["advice_result"]["needs_deep_reflection"] is False
+    assert by_id[str(id_b)]["advice_result"]["needs_deep_reflection"] is True
+    assert by_id[str(id_b)]["due_date"] == "2026-04-22"
+
+    # 提前结算收口后立即满足 PIT 检索，且再次扫描不重复结算
+    search_resp = portfolio_client.get("/api/v1/memories/search?stock_code=300308&as_of=2026-04-23T09:00:00Z")
+    assert search_resp.status_code == 200
+    assert search_resp.json()["data"]["total"] == 2
+
+    again = portfolio_client.post(
+        "/api/v1/memories/settle-due",
+        json={"stock_code": "300308", "as_of": "2026-05-30T08:00:00Z"},
+    )
+    assert again.status_code == 200
+    assert again.json()["data"]["scanned_count"] == 0
+
+
+def test_lazy_settle_before_judge_retrieval(db_session, monkeypatch: pytest.MonkeyPatch):
+    """验证裁决前按需懒结算：存在到期 PENDING 记忆时自动结算并立即检索命中。"""
+    t_res = datetime(2026, 4, 17, 16, 0, tzinfo=UTC)
+    rep_watch = _sample_report("600519").model_dump(mode="json")
+    rep_watch["decision"].update({"rating": "WATCH", "holding_horizon": "SHORT_TERM", "recommended_position_pct": 0.0})
+
+    research = ResearchArchive(
+        id=uuid.uuid4(),
+        query="观望茅台",
+        stock_codes=["600519"],
+        started_at=t_res - timedelta(minutes=1),
+        completed_at=t_res,
+        request_payload={"query": "观望茅台"},
+        response_payload={"answer": "观望"},
+        model_info={"quick_model": "q", "deep_model": "d"},
+    )
+    dec = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=research.id,
+        ordinal=0,
+        stock_code="600519",
+        rating="WATCH",
+        dates={"trade_date": "2026-04-17"},
+        report_payload=rep_watch,
+    )
+    db_session.add_all([research, dec])
+    db_session.flush()
+
+    created = ensure_observations_for_decisions(db_session, [dec.id])
+    assert len(created) == 1
+    assert created[0].observation_days == 10
+    assert created[0].status == MemoryStatus.PENDING
+    assert ensure_observations_for_decisions(db_session, [dec.id]) == []
+
+    # 创建 2 日观察记录使其在 2026-04-24 已到期
+    mem2 = create_memory_observation(db_session, MemoryCreateRequest(decision_id=dec.id, observation_days=2))
+    assert mem2.due_date == date(2026, 4, 21)
+
+    stock_df = _mock_kline_df(
+        [
+            {"date": "2026-04-20", "open": 1680, "high": 1700, "low": 1675, "close": 1690, "volume": 1000},
+            {"date": "2026-04-21", "open": 1690, "high": 1710, "low": 1680, "close": 1700, "volume": 1000},
+        ]
+    )
+    idx_df = _mock_kline_df(
+        [
+            {"date": "2026-04-20", "open": 3800, "high": 3820, "low": 3790, "close": 3805, "volume": 1e6},
+            {"date": "2026-04-21", "open": 3805, "high": 3825, "low": 3800, "close": 3810, "volume": 1e6},
+        ]
+    )
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_daily_kline", lambda *_a, **_kw: stock_df)
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_index_daily_kline", lambda *_a, **_kw: idx_df)
+
+    with memory_context_scope(MemoryContext(as_of=datetime(2026, 4, 24, 9, 0, tzinfo=UTC), use_memory=True, lazy_settle=True)):
+        text, prov = fetch_memory_evidence_for_judge("600519", session=db_session)
+
+    assert prov.status == "HIT"
+    assert text is not None
+    assert "WATCH_OBSERVED" in text

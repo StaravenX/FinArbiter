@@ -1,4 +1,4 @@
-"""观察期交易日历推算、建议侧模拟结算与实际成交归因逻辑。"""
+# """观察期交易日历推算、建议侧模拟结算与实际成交归因逻辑。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from fin_arbiter.memory.schema import (
     AdviceOutcome,
     AdviceSettlementStatus,
     MemoryStatus,
+    SettlementTrigger,
 )
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive
@@ -21,6 +22,100 @@ from fin_arbiter.records.models import DecisionArchive
 SHANGHAI = timezone(timedelta(hours=8))
 _MARKET_OPEN_CST = time(9, 30, 0)
 _MARKET_CLOSE_CST = time(15, 0, 0)
+_BENCHMARK_CODES = {"000300", "sh000300"}
+
+HORIZON_OBSERVATION_DAYS: dict[str, int] = {
+    "SHORT_TERM": 10,
+    "MEDIUM_TERM": 30,
+    "LONG_TERM": 60,
+}
+
+
+def resolve_observation_days(decision: DecisionArchive, override_days: int | None = None) -> int:
+    """按裁决持有周期映射默认观察交易日天数，支持显式覆盖。"""
+    if override_days is not None:
+        return override_days
+    dec = (decision.report_payload or {}).get("decision") or {}
+    horizon = str(dec.get("holding_horizon") or "").upper()
+    return HORIZON_OBSERVATION_DAYS.get(horizon, 30)
+
+
+def _to_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        dec = Decimal(str(val))
+    except Exception:
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _extract_decision_anchors(decision: DecisionArchive) -> dict[str, Any]:
+    payload = decision.report_payload or {}
+    dec = payload.get("decision") or {}
+    tech = ((payload.get("bundle") or {}).get("technical_fact")) or {}
+
+    current_price = _to_decimal(dec.get("current_price")) or _to_decimal(tech.get("current_price"))
+    atr_14 = _to_decimal(tech.get("atr_14"))
+    atr_pct: Decimal | None = None
+    if atr_14 is not None and current_price is not None and current_price > 0:
+        atr_pct = round((atr_14 / current_price) * Decimal(100), 2)
+    elif tech.get("atr_14_pct") is not None:
+        raw_pct = _to_decimal(tech.get("atr_14_pct"))
+        if raw_pct is not None and raw_pct > 0:
+            atr_pct = round(raw_pct, 2)
+
+    conf_raw = dec.get("confidence_score")
+    conf_score = int(conf_raw) if conf_raw is not None else None
+    return {
+        "current_price": current_price,
+        "stop_loss_price": _to_decimal(dec.get("stop_loss_price")),
+        "target_profit_price": _to_decimal(dec.get("target_profit_price")),
+        "confidence_score": conf_score,
+        "recommended_position_pct": _to_decimal(dec.get("recommended_position_pct")),
+        "atr_pct_baseline": atr_pct,
+    }
+
+
+def _extract_series_return_pct(
+    bars: list[dict[str, Any]],
+    codes: set[str],
+    start_date: date,
+    end_date: date,
+    reference_price: Decimal | None = None,
+    *,
+    fallback_first_close: bool = False,
+) -> Decimal | None:
+    matched: list[tuple[date, dict[str, Any]]] = []
+    for b in bars:
+        if str(b.get("stock_code") or "") not in codes or b.get("close_price") is None:
+            continue
+        t_raw = b.get("trade_date")
+        if not t_raw:
+            continue
+        t_day = date.fromisoformat(str(t_raw)[:10])
+        if start_date <= t_day <= end_date:
+            matched.append((t_day, b))
+    if not matched:
+        return None
+    matched.sort(key=lambda pair: pair[0])
+    end_close = _to_decimal(matched[-1][1].get("close_price"))
+    if end_close is None:
+        return None
+
+    first_open = _to_decimal(matched[0][1].get("open_price"))
+    first_close = _to_decimal(matched[0][1].get("close_price"))
+    if reference_price is not None and reference_price > 0:
+        start_ref: Decimal | None = reference_price
+    elif first_open is not None and first_open > 0:
+        start_ref = first_open
+    elif fallback_first_close and first_close is not None and first_close > 0:
+        start_ref = first_close
+    else:
+        start_ref = None
+    if start_ref is None or start_ref <= 0:
+        return None
+    return round(((end_close - start_ref) / start_ref) * Decimal(100), 2)
 
 # A 股 2024-2027 年周一至周五法定休市日
 SSE_STATUTORY_HOLIDAYS: set[date] = {
@@ -85,11 +180,26 @@ def _classify_advice_outcome(
     sim_return_pct: Decimal | None,
     max_dd_pct: Decimal | None,
     unfilled_reason: str | None,
+    *,
+    stock_return_pct: Decimal | None = None,
+    excess_return_pct: Decimal | None = None,
+    volatility_multiple: Decimal | None = None,
 ) -> tuple[AdviceOutcome, str]:
     if rating in ("WATCH", "HIGH_RISK_AVOID"):
+        is_big_rally = stock_return_pct is not None and stock_return_pct >= Decimal("10.0")
+        beats_bench = excess_return_pct is None or excess_return_pct >= Decimal("5.0")
+        beats_vol = volatility_multiple is None or volatility_multiple >= Decimal("2.5")
+        if is_big_rally and beats_bench and beats_vol:
+            excess_note = f"，相对大盘超额 {excess_return_pct:.2f}%" if excess_return_pct is not None else ""
+            vol_note = f"（达 {volatility_multiple:.2f}x ATR）" if volatility_multiple is not None else ""
+            return (
+                AdviceOutcome.MISSED_OPPORTUNITY,
+                f"裁决评级为 {rating}，但观察期内标的上涨 {stock_return_pct:.2f}%{excess_note}{vol_note}，判定为踏空错失（MISSED_OPPORTUNITY）。",
+            )
+        ret_note = f"期间标的涨跌幅 {stock_return_pct:.2f}%，" if stock_return_pct is not None else ""
         return (
             AdviceOutcome.WATCH_OBSERVED,
-            f"裁决评级为 {rating}，在观察期内保持零仓位防守，记为空仓观望达标（WATCH_OBSERVED）。",
+            f"裁决评级为 {rating}，{ret_note}在观察期内保持零仓位防守，记为空仓观望达标（WATCH_OBSERVED）。",
         )
     if rating in ("BUY", "STRONG_BUY"):
         if unfilled_reason:
@@ -118,19 +228,130 @@ def _classify_advice_outcome(
     return AdviceOutcome.UNEXECUTED, f"未知评级 {rating}。"
 
 
+def detect_early_settlement(
+    decision: DecisionArchive,
+    start_date: date,
+    due_date: date,
+    due_at: datetime,
+    *,
+    obs_bars: list[dict[str, Any]] | None = None,
+    linked_trades: list[dict[str, Any]] | None = None,
+    subsequent_exit_decisions: list[dict[str, Any]] | None = None,
+    cutoff_time: datetime | None = None,
+    unfilled_reason: str | None = None,
+) -> tuple[SettlementTrigger, date, datetime]:
+    """检测是否满足实盘清仓、策略明确退出或止损止盈触发的提前结算条件。"""
+    cutoff = ensure_utc(cutoff_time) or datetime.now(UTC)
+    due_utc = ensure_utc(due_at) or due_at
+
+    # 1. 实盘清仓归零提前收口
+    valid_trades = _filter_active_period_trades(linked_trades or [], start_date, due_utc, cutoff)
+    valid_trades.sort(key=lambda t: str(t.get("occurred_at") or ""))
+    has_buy, net_qty = False, 0
+    for tr in valid_trades:
+        kind = tr.get("kind")
+        qty = int(tr.get("quantity") or 0)
+        if kind == "BUY" and qty > 0:
+            has_buy = True
+            net_qty += qty
+        elif kind == "SELL" and qty > 0:
+            net_qty -= qty
+            if has_buy and net_qty <= 0:
+                occ_raw = tr.get("occurred_at")
+                occ_dt = datetime.fromisoformat(occ_raw) if isinstance(occ_raw, str) else occ_raw
+                occ_utc = ensure_utc(occ_dt) or cutoff
+                liq_date = max(start_date, occ_utc.astimezone(SHANGHAI).date())
+                return SettlementTrigger.ACTUAL_LIQUIDATION, liq_date, occ_utc
+
+    rating = str(decision.rating).upper()
+    is_long_side = rating in ("BUY", "STRONG_BUY", "HOLD")
+
+    # 2. 同标的后续明确退出裁决提前收口
+    if is_long_side and subsequent_exit_decisions:
+        exits: list[tuple[datetime, dict[str, Any]]] = []
+        for item in subsequent_exit_decisions:
+            exit_rating = str(item.get("rating") or "").upper()
+            rec_pct = _to_decimal(item.get("recommended_position_pct"))
+            is_clear_exit = exit_rating == "HIGH_RISK_AVOID" or (
+                exit_rating == "REDUCE" and rec_pct is not None and rec_pct == 0
+            )
+            if not is_clear_exit:
+                continue
+            comp_raw = item.get("completed_at")
+            comp_dt = datetime.fromisoformat(comp_raw) if isinstance(comp_raw, str) else comp_raw
+            comp_utc = ensure_utc(comp_dt)
+            if comp_utc is not None and comp_utc <= cutoff:
+                exits.append((comp_utc, item))
+        if exits:
+            exits.sort(key=lambda pair: pair[0])
+            exit_dt = exits[0][0]
+            exit_date = min(due_date, max(start_date, exit_dt.astimezone(SHANGHAI).date()))
+            return SettlementTrigger.STRATEGY_EXIT, exit_date, exit_dt
+
+    # 3. 观察期内行情触及止损或止盈目标位
+    if is_long_side and unfilled_reason is None and obs_bars:
+        anchors = _extract_decision_anchors(decision)
+        stop_px = anchors["stop_loss_price"]
+        target_px = anchors["target_profit_price"]
+        if stop_px is not None or target_px is not None:
+            dated_bars: list[tuple[date, datetime, dict[str, Any]]] = []
+            for b in obs_bars:
+                if b.get("stock_code") != decision.stock_code:
+                    continue
+                t_raw = b.get("trade_date")
+                if not t_raw:
+                    continue
+                t_day = date.fromisoformat(str(t_raw)[:10])
+                if not start_date <= t_day <= due_date:
+                    continue
+                avail_raw = b.get("close_available_at")
+                if avail_raw:
+                    avail_dt = ensure_utc(datetime.fromisoformat(str(avail_raw)))
+                else:
+                    avail_dt = datetime.combine(t_day, _MARKET_CLOSE_CST, tzinfo=SHANGHAI).astimezone(UTC)
+                if avail_dt is None or avail_dt > cutoff:
+                    continue
+                dated_bars.append((t_day, avail_dt, b))
+
+            dated_bars.sort(key=lambda row: row[0])
+            for t_day, avail_dt, b in dated_bars:
+                low_px = _to_decimal(b.get("low_price"))
+                high_px = _to_decimal(b.get("high_price"))
+                close_px = _to_decimal(b.get("close_price"))
+                if stop_px is not None and (
+                    (low_px is not None and low_px <= stop_px)
+                    or (close_px is not None and close_px <= stop_px)
+                ):
+                    return SettlementTrigger.STOP_LOSS_HIT, t_day, avail_dt
+                if target_px is not None and (
+                    (high_px is not None and high_px >= target_px)
+                    or (close_px is not None and close_px >= target_px)
+                ):
+                    return SettlementTrigger.TARGET_PROFIT_HIT, t_day, avail_dt
+
+    return SettlementTrigger.MATURITY, due_date, due_utc
+
+
 def evaluate_advice_settlement(
     decision: DecisionArchive,
     backtest_run: BacktestRun | None,
     start_date: date,
     due_date: date,
+    *,
+    effective_end_date: date | None = None,
+    benchmark_return_pct: Decimal | None = None,
+    settlement_trigger: SettlementTrigger = SettlementTrigger.MATURITY,
 ) -> tuple[AdviceEvaluationResult, list[str], datetime | None]:
-    """基于单裁决模拟回测快照核验建议侧收益与风险指标。"""
+    """基于单裁决模拟回测快照核验建议侧收益、相对基准表现与风险指标。"""
+    target_end = effective_end_date or due_date
     if backtest_run is None:
         return (
             AdviceEvaluationResult(
                 status=AdviceSettlementStatus.INSUFFICIENT_DATA,
                 outcome=AdviceOutcome.INSUFFICIENT_DATA,
                 unfilled_reason="缺少单裁决模拟回测结果",
+                settlement_trigger=settlement_trigger,
+                effective_end_date=target_end,
                 narrative="缺少关联单裁决模拟回测证据，建议侧保留 INSUFFICIENT_DATA。",
             ),
             ["未关联到单裁决模拟回测记录(DECISION_SIMULATION)"],
@@ -151,9 +372,9 @@ def evaluate_advice_settlement(
     if run_start_str and run_end_str:
         run_start = date.fromisoformat(str(run_start_str))
         run_end = date.fromisoformat(str(run_end_str))
-        if run_start > start_date or run_end < due_date:
+        if run_start > start_date or run_end < target_end:
             data_gaps.append(
-                f"回测区间 [{run_start}, {run_end}] 未完整覆盖观察期 [{start_date}, {due_date}]"
+                f"回测区间 [{run_start}, {run_end}] 未完整覆盖观察期 [{start_date}, {target_end}]"
             )
 
     latest_data_at: datetime | None = None
@@ -165,7 +386,7 @@ def evaluate_advice_settlement(
         if not t_day_raw:
             continue
         t_day = date.fromisoformat(str(t_day_raw)[:10])
-        if not start_date <= t_day <= due_date:
+        if not start_date <= t_day <= target_end:
             continue
         close_avail = b.get("close_available_at")
         if close_avail:
@@ -188,6 +409,8 @@ def evaluate_advice_settlement(
                 status=AdviceSettlementStatus.INSUFFICIENT_DATA,
                 outcome=AdviceOutcome.INSUFFICIENT_DATA,
                 unfilled_reason="证据不足",
+                settlement_trigger=settlement_trigger,
+                effective_end_date=target_end,
                 narrative=f"建议侧回测证据存在缺口: {'; '.join(data_gaps)}。",
             ),
             data_gaps,
@@ -222,7 +445,44 @@ def evaluate_advice_settlement(
     if rating in ("WATCH", "HIGH_RISK_AVOID"):
         exposure_pct = Decimal(0)
 
-    outcome, narrative = _classify_advice_outcome(rating, sim_return_pct, max_dd_pct, unfilled_reason)
+    anchors = _extract_decision_anchors(decision)
+    stock_return_pct = _extract_series_return_pct(
+        bars, {decision.stock_code}, start_date, target_end, anchors["current_price"]
+    )
+    resolved_bench = (
+        round(benchmark_return_pct, 2)
+        if benchmark_return_pct is not None
+        else _extract_series_return_pct(
+            bars, _BENCHMARK_CODES, start_date, target_end, fallback_first_close=True
+        )
+    )
+    excess_return_pct = (
+        round(stock_return_pct - resolved_bench, 2)
+        if stock_return_pct is not None and resolved_bench is not None
+        else None
+    )
+    atr_pct_baseline: Decimal | None = anchors["atr_pct_baseline"]
+    core_move = stock_return_pct if rating in ("WATCH", "HIGH_RISK_AVOID") else sim_return_pct
+    if core_move is None:
+        core_move = stock_return_pct
+    volatility_multiple = (
+        round(abs(core_move) / atr_pct_baseline, 2)
+        if core_move is not None and atr_pct_baseline is not None and atr_pct_baseline > 0
+        else None
+    )
+
+    outcome, narrative = _classify_advice_outcome(
+        rating,
+        sim_return_pct,
+        max_dd_pct,
+        unfilled_reason,
+        stock_return_pct=stock_return_pct,
+        excess_return_pct=excess_return_pct,
+        volatility_multiple=volatility_multiple,
+    )
+    if resolved_bench is not None and rating not in ("WATCH", "HIGH_RISK_AVOID"):
+        narrative = f"{narrative} 同期沪深300涨跌 {resolved_bench:.2f}%。"
+
     return (
         AdviceEvaluationResult(
             status=AdviceSettlementStatus.SETTLED,
@@ -232,11 +492,82 @@ def evaluate_advice_settlement(
             simulated_fees=sim_fees,
             position_exposure_pct=exposure_pct,
             unfilled_reason=unfilled_reason,
+            stock_return_pct=stock_return_pct,
+            benchmark_return_pct=resolved_bench,
+            excess_return_pct=excess_return_pct,
+            atr_pct_baseline=atr_pct_baseline,
+            volatility_multiple=volatility_multiple,
+            settlement_trigger=settlement_trigger,
+            effective_end_date=target_end,
             narrative=narrative,
         ),
         [],
         latest_data_at,
     )
+
+
+def evaluate_reflection_gate(
+    decision: DecisionArchive,
+    advice_result: AdviceEvaluationResult,
+    actual_result: ActualExecutionResult,
+) -> tuple[bool, list[str]]:
+    """高信息量样本门控：筛出需进入 LLM 深度归因的典型或异常样本，其余落 FACT_ONLY。"""
+    if advice_result.status != AdviceSettlementStatus.SETTLED:
+        return False, []
+
+    reasons: list[str] = []
+    if advice_result.settlement_trigger in (
+        SettlementTrigger.STOP_LOSS_HIT,
+        SettlementTrigger.TARGET_PROFIT_HIT,
+        SettlementTrigger.STRATEGY_EXIT,
+    ):
+        reasons.append(f"触发终局条件({advice_result.settlement_trigger.value})")
+
+    if advice_result.outcome == AdviceOutcome.MISSED_OPPORTUNITY:
+        reasons.append("观望期间标的显著上涨且跑赢大盘，触发踏空复盘")
+
+    rating = str(decision.rating).upper()
+    core_ret = (
+        advice_result.stock_return_pct
+        if rating in ("WATCH", "HIGH_RISK_AVOID")
+        else advice_result.simulated_return_pct
+    )
+    if core_ret is None:
+        core_ret = advice_result.stock_return_pct
+
+    if core_ret is not None:
+        abs_ret = abs(core_ret)
+        atr_base = advice_result.atr_pct_baseline
+        vol_mult = advice_result.volatility_multiple
+        if abs_ret >= Decimal("15.0"):
+            reasons.append(f"区间收益幅度显著 ({core_ret:.2f}%)")
+        elif atr_base is not None and atr_base > 0 and vol_mult is not None:
+            if vol_mult >= Decimal("2.5") and abs_ret >= Decimal("6.0"):
+                reasons.append(f"超常态波动 {vol_mult:.2f}x ATR ({core_ret:.2f}%)")
+        elif abs_ret >= Decimal("10.0"):
+            reasons.append(f"区间涨跌幅显著 ({core_ret:.2f}%)")
+
+    anchors = _extract_decision_anchors(decision)
+    conf_score = anchors["confidence_score"]
+    if (
+        (rating == "STRONG_BUY" or (rating == "BUY" and conf_score is not None and conf_score >= 80))
+        and advice_result.simulated_return_pct is not None
+        and advice_result.simulated_return_pct < 0
+    ):
+        reasons.append(f"高置信看多后出现亏损 ({advice_result.simulated_return_pct:.2f}%)")
+
+    if actual_result.slippage_pct is not None and abs(actual_result.slippage_pct) >= Decimal("3.0"):
+        reasons.append(f"实盘执行滑点偏离显著 ({actual_result.slippage_pct:.2f}%)")
+    elif (
+        actual_result.has_linked_trades
+        and actual_result.attributed_pnl is not None
+        and advice_result.simulated_return_pct is not None
+        and advice_result.simulated_return_pct > Decimal("3.0")
+        and actual_result.attributed_pnl < 0
+    ):
+        reasons.append("建议模拟盈利但实盘归因亏损，存在显著执行偏差")
+
+    return bool(reasons), reasons
 
 
 def _filter_active_period_trades(

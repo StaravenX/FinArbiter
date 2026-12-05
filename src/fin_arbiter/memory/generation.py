@@ -17,6 +17,7 @@ from fin_arbiter.memory.schema import (
     ActualExecutionResult,
     AdviceEvaluationResult,
     JudgmentVerdict,
+    SettlementTrigger,
     StructuredReflectionAnalysis,
 )
 from fin_arbiter.records.ledger import ensure_utc
@@ -257,11 +258,12 @@ def validate_reflection_analysis(
         expected = catalog.advice_outcome.upper()
         actual = analysis.outcome_evaluation.outcome_type.upper()
         conflicts = {
-            "PROFIT": {"LOSS", "BREAK_EVEN", "WATCH_OBSERVED", "UNEXECUTED"},
-            "LOSS": {"PROFIT", "BREAK_EVEN", "WATCH_OBSERVED", "UNEXECUTED"},
-            "BREAK_EVEN": {"PROFIT", "LOSS", "WATCH_OBSERVED", "UNEXECUTED"},
-            "WATCH_OBSERVED": {"PROFIT", "LOSS", "BREAK_EVEN"},
-            "UNEXECUTED": {"PROFIT", "LOSS", "BREAK_EVEN"},
+            "PROFIT": {"LOSS", "BREAK_EVEN", "WATCH_OBSERVED", "MISSED_OPPORTUNITY", "UNEXECUTED"},
+            "LOSS": {"PROFIT", "BREAK_EVEN", "WATCH_OBSERVED", "MISSED_OPPORTUNITY", "UNEXECUTED"},
+            "BREAK_EVEN": {"PROFIT", "LOSS", "WATCH_OBSERVED", "MISSED_OPPORTUNITY", "UNEXECUTED"},
+            "WATCH_OBSERVED": {"PROFIT", "LOSS", "BREAK_EVEN", "MISSED_OPPORTUNITY"},
+            "MISSED_OPPORTUNITY": {"PROFIT", "LOSS", "BREAK_EVEN", "WATCH_OBSERVED", "UNEXECUTED"},
+            "UNEXECUTED": {"PROFIT", "LOSS", "BREAK_EVEN", "MISSED_OPPORTUNITY"},
         }
         if actual in conflicts.get(expected, set()):
             raise EvidenceValidationError(
@@ -326,13 +328,35 @@ def build_fact_reflection_summary(
         if actual_result.attributed_pnl is not None
         else "不可测"
     )
-    summary = "\n".join(
-        [
-            f"标的: {stock_code} | 行业: {industry} | 策略: {strategy} | 初始评级: {rating} | 观察 {observation_days} 个交易日。",
-            f"建议侧结算: {advice_result.outcome.value}，模拟收益率 {ret_str}，最大回撤 {dd_str}。",
-            f"实际执行侧: {actual_result.status.value}，成交 {actual_result.executed_quantity} 股，归因盈亏 {attr_str}。",
-        ]
-    )
+    lines = [
+        f"标的: {stock_code} | 行业: {industry} | 策略: {strategy} | 初始评级: {rating} | 观察 {observation_days} 个交易日。",
+        f"建议侧结算: {advice_result.outcome.value}，模拟收益率 {ret_str}，最大回撤 {dd_str}。",
+        f"实际执行侧: {actual_result.status.value}，成交 {actual_result.executed_quantity} 股，归因盈亏 {attr_str}。",
+    ]
+    metric_parts = [
+        f"标的涨跌 {advice_result.stock_return_pct:.2f}%"
+        if advice_result.stock_return_pct is not None
+        else None,
+        f"沪深300 {advice_result.benchmark_return_pct:.2f}%"
+        if advice_result.benchmark_return_pct is not None
+        else None,
+        f"相对超额 {advice_result.excess_return_pct:.2f}%"
+        if advice_result.excess_return_pct is not None
+        else None,
+        f"波动倍数 {advice_result.volatility_multiple:.2f}x ATR"
+        if advice_result.volatility_multiple is not None
+        else None,
+    ]
+    if any(metric_parts):
+        lines.append("基准对照: " + "，".join(p for p in metric_parts if p) + "。")
+    if advice_result.settlement_trigger != SettlementTrigger.MATURITY:
+        lines.append(
+            f"提前结算触发: {advice_result.settlement_trigger.value}"
+            + (f" (截止日 {advice_result.effective_end_date})" if advice_result.effective_end_date else "")
+        )
+    if advice_result.needs_deep_reflection and advice_result.reflection_gate_reasons:
+        lines.append("深度复盘候选: " + "；".join(advice_result.reflection_gate_reasons) + "。")
+    summary = "\n".join(lines)
     limitations = [
         "本条为程序结算客观事实摘要，尚未执行大模型深度归因分析",
         "单样本历史观察结果仅作上下文参考，不构成因果规律",
