@@ -6,6 +6,7 @@ import enum
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
@@ -214,18 +215,35 @@ class SettlementCreateRequest(BaseMemorySchema):
     benchmark_return_pct: Decimal | None = None
 
 
+class SubsequentEvidencePack(BaseMemorySchema):
+    """观察期内按 PIT 时间窗采掘的四维增量客观事实包。"""
+
+    window_start: date
+    window_end: date
+    market_summary: str | None = None
+    fund_flow_summary: str | None = None
+    notices: list[dict[str, Any]] = Field(default_factory=list)
+    web_facts: list[dict[str, Any]] = Field(default_factory=list)
+    unavailable_dimensions: list[str] = Field(default_factory=list)
+
+
 class BatchSettleRequest(BaseMemorySchema):
     """盘后批量扫描并结算到期观察记忆请求。"""
 
     stock_code: str | None = Field(default=None, max_length=16)
     as_of: AwareDatetime | None = None
     limit: int = Field(default=50, ge=1, le=200)
+    auto_reflect: bool = False
+    reflection_model_name: str | None = Field(default=None, max_length=64)
+    enable_web_search: bool = False
 
 
 class ReflectionGenerateRequest(BaseMemorySchema):
     """触发模型深度复盘生成请求。"""
 
     model_name: str | None = Field(default=None, max_length=64)
+    collect_evidence: bool = True
+    enable_web_search: bool = False
 
 
 class MemorySearchQuery(BaseMemorySchema):
@@ -309,4 +327,6 @@ class BatchSettleResponse(BaseMemorySchema):
     insufficient_data_count: int
     skipped_not_due: int
     deep_reflection_candidate_ids: list[uuid.UUID] = Field(default_factory=list)
+    reflected_memory_ids: list[uuid.UUID] = Field(default_factory=list)
+    reflection_errors: dict[str, str] = Field(default_factory=dict)
     items: list[AgentMemoryResponse] = Field(default_factory=list)

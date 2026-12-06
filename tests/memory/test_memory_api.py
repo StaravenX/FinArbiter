@@ -15,7 +15,11 @@ from fin_arbiter.agent.schema import DispatchArtifacts, DispatchResponse
 from fin_arbiter.api.routes.dispatch import get_dispatcher
 from fin_arbiter.core.config import settings
 from fin_arbiter.memory.models import AgentMemory
-from fin_arbiter.memory.schema import MemoryCreateRequest, MemoryStatus
+from fin_arbiter.memory.schema import (
+    MemoryCreateRequest,
+    MemoryStatus,
+    SubsequentEvidencePack,
+)
 from fin_arbiter.memory.service import (
     MemoryContext,
     create_memory_observation,
@@ -73,6 +77,14 @@ def test_memories_http_lifecycle_and_errors(
     mock_model = MagicMock()
     mock_model.with_structured_output.return_value.invoke.return_value = _valid_analysis("PROFIT")
     monkeypatch.setattr("fin_arbiter.memory.generation.get_chat_model", lambda **_kw: mock_model)
+    monkeypatch.setattr(
+        "fin_arbiter.memory.service.collect_subsequent_evidence",
+        lambda mem, _dec, _comp, **_kw: SubsequentEvidencePack(
+            window_start=mem.start_date,
+            window_end=mem.due_date,
+            unavailable_dimensions=[],
+        ),
+    )
 
     reflect_ok = portfolio_client.post(
         f"/api/v1/memories/{settled_id}/reflect",
@@ -318,3 +330,157 @@ def test_lazy_settle_before_judge_retrieval(db_session, monkeypatch: pytest.Monk
     assert prov.status == "HIT"
     assert text is not None
     assert "WATCH_OBSERVED" in text
+
+
+def test_settle_due_auto_reflect_pushes_deduped_candidates_to_generation(
+    portfolio_client: TestClient,
+    sqlite_session_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证 settle-due 开启 auto_reflect 时仅将去重后的高信息量候选送入深度复盘。"""
+    t_res = datetime(2026, 4, 17, 16, 0, tzinfo=UTC)
+    rep = _sample_report("300308").model_dump(mode="json")
+    rep["execution_check"] = {"status": "PASSED", "reasons": []}
+    rep["decision"].update(
+        {
+            "rating": "BUY",
+            "holding_horizon": "MEDIUM_TERM",
+            "current_price": 100.0,
+            "entry_price_low": 98.0,
+            "entry_price_high": 102.0,
+            "stop_loss_price": 95.0,
+            "target_profit_price": 130.0,
+            "recommended_position_pct": 20.0,
+        }
+    )
+    rep["debate_record"]["memo"]["invalidation_triggers"] = ["放量跌破95元止损线"]
+
+    with sqlite_session_factory() as s, s.begin():
+        research = ResearchArchive(
+            id=uuid.uuid4(),
+            query="评估300308",
+            stock_codes=["300308"],
+            started_at=t_res - timedelta(minutes=2),
+            completed_at=t_res,
+            request_payload={"query": "评估300308"},
+            response_payload={"answer": "买入"},
+            model_info={"quick_model": "q", "deep_model": "d"},
+        )
+        dec_a = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research.id,
+            ordinal=0,
+            stock_code="300308",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=rep,
+        )
+        dec_b = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research.id,
+            ordinal=1,
+            stock_code="300308",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=rep,
+        )
+        s.add_all([research, dec_a, dec_b])
+        s.flush()
+        ensure_observations_for_decisions(s, [dec_a.id, dec_b.id])
+        m_a = s.query(AgentMemory).filter_by(decision_id=dec_a.id).one()
+        m_b = s.query(AgentMemory).filter_by(decision_id=dec_b.id).one()
+        m_b.created_at = m_a.created_at + timedelta(seconds=10)
+        id_a, id_b = m_a.id, m_b.id
+
+    stock_df = _mock_kline_df(
+        [
+            {"date": "2026-04-20", "open": 100, "high": 102, "low": 99, "close": 101, "volume": 5000},
+            {"date": "2026-04-21", "open": 101, "high": 101, "low": 97, "close": 98, "volume": 5000},
+            {"date": "2026-04-22", "open": 97, "high": 98, "low": 90, "close": 92, "volume": 8000},
+        ]
+    )
+    idx_df = _mock_kline_df(
+        [
+            {"date": "2026-04-20", "open": 3800, "high": 3820, "low": 3790, "close": 3805, "volume": 1e6},
+            {"date": "2026-04-21", "open": 3805, "high": 3815, "low": 3780, "close": 3800, "volume": 1e6},
+            {"date": "2026-04-22", "open": 3800, "high": 3810, "low": 3750, "close": 3760, "volume": 1e6},
+        ]
+    )
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_daily_kline", lambda *_a, **_kw: stock_df)
+    monkeypatch.setattr("fin_arbiter.memory.batch.fetch_index_daily_kline", lambda *_a, **_kw: idx_df)
+    monkeypatch.setattr(
+        "fin_arbiter.memory.service.collect_subsequent_evidence",
+        lambda mem, _dec, _comp, **_kw: SubsequentEvidencePack(
+            window_start=date(2026, 4, 18),
+            window_end=mem.due_date,
+            market_summary="标的跌破止损，跑输沪深300",
+            notices=[{"date": "2026-04-22", "category": "业绩", "title": "订单不及预期说明"}],
+            unavailable_dimensions=["观察期联网突发事件未采集"],
+        ),
+    )
+
+    mock_model = MagicMock()
+    mock_model.with_structured_output.return_value.invoke.return_value = _valid_analysis("LOSS")
+    monkeypatch.setattr("fin_arbiter.memory.generation.get_chat_model", lambda **_kw: mock_model)
+
+    resp = portfolio_client.post(
+        "/api/v1/memories/settle-due",
+        json={"as_of": "2026-04-23T08:00:00Z", "auto_reflect": True, "reflection_model_name": "mock-deep"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["deep_reflection_candidate_ids"] == [str(id_b)]
+    assert data["reflected_memory_ids"] == [str(id_b)]
+    assert data["reflection_errors"] == {}
+
+    by_id = {item["id"]: item for item in data["items"]}
+    assert by_id[str(id_a)]["reflection_type"] == "FACT_ONLY"
+    assert by_id[str(id_b)]["reflection_type"] == "ANALYZED"
+    assert "观察期联网突发事件未采集" in by_id[str(id_b)]["evidence_limitations"]
+
+    with sqlite_session_factory() as s:
+        row_b = s.get(AgentMemory, id_b)
+        assert row_b is not None and "subsequent_pack" in (row_b.evidence_snapshot or {})
+
+    # 模型复盘报错时，仅写入 reflection_errors，已结算状态不受影响
+    t_res2 = datetime(2026, 4, 17, 16, 0, tzinfo=UTC)
+    with sqlite_session_factory() as s, s.begin():
+        research2 = ResearchArchive(
+            id=uuid.uuid4(),
+            query="再评估300308",
+            stock_codes=["300308"],
+            started_at=t_res2 - timedelta(minutes=1),
+            completed_at=t_res2,
+            request_payload={"query": "再评估300308"},
+            response_payload={"answer": "买入"},
+            model_info={},
+        )
+        dec_err = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=research2.id,
+            ordinal=0,
+            stock_code="300308",
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=rep,
+        )
+        s.add_all([research2, dec_err])
+        s.flush()
+        err_mem = ensure_observations_for_decisions(s, [dec_err.id])[0]
+        err_id = err_mem.id
+
+    bad_model = MagicMock()
+    bad_model.with_structured_output.return_value.invoke.side_effect = RuntimeError("LLM quota exceeded")
+    monkeypatch.setattr("fin_arbiter.memory.generation.get_chat_model", lambda **_kw: bad_model)
+
+    resp_err = portfolio_client.post(
+        "/api/v1/memories/settle-due",
+        json={"as_of": "2026-04-23T08:00:00Z", "auto_reflect": True},
+    )
+    assert resp_err.status_code == 200
+    err_data = resp_err.json()["data"]
+    assert err_data["settled_count"] == 1
+    assert err_data["reflected_memory_ids"] == []
+    assert str(err_id) in err_data["reflection_errors"]
+    assert err_data["items"][0]["status"] == "SETTLED"
+    assert err_data["items"][0]["reflection_type"] == "FACT_ONLY"

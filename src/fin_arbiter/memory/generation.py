@@ -43,6 +43,20 @@ class EvidenceItem(BaseModel):
     content: str
 
 
+REFLECTION_SYSTEM_PROMPT = (
+    "你是一名投资决策复盘分析人员。请基于提供的服务端编号证据目录完成客观可追溯复盘。\n"
+    "【核心规则】\n"
+    "1. 结果与决策过程必须分开评价：盈利不代表当时推理毫无瑕疵，亏损不代表必然违背风控纪律。\n"
+    "2. original_evidence_ids 只能引用 ORIG_ 开头的原始证据；subsequent_evidence_ids 只能引用 SUBS_ 开头的后续证据；严禁捏造不存在的编号。\n"
+    "3. outcome_evaluation.outcome_type 必须与程序建议侧结算判定一致，不得篡改盈亏方向。\n"
+    "4. 若目录中存在 INVALIDATION_TRIGGERS 或 REVIEW_CONDITIONS，必须在 judgment_reviews 中逐条对照 SUBS_ 证据核验是否触发或兑现。\n"
+    "5. 结合标的常态 ATR% 与同期沪深 300 涨跌剥离系统性 Beta：若基本面/事件未被证伪且波动与市场或风格切换一致，应归因 MARKET_CHANCE，禁止把随机波动编成伪规律。\n"
+    "6. 若结算判定为 MISSED_OPPORTUNITY（踏空），需查明原始研报漏看的关键催化信号或被过度放大的短期顾虑。\n"
+    "7. 若 MISSING_DIMENSIONS 提示某维度事实缺失，或仅有价格涨跌而缺乏基本面/公告/事件验证，对应论断必须判为 UNVERIFIABLE 并写入 evidence_limitations。\n"
+    "8. 语言精炼、客观，每条可复用经验必须明确适用条件与失效条件。"
+)
+
+
 class EvidenceCatalog:
     """服务端编制的原始判断与后续事实验证目录。"""
 
@@ -51,10 +65,12 @@ class EvidenceCatalog:
         items: list[EvidenceItem],
         advice_outcome: str | None = None,
         simulated_return_pct: Decimal | None = None,
+        missing_dimensions: list[str] | None = None,
     ) -> None:
         self.items = items
         self.advice_outcome = advice_outcome
         self.simulated_return_pct = simulated_return_pct
+        self.missing_dimensions = list(missing_dimensions or [])
         self._by_id = {it.id: it for it in items}
 
     def get_by_category(self, category: str) -> list[EvidenceItem]:
@@ -68,6 +84,11 @@ class EvidenceCatalog:
             lines.append(f"[{it.id}] ({cat} | 来源: {it.source}{ts})")
             lines.append(f"标题: {it.title}")
             lines.append(f"内容: {it.content}\n")
+        if self.missing_dimensions:
+            lines.append("<MISSING_DIMENSIONS>")
+            for dim in self.missing_dimensions:
+                lines.append(f"- {dim}")
+            lines.append("</MISSING_DIMENSIONS>")
         lines.append("</EVIDENCE_CATALOG>")
         return "\n".join(lines)
 
@@ -103,10 +124,16 @@ def _extract_original_items(
     )
 
     dec_section = rep_payload.get("decision")
+    bundle = rep_payload.get("bundle")
+    tech_fact = bundle.get("technical_fact") if isinstance(bundle, dict) else None
     if isinstance(dec_section, dict):
+        atr_val = tech_fact.get("atr_14") if isinstance(tech_fact, dict) else None
         parts = [
             f"决议摘要: {dec_section['executive_summary']}"
             if dec_section.get("executive_summary")
+            else None,
+            f"持仓周期: {dec_section['holding_horizon']}"
+            if dec_section.get("holding_horizon")
             else None,
             f"仓位逻辑: {dec_section['position_sizing_rationale']}"
             if dec_section.get("position_sizing_rationale")
@@ -117,10 +144,25 @@ def _extract_original_items(
             f"入场区间: [{dec_section.get('entry_price_low')}, {dec_section.get('entry_price_high')}]"
             if dec_section.get("entry_price_low") is not None
             else None,
+            f"止损参考: {dec_section['stop_loss_price']}"
+            if dec_section.get("stop_loss_price") is not None
+            else None,
+            f"目标参考: {dec_section['target_profit_price']}"
+            if dec_section.get("target_profit_price") is not None
+            else None,
+            f"当时ATR14: {atr_val}" if atr_val is not None else None,
         ]
         cleaned = [p for p in parts if p]
         if cleaned:
             add("DECISION_RATIONALE", "裁决计划与摘要", "；".join(cleaned))
+
+        review_conds = dec_section.get("review_conditions") or []
+        if review_conds:
+            add(
+                "REVIEW_CONDITIONS",
+                "预设复核与重评条件",
+                "；".join(map(str, review_conds)),
+            )
 
     debate = rep_payload.get("debate_record")
     if isinstance(debate, dict):
@@ -135,12 +177,25 @@ def _extract_original_items(
                 "空方风险: " + "；".join(map(str, memo["bearish_arguments"]))
                 if memo.get("bearish_arguments")
                 else None,
+                "双方共识风险: " + "；".join(map(str, memo["consensus_risk_factors"]))
+                if memo.get("consensus_risk_factors")
+                else None,
+                "核心博弈焦点: " + "；".join(map(str, memo["key_disagreements"]))
+                if memo.get("key_disagreements")
+                else None,
             ]
             cleaned = [p for p in memo_parts if p]
             if cleaned:
                 add("DEBATE_MEMO", "多空辩论备忘录", "；".join(cleaned))
 
-    bundle = rep_payload.get("bundle")
+            inv_triggers = memo.get("invalidation_triggers") or []
+            if inv_triggers:
+                add(
+                    "INVALIDATION_TRIGGERS",
+                    "核心逻辑证伪触发条件",
+                    "；".join(map(str, inv_triggers)),
+                )
+
     if isinstance(bundle, dict):
         for role_key, label, report_key in (
             ("TECHNICAL", "技术面", "technical_report"),
@@ -222,27 +277,110 @@ def build_evidence_catalog(
     subs_idx += 1
 
     snapshot = memory.evidence_snapshot or {}
-    bars = snapshot.get("observation_bars") or []
-    for b in bars:
-        trade_d = str(b.get("trade_date") or "")[:10]
-        if not trade_d:
-            continue
+    bars = [b for b in (snapshot.get("observation_bars") or []) if str(b.get("trade_date") or "")[:10]]
+    bars.sort(key=lambda b: str(b["trade_date"])[:10])
+    if len(bars) <= 7:
+        for b in bars:
+            trade_d = str(b["trade_date"])[:10]
+            items.append(
+                EvidenceItem(
+                    id=f"SUBS_{subs_idx:02d}",
+                    category="SUBSEQUENT",
+                    source="OBSERVATION_BAR",
+                    title=f"观察期行情 ({trade_d})",
+                    content=(
+                        f"开盘 {b.get('open_price')}，收盘 {b.get('close_price')}，"
+                        f"最高 {b.get('high_price')}，最低 {b.get('low_price')}"
+                    ),
+                )
+            )
+            subs_idx += 1
+    else:
+        high_bar = max(bars, key=lambda b: Decimal(str(b.get("high_price") or b.get("close_price") or 0)))
+        low_bar = min(bars, key=lambda b: Decimal(str(b.get("low_price") or b.get("close_price") or 0)))
         items.append(
             EvidenceItem(
                 id=f"SUBS_{subs_idx:02d}",
                 category="SUBSEQUENT",
-                source="OBSERVATION_BAR",
-                title=f"观察期行情 ({trade_d})",
+                source="OBSERVATION_BAR_SUMMARY",
+                title=f"观察期行情区间摘要 ({str(bars[0]['trade_date'])[:10]} ~ {str(bars[-1]['trade_date'])[:10]})",
                 content=(
-                    f"开盘 {b.get('open_price')}，收盘 {b.get('close_price')}，"
-                    f"最高 {b.get('high_price')}，最低 {b.get('low_price')}"
+                    f"共 {len(bars)} 个交易日；首日开盘 {bars[0].get('open_price')}，"
+                    f"末日收盘 {bars[-1].get('close_price')}；"
+                    f"最高 {high_bar.get('high_price')} ({str(high_bar['trade_date'])[:10]})，"
+                    f"最低 {low_bar.get('low_price')} ({str(low_bar['trade_date'])[:10]})。"
                 ),
             )
         )
         subs_idx += 1
 
+    missing_dims: list[str] = []
+    pack = snapshot.get("subsequent_pack")
+    if isinstance(pack, dict):
+        win_label = f"{pack.get('window_start', '?')} ~ {pack.get('window_end', '?')}"
+        if pack.get("market_summary"):
+            items.append(
+                EvidenceItem(
+                    id=f"SUBS_{subs_idx:02d}",
+                    category="SUBSEQUENT",
+                    source="SUBSEQUENT_MARKET",
+                    title=f"观察期大盘基准与波动对照 ({win_label})",
+                    content=str(pack["market_summary"]),
+                )
+            )
+            subs_idx += 1
+        if pack.get("fund_flow_summary"):
+            items.append(
+                EvidenceItem(
+                    id=f"SUBS_{subs_idx:02d}",
+                    category="SUBSEQUENT",
+                    source="SUBSEQUENT_FUND_FLOW",
+                    title=f"观察期主力资金流向 ({win_label})",
+                    content=str(pack["fund_flow_summary"]),
+                )
+            )
+            subs_idx += 1
+        notices = pack.get("notices") or []
+        if notices:
+            notice_lines = [
+                f"[{n.get('date', '未知')}][{n.get('category', '公告')}] {n.get('title', '')}"
+                for n in notices
+            ]
+            items.append(
+                EvidenceItem(
+                    id=f"SUBS_{subs_idx:02d}",
+                    category="SUBSEQUENT",
+                    source="SUBSEQUENT_NOTICES",
+                    title=f"观察期新披露公告与财报 ({win_label})",
+                    content="；".join(notice_lines),
+                )
+            )
+            subs_idx += 1
+        web_facts = pack.get("web_facts") or []
+        if web_facts:
+            web_lines = [
+                f"[{w.get('event_date', '未知')}][{w.get('category', 'OTHER')}] {w.get('fact', '')}（{w.get('source', '')}）"
+                for w in web_facts
+            ]
+            items.append(
+                EvidenceItem(
+                    id=f"SUBS_{subs_idx:02d}",
+                    category="SUBSEQUENT",
+                    source="SUBSEQUENT_WEB_EVENTS",
+                    title=f"观察期 PIT 联网突发事件 ({win_label})",
+                    content="；".join(web_lines),
+                )
+            )
+            subs_idx += 1
+        missing_dims = [str(d) for d in (pack.get("unavailable_dimensions") or []) if d]
+
     sim_dec = Decimal(str(sim_ret)) if sim_ret is not None else None
-    return EvidenceCatalog(items=items, advice_outcome=outcome, simulated_return_pct=sim_dec)
+    return EvidenceCatalog(
+        items=items,
+        advice_outcome=outcome,
+        simulated_return_pct=sim_dec,
+        missing_dimensions=missing_dims,
+    )
 
 
 def validate_reflection_analysis(
@@ -383,15 +521,6 @@ def generate_structured_reflection(
         else "无收益率数据"
     )
 
-    system_prompt = (
-        "你是一名投资决策复盘分析人员。请基于提供的服务端编号证据目录完成客观可追溯复盘。\n"
-        "【核心规则】\n"
-        "1. 结果与决策过程必须分开评价：盈利不代表当时推理毫无瑕疵，亏损不代表必然违背风控纪律。\n"
-        "2. original_evidence_ids 只能引用 ORIG_ 开头的原始证据；subsequent_evidence_ids 只能引用 SUBS_ 开头的后续证据；严禁捏造不存在的编号。\n"
-        "3. outcome_evaluation.outcome_type 必须与程序建议侧结算判定一致，不得篡改盈亏方向。\n"
-        "4. 如后续证据仅有价格涨跌而缺乏基本面或事件验证，对应基本面论据应判为 UNVERIFIABLE。\n"
-        "5. 语言精炼、客观，并写明经验适用条件与边界局限。"
-    )
     user_prompt = (
         f"标的: {stock_code}，初始评级: {rating}，观察交易日: {observation_days} 天。\n"
         f"建议侧结算判定: {advice_outcome}，模拟收益率: {ret_str}。\n\n"
@@ -400,7 +529,7 @@ def generate_structured_reflection(
 
     try:
         analysis = generate_structured_output(
-            system_prompt=system_prompt,
+            system_prompt=REFLECTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_model=StructuredReflectionAnalysis,
             model_name=resolved_model_name,

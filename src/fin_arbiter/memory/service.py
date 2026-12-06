@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from fin_arbiter.backtest.data import serialize_canonical
 from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.core.database import get_db_session
+from fin_arbiter.memory.evidence import collect_subsequent_evidence
 from fin_arbiter.memory.generation import (
     EvidenceValidationError,
     ReflectionGenerationError,
@@ -42,6 +43,7 @@ from fin_arbiter.memory.schema import (
     SettlementCreateRequest,
     SettlementTrigger,
     StructuredReflectionAnalysis,
+    SubsequentEvidencePack,
 )
 from fin_arbiter.memory.settlement import (
     calculate_available_at,
@@ -459,8 +461,9 @@ def generate_memory_reflection(
     *,
     model: BaseChatModel | ChatOpenAI | None = None,
     now: datetime | None = None,
+    evidence_collector: Callable[..., SubsequentEvidencePack] | None = None,
 ) -> AgentMemoryResponse:
-    """对已结算记忆调用模型执行深度可追溯复盘，原地升级为 ANALYZED。"""
+    """对已结算记忆采集四维增量事实并调用模型执行可追溯复盘，原地升级为 ANALYZED。"""
     memory = session.execute(
         select(AgentMemory).where(AgentMemory.id == memory_id)
     ).scalar_one_or_none()
@@ -477,6 +480,29 @@ def generate_memory_reflection(
     decision, research = row
 
     current_time = ensure_utc(now) or datetime.now(UTC)
+    due_utc = ensure_utc(memory.due_at)
+    avail_utc = ensure_utc(memory.available_at)
+    if memory.status != MemoryStatus.SETTLED.value:
+        raise InvalidMemoryOperationError(f"当前记忆状态为 {memory.status}，仅已结算(SETTLED)记录允许复盘")
+    if due_utc is None or due_utc > current_time:
+        raise InvalidMemoryOperationError("观察期尚未到期，不允许提前复盘")
+    if avail_utc is None or avail_utc > current_time:
+        raise InvalidMemoryOperationError("结算证据尚未到达可用时点，不允许提前复盘")
+
+    snapshot = dict(memory.evidence_snapshot or {})
+    if request.collect_evidence and "subsequent_pack" not in snapshot:
+        if evidence_collector is not None:
+            pack = evidence_collector(memory, decision, research.completed_at)
+        else:
+            pack = collect_subsequent_evidence(
+                memory,
+                decision,
+                research.completed_at,
+                enable_web_search=request.enable_web_search,
+            )
+        snapshot["subsequent_pack"] = serialize_canonical(pack.model_dump(mode="json"))
+        memory.evidence_snapshot = snapshot
+
     try:
         catalog = build_evidence_catalog(memory, decision, research, now=current_time)
         analysis, summary_text, used_model = generate_structured_reflection(
@@ -490,10 +516,13 @@ def generate_memory_reflection(
     except (EvidenceValidationError, ReflectionGenerationError) as exc:
         raise InvalidMemoryOperationError(str(exc)) from exc
 
+    merged_limitations = list(
+        dict.fromkeys([*analysis.evidence_limitations, *catalog.missing_dimensions])
+    )
     memory.reflection_type = ReflectionType.ANALYZED.value
     memory.summary = summary_text
     memory.structured_analysis = analysis.model_dump(mode="json")
-    memory.evidence_limitations = analysis.evidence_limitations
+    memory.evidence_limitations = merged_limitations
     memory.model_name = used_model
     prev_avail = ensure_utc(memory.available_at) or current_time
     memory.available_at = max(prev_avail, current_time)
@@ -618,7 +647,12 @@ def fetch_memory_evidence_for_judge(
                 try:
                     batch_res = settle_due_memories(
                         s,
-                        BatchSettleRequest(stock_code=stock_code, as_of=as_of, limit=10),
+                        BatchSettleRequest(
+                            stock_code=stock_code,
+                            as_of=as_of,
+                            limit=10,
+                            auto_reflect=False,
+                        ),
                     )
                     if batch_res.settled_count or batch_res.insufficient_data_count:
                         if session is None:

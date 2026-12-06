@@ -32,6 +32,7 @@ from fin_arbiter.memory.schema import (
     BatchSettleRequest,
     BatchSettleResponse,
     MemoryStatus,
+    ReflectionGenerateRequest,
     SettlementCreateRequest,
     SettlementTrigger,
 )
@@ -39,6 +40,7 @@ from fin_arbiter.memory.service import (
     _load_linked_trades,
     _load_subsequent_exit_decisions,
     _to_response,
+    generate_memory_reflection,
     settle_memory,
 )
 from fin_arbiter.memory.settlement import (
@@ -308,6 +310,8 @@ def settle_due_memories(
     *,
     kline_fetcher: Any = None,
     benchmark_fetcher: Any = None,
+    reflection_model: Any = None,
+    evidence_collector: Any = None,
 ) -> BatchSettleResponse:
     """扫描到期或满足提前结算条件的 PENDING 记忆并执行批量结算。"""
     as_of = ensure_utc(request.as_of) or datetime.now(UTC)
@@ -429,6 +433,27 @@ def settle_due_memories(
         settled_items.append(res)
 
     kept_ids = _deduplicate_batch_deep_reflections(session, settled_pairs)
+    reflected_ids: list[uuid.UUID] = []
+    reflection_errors: dict[str, str] = {}
+    if request.auto_reflect and kept_ids:
+        for mem_id in kept_ids:
+            try:
+                generate_memory_reflection(
+                    session,
+                    mem_id,
+                    ReflectionGenerateRequest(
+                        model_name=request.reflection_model_name,
+                        enable_web_search=request.enable_web_search,
+                    ),
+                    model=reflection_model,
+                    now=as_of,
+                    evidence_collector=evidence_collector,
+                )
+                reflected_ids.append(mem_id)
+            except Exception as exc:
+                logger.warning("批量自动生成深度复盘失败 (%s): %s", mem_id, exc)
+                reflection_errors[str(mem_id)] = str(exc)
+
     by_id = {mem.id: _to_response(mem) for mem, _ in settled_pairs}
     final_items = [by_id.get(item.id, item) for item in settled_items]
     return BatchSettleResponse(
@@ -438,5 +463,7 @@ def settle_due_memories(
         insufficient_data_count=insufficient_count,
         skipped_not_due=skipped_not_due,
         deep_reflection_candidate_ids=kept_ids,
+        reflected_memory_ids=reflected_ids,
+        reflection_errors=reflection_errors,
         items=final_items,
     )

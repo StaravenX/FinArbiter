@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.memory.evidence import collect_subsequent_evidence
 from fin_arbiter.memory.generation import (
     EvidenceCatalog,
     EvidenceItem,
@@ -36,6 +37,7 @@ from fin_arbiter.memory.schema import (
     ReusableLessonItem,
     SettlementCreateRequest,
     StructuredReflectionAnalysis,
+    SubsequentEvidencePack,
 )
 from fin_arbiter.memory.service import (
     MemoryContext,
@@ -47,6 +49,7 @@ from fin_arbiter.memory.service import (
     settle_memory,
 )
 from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+from fin_arbiter.research.data.web_search import ExtractedWebFact, WebSearchResult
 from fin_arbiter.research.judgement.schema import FinalArbitrationDecision, RatingAction
 from fin_arbiter.research.workflow import FinArbiter
 from tests.agent.conftest import BindableFakeChatModel
@@ -225,7 +228,7 @@ def test_pit_guards_and_single_table_lifecycle(db_session: Session):
     upgraded = generate_memory_reflection(
         db_session,
         mem_row.id,
-        ReflectionGenerateRequest(model_name="mock-reflect"),
+        ReflectionGenerateRequest(model_name="mock-reflect", collect_evidence=False),
         model=mock_llm,
         now=t_gen,
     )
@@ -291,3 +294,151 @@ async def test_judge_and_arbiter_consume_memory_scope(db_session: Session, sqlit
     assert "600519" in str(captured["memory_evidence"])
     assert res.memory_provenance is not None
     assert res.memory_provenance["status"] == "HIT"
+
+
+def test_collect_subsequent_evidence_pit_filtering_and_graceful_degradation(db_session: Session):
+    """验证四维观察期增量事实严格按 PIT 时间窗过滤，单维异常不阻断且记入缺失维度。"""
+    mem_row, decision, research = _seed_settled_case(db_session)
+
+    # 资金流含早于起止日和晚于到期日的未来记录；公告含无日期、未来日及优先财报条目
+    def fake_flows(_code: str, _days: int):
+        return [
+            {"opendate": "2026-04-16", "netamount": "9990000", "cate_na": "10000"},
+            {"opendate": "2026-04-20", "netamount": "2000000", "cate_na": "500000"},
+            {"opendate": "2026-04-24", "netamount": "-500000", "cate_na": "300000"},
+            {"opendate": "2026-04-25", "netamount": "8880000", "cate_na": "900000"},
+        ]
+
+    def fake_notices(_code: str, _max: int, _days: int):
+        return [
+            {"date": "未知", "category": "公告", "title": "无日期干扰条目"},
+            {"date": "2026-04-26", "category": "公告", "title": "超前未来公告"},
+            {"date": "2026-04-23", "category": "其他", "title": "一般股东大会提示"},
+            {"date": "2026-04-22", "category": "定期报告", "title": "2026年一季报业绩快报"},
+        ]
+
+    def failing_web(*_args, **_kwargs) -> WebSearchResult:
+        raise RuntimeError("search timeout")
+
+    # 默认关闭联网检索，不触发 web_search_fn 且记录离线提示
+    pack_offline = collect_subsequent_evidence(
+        mem_row,
+        decision,
+        research.completed_at,
+        fund_flow_fetcher=fake_flows,
+        notices_fetcher=fake_notices,
+        web_search_fn=failing_web,
+    )
+    assert pack_offline.web_facts == []
+    assert any("离线模式未启用联网事件检索" in dim for dim in pack_offline.unavailable_dimensions)
+
+    pack = collect_subsequent_evidence(
+        mem_row,
+        decision,
+        research.completed_at,
+        fund_flow_fetcher=fake_flows,
+        notices_fetcher=fake_notices,
+        web_search_fn=failing_web,
+        enable_web_search=True,
+    )
+    assert pack.window_start == date(2026, 4, 18)
+    assert pack.window_end == date(2026, 4, 24)
+    assert pack.fund_flow_summary is not None
+    assert "2 个交易日" in pack.fund_flow_summary
+    assert "+150.00 万元" in pack.fund_flow_summary
+    assert [n["title"] for n in pack.notices] == ["2026年一季报业绩快报", "一般股东大会提示"]
+    assert pack.web_facts == []
+    assert any("联网突发事件" in dim for dim in pack.unavailable_dimensions)
+
+    # 补充联网正常返回并做二次事件日期防穿越校验
+    def ok_web(*_args, **_kwargs) -> WebSearchResult:
+        return WebSearchResult(
+            query="600519",
+            provider="mock",
+            facts=[
+                ExtractedWebFact(event_date="2026-04-21", category="COMPANY_EVENT", fact="批价稳步回升", source="财经"),
+                ExtractedWebFact(event_date="2026-04-28", category="COMPANY_EVENT", fact="未来越界事件", source="财经"),
+            ],
+        )
+
+    pack_full = collect_subsequent_evidence(
+        mem_row,
+        decision,
+        research.completed_at,
+        fund_flow_fetcher=fake_flows,
+        notices_fetcher=fake_notices,
+        web_search_fn=ok_web,
+        enable_web_search=True,
+    )
+    assert len(pack_full.web_facts) == 1
+    assert pack_full.web_facts[0]["event_date"] == "2026-04-21"
+
+
+def test_evidence_catalog_extracts_invalidation_triggers_and_four_dim_pack(db_session: Session):
+    """验证证伪触发条件、超7日K线压缩、四维证据编号及 MISSED_OPPORTUNITY/UNVERIFIABLE 校验。"""
+    mem_row, decision, research = _seed_settled_case(db_session)
+    rep = dict(decision.report_payload or {})
+    rep["decision"] = {**rep.get("decision", {}), "review_conditions": ["若批价跌破2400元需重评"]}
+    rep["debate_record"] = {
+        **rep.get("debate_record", {}),
+        "memo": {
+            **(rep.get("debate_record") or {}).get("memo", {}),
+            "invalidation_triggers": ["一季度扣非增速低于5%"],
+            "consensus_risk_factors": ["渠道库存消化节奏"],
+        },
+    }
+    decision.report_payload = rep
+
+    # 放入 9 根观察期 K 线触发压缩，并挂载四维后续证据包
+    mem_row.advice_result = {**mem_row.advice_result, "outcome": "MISSED_OPPORTUNITY"}
+    mem_row.evidence_snapshot = {
+        "observation_bars": [
+            {
+                "stock_code": "600519",
+                "trade_date": f"2026-04-{10 + i:02d}",
+                "open_price": 1680 + i,
+                "high_price": 1700 + i * 2,
+                "low_price": 1670 + i,
+                "close_price": 1690 + i,
+            }
+            for i in range(9)
+        ],
+        "subsequent_pack": SubsequentEvidencePack(
+            window_start=date(2026, 4, 18),
+            window_end=date(2026, 4, 24),
+            market_summary="标的涨跌 +14.2%，沪深300 +1.1%",
+            fund_flow_summary="5日主力净流入 +12000 万元",
+            notices=[{"date": "2026-04-22", "category": "财报", "title": "一季报净利同比+18%"}],
+            web_facts=[],
+            unavailable_dimensions=["观察期联网突发事件未采集"],
+        ).model_dump(mode="json"),
+    }
+
+    catalog = build_evidence_catalog(
+        mem_row, decision, research, now=datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    )
+    orig_sources = {it.source for it in catalog.get_by_category("ORIGINAL")}
+    subs_sources = {it.source for it in catalog.get_by_category("SUBSEQUENT")}
+    assert {"REVIEW_CONDITIONS", "INVALIDATION_TRIGGERS"} <= orig_sources
+    assert {"OBSERVATION_BAR_SUMMARY", "SUBSEQUENT_MARKET", "SUBSEQUENT_FUND_FLOW", "SUBSEQUENT_NOTICES"} <= subs_sources
+    assert "OBSERVATION_BAR" not in subs_sources
+    assert catalog.missing_dimensions == ["观察期联网突发事件未采集"]
+
+    rendered = catalog.format_for_prompt()
+    assert "<MISSING_DIMENSIONS>" in rendered
+    assert "一季度扣非增速低于5%" in rendered
+
+    analysis = StructuredReflectionAnalysis(
+        judgment_reviews=[
+            JudgmentReviewItem(
+                statement="一季度扣非增速低于5%（证伪条件未触发）",
+                verdict=JudgmentVerdict.UNVERIFIABLE,
+                original_evidence_ids=["ORIG_04"],
+                subsequent_evidence_ids=[],
+                reasoning="缺失部分维度信息，保守记为不可验证",
+            )
+        ],
+        outcome_evaluation=OutcomeEvaluation(outcome_type="MISSED_OPPORTUNITY", narrative="观望踏空"),
+        process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.FLAWED, narrative="低估业绩催化", evidence_ids=["ORIG_04", "SUBS_06"]),
+    )
+    validate_reflection_analysis(analysis, catalog)

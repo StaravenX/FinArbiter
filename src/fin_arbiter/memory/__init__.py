@@ -1,7 +1,9 @@
 """单表观察结算与防未来函数反思记忆模块。"""
 
 from fin_arbiter.memory.batch import settle_due_memories
+from fin_arbiter.memory.evidence import collect_subsequent_evidence
 from fin_arbiter.memory.generation import (
+    REFLECTION_SYSTEM_PROMPT,
     EvidenceCatalog,
     EvidenceItem,
     EvidenceValidationError,
@@ -32,6 +34,7 @@ from fin_arbiter.memory.schema import (
     SettlementCreateRequest,
     SettlementTrigger,
     StructuredReflectionAnalysis,
+    SubsequentEvidencePack,
 )
 from fin_arbiter.memory.service import (
     InvalidMemoryOperationError,
@@ -58,6 +61,7 @@ from fin_arbiter.memory.settlement import (
 
 __all__ = [
     "HORIZON_OBSERVATION_DAYS",
+    "REFLECTION_SYSTEM_PROMPT",
     "ActualExecutionResult",
     "ActualExecutionStatus",
     "AdviceEvaluationResult",
@@ -86,8 +90,10 @@ __all__ = [
     "SettlementCreateRequest",
     "SettlementTrigger",
     "StructuredReflectionAnalysis",
+    "SubsequentEvidencePack",
     "build_evidence_catalog",
     "build_fact_reflection_summary",
+    "collect_subsequent_evidence",
     "create_memory_observation",
     "detect_early_settlement",
     "ensure_observations_for_decisions",
