@@ -82,6 +82,7 @@ def format_facts_summary(
     news: NewsInterpretation | dict[str, Any] | str,
     holding_context: StockHoldingContext | None = None,
     supplementary_facts: str | None = None,
+    memory_evidence: str | None = None,
 ) -> str:
     """整合四大分析师客观研报底稿与持仓上下文。"""
 
@@ -137,7 +138,12 @@ def format_facts_summary(
         if supplementary_facts and supplementary_facts.strip()
         else ""
     )
-    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}{sup_text}".strip()
+    mem_text = (
+        f"\n\n=== 历史复盘经验与全局准则参考（不可覆盖当期硬数据与程序风控）===\n{memory_evidence.strip()}"
+        if memory_evidence and memory_evidence.strip()
+        else ""
+    )
+    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}{sup_text}{mem_text}".strip()
 
 
 class BullResearcher:
@@ -309,6 +315,7 @@ class DebateArena:
         bundle: AnalystReportsBundle | None = None,
         holding_context: StockHoldingContext | None = None,
         supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
     ) -> FullDebateRecord:
         """执行两轮标准多空分析流水线，并生成结构化备忘录。"""
         if bundle is not None:
@@ -327,6 +334,7 @@ class DebateArena:
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_context,
             supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
         )
 
         # 第一轮分析：多头立论与空头质询

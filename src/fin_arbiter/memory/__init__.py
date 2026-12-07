@@ -43,6 +43,7 @@ from fin_arbiter.memory.schema import (
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryStatus,
+    MemoryUpdateRequest,
     PlaybookApproveRequest,
     PlaybookCreateRequest,
     PlaybookDistillRequest,
@@ -66,6 +67,7 @@ from fin_arbiter.memory.service import (
     MemoryNotFoundError,
     MemoryServiceError,
     create_memory_observation,
+    delete_memory,
     ensure_observations_for_decisions,
     fetch_memory_evidence_for_judge,
     generate_memory_reflection,
@@ -75,6 +77,7 @@ from fin_arbiter.memory.service import (
     memory_context_scope,
     search_memories,
     settle_memory,
+    update_memory_reflection,
 )
 from fin_arbiter.memory.settlement import (
     HORIZON_OBSERVATION_DAYS,
@@ -110,6 +113,7 @@ __all__ = [
     "MemorySearchResponse",
     "MemoryServiceError",
     "MemoryStatus",
+    "MemoryUpdateRequest",
     "PlaybookApproveRequest",
     "PlaybookCreateRequest",
     "PlaybookDistillRequest",
@@ -133,6 +137,7 @@ __all__ = [
     "collect_subsequent_evidence",
     "create_memory_observation",
     "create_playbook_rule",
+    "delete_memory",
     "delete_playbook_rule",
     "detect_early_settlement",
     "distill_playbook",
@@ -155,6 +160,7 @@ __all__ = [
     "select_distillable_memories",
     "settle_due_memories",
     "settle_memory",
+    "update_memory_reflection",
     "update_playbook_rule",
     "validate_reflection_analysis",
 ]

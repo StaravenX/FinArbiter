@@ -2,14 +2,16 @@
 
 import asyncio
 import logging
+from asyncio import Semaphore
 from collections.abc import Callable, Coroutine
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from fin_arbiter.agent.schema import ScreenerFailureResult
+from fin_arbiter.core.database import get_db_session
 from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.records.context import (
@@ -18,6 +20,7 @@ from fin_arbiter.records.context import (
 )
 from fin_arbiter.research.analysts.schema import AnalystDimension, AnalystReportsBundle
 from fin_arbiter.research.analysts.team import AnalystTeam
+from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.data.web_search import (
     WebSearchResult,
     WebSearchUnavailableError,
@@ -184,6 +187,31 @@ class _PythonAnalysisArguments(_ToolArguments):
     )
 
 
+class _SearchMemoriesArguments(_ToolArguments):
+    query: str | None = Field(
+        default=None,
+        description="自然语言检索关键词'",
+    )
+    stock_code: str | None = Field(
+        default=None,
+        description="可选 6 位 A 股标的代码，如 '600519'",
+    )
+    industry: str | None = Field(
+        default=None,
+        description="可选行业名称，用于跨标的同行业案例召回",
+    )
+    strategy: str | None = Field(
+        default=None,
+        description="可选策略名称",
+    )
+    limit: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="最大返回条数，默认 5",
+    )
+
+
 _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
     (
         "resolve_stock_code",
@@ -237,6 +265,14 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
             "严禁用于常规历史回测或联网抓取。"
         ),
     ),
+    (
+        "search_historical_memories",
+        _SearchMemoriesArguments,
+        (
+            "按严格 Point-in-Time 截止时间检索历史裁决观察结算案例、可追溯复盘教训与全局交易准则 Playbook。"
+            "支持标的代码、行业、策略与自然语言混合语义召回，用于复盘历史教训或以史为鉴对比当前场景。"
+        ),
+    ),
 )
 
 
@@ -262,7 +298,7 @@ class DispatchToolExecutor:
         self.web_search_handler = web_search_handler or run_web_fact_search
         self.python_analysis_handler = python_analysis_handler or run_python_analysis
         self._default_arbiter: FinArbiter | None = None
-        self._arbitrate_semaphore = asyncio.Semaphore(max(1, max_arbitrate_concurrency))
+        self._arbitrate_semaphore = Semaphore(max(1, max_arbitrate_concurrency))
 
     async def resolve_stock_code(self, **kwargs: Any) -> tuple[str, Any]:
         """按股票名称或代码片段查询对应的 6 位 A 股代码。"""
@@ -510,6 +546,90 @@ class DispatchToolExecutor:
             return f"【沙箱计算失败】{exc}", None
 
         return format_python_analysis_summary(res), res
+
+    async def search_historical_memories(self, **kwargs: Any) -> tuple[str, Any]:
+        """按严格 Point-in-Time 约束执行混合语义历史记忆与全局 Playbook 检索。"""
+        args = _SearchMemoriesArguments.model_validate(kwargs)
+        norm_code: str | None = None
+        if args.stock_code and args.stock_code.strip():
+            try:
+                norm_code = normalize_stock_code(args.stock_code.strip())
+            except ValueError as exc:
+                return f"【历史记忆检索参数错误】{exc}", None
+
+        q_text = args.query.strip() if args.query and args.query.strip() else None
+        industry = args.industry.strip() if args.industry and args.industry.strip() else None
+        strategy = args.strategy.strip() if args.strategy and args.strategy.strip() else None
+
+        from fin_arbiter.memory.playbook import render_active_playbook_prompt
+        from fin_arbiter.memory.schema import MemorySearchQuery
+        from fin_arbiter.memory.service import get_current_memory_context, search_memories
+
+        mem_ctx = get_current_memory_context()
+        as_of = mem_ctx.as_of if mem_ctx is not None else datetime.now(UTC)
+        factory = mem_ctx.session_factory if mem_ctx is not None else None
+
+        def _query_sync() -> tuple[str, Any]:
+            gen = factory() if factory is not None else get_db_session()
+            s = next(gen)
+            try:
+                playbook_text, rule_ids = render_active_playbook_prompt(s, as_of=as_of)
+                search_res = search_memories(
+                    s,
+                    MemorySearchQuery(
+                        query_text=q_text,
+                        stock_code=norm_code,
+                        industry=industry,
+                        strategy=strategy,
+                        as_of=as_of,
+                        limit=args.limit,
+                        offset=0,
+                    ),
+                )
+                sections: list[str] = []
+                if playbook_text:
+                    sections.append(playbook_text)
+                if search_res.items:
+                    case_lines = [f"【命中历史反思案例（共 {len(search_res.items)} / {search_res.total} 条，截止 {as_of.date().isoformat()}）】:"]
+                    for item in search_res.items:
+                        mem = item.memory
+                        score_tag = f" | 相关性:{item.score:.2f}" if item.score is not None else ""
+                        reason_tag = f" | 匹配:{'、'.join(item.match_reasons)}" if item.match_reasons else ""
+                        case_lines.append(
+                            f"- [{mem.stock_code} | {mem.industry}/{mem.strategy} | 评级:{mem.rating}{score_tag}{reason_tag}] {mem.summary or ''}"
+                        )
+                        if mem.structured_analysis and mem.structured_analysis.reusable_lessons:
+                            top_lessons = "；".join(
+                                le.lesson for le in mem.structured_analysis.reusable_lessons[:2]
+                            )
+                            case_lines.append(f"  核心反思: {top_lessons}")
+                    sections.append("\n".join(case_lines))
+                if not sections:
+                    return "未检索到符合条件的点时历史反思记忆或生效中的 Playbook 准则。", {
+                        "as_of": as_of.isoformat(),
+                        "playbook_rule_ids": [],
+                        "items": [],
+                    }
+                artifact = {
+                    "as_of": as_of.isoformat(),
+                    "playbook_rule_ids": rule_ids,
+                    "total": search_res.total,
+                    "items": [it.model_dump(mode="json") for it in search_res.items],
+                }
+                return "\n\n".join(sections), artifact
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+
+        try:
+            return await asyncio.to_thread(_query_sync)
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
+        except Exception as exc:
+            logger.warning("历史记忆检索不可用: %s", exc)
+            return f"【历史记忆检索不可用】{exc}", None
 
     async def _safe_tool_call(
         self,

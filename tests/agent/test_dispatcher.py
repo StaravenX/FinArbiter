@@ -245,6 +245,7 @@ async def test_create_tools_returns_native_tools():
         "arbitrate_stock",
         "web_search",
         "run_python_analysis",
+        "search_historical_memories",
     ]
     assert all(t.response_format == "content_and_artifact" for t in tools)
 

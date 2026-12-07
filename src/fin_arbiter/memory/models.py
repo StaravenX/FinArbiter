@@ -6,6 +6,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     CheckConstraint,
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from fin_arbiter.core.database import Base
 
 _JSONVariant = JSON().with_variant(JSONB, "postgresql")
+_VectorVariant = JSON().with_variant(Vector(), "postgresql")
 
 
 class AgentMemory(Base):
@@ -42,6 +44,7 @@ class AgentMemory(Base):
         ),
         Index("ix_agent_memories_status_available", "status", "available_at"),
         Index("ix_agent_memories_lookup", "stock_code", "industry", "strategy"),
+        Index("ix_agent_memories_embedding_model", "embedding_model"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -88,6 +91,8 @@ class AgentMemory(Base):
     evidence_limitations: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
     evidence_snapshot: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
     model_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(_VectorVariant, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

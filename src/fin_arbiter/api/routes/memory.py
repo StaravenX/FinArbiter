@@ -33,6 +33,7 @@ from fin_arbiter.memory.schema import (
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryStatus,
+    MemoryUpdateRequest,
     PlaybookApproveRequest,
     PlaybookCreateRequest,
     PlaybookDistillRequest,
@@ -49,11 +50,13 @@ from fin_arbiter.memory.service import (
     InvalidMemoryOperationError,
     MemoryNotFoundError,
     create_memory_observation,
+    delete_memory,
     generate_memory_reflection,
     get_memory,
     list_memories,
     search_memories,
     settle_memory,
+    update_memory_reflection,
 )
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
@@ -105,6 +108,7 @@ def list_memories_endpoint(
 @router.get("/search", response_model=ApiResponse[MemorySearchResponse])
 def search_memories_endpoint(
     session: Annotated[Session, Depends(get_portfolio_db)],
+    q: Annotated[str | None, Query(description="自然语言语义检索关键词")] = None,
     stock_code: Annotated[str | None, Query(description="标的代码过滤")] = None,
     industry: Annotated[str | None, Query(description="行业过滤")] = None,
     strategy: Annotated[str | None, Query(description="策略过滤")] = None,
@@ -112,7 +116,7 @@ def search_memories_endpoint(
     limit: Annotated[int, Query(ge=1, le=20, description="返回条数")] = 5,
     offset: Annotated[int, Query(ge=0, description="分页偏移")] = 0,
 ) -> ApiResponse[MemorySearchResponse]:
-    """按 Point-in-Time 可用时刻检索历史结算与反思经验。"""
+    """按 Point-in-Time 可用时刻检索历史结算与反思经验（支持混合语义 RAG）。"""
     norm_code = None
     if stock_code:
         try:
@@ -124,6 +128,7 @@ def search_memories_endpoint(
             ) from exc
 
     query = MemorySearchQuery(
+        query_text=q,
         stock_code=norm_code,
         industry=industry,
         strategy=strategy,
@@ -189,6 +194,29 @@ def reflect_memory_endpoint(
     """对已结算记忆生成结构化可追溯模型复盘。"""
     with _map_memory_errors(), session.begin():
         data = generate_memory_reflection(session, memory_id, request)
+    return ApiResponse(data=data)
+
+
+@router.patch("/{memory_id}", response_model=ApiResponse[AgentMemoryResponse])
+def update_memory_endpoint(
+    memory_id: uuid.UUID,
+    request: MemoryUpdateRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[AgentMemoryResponse]:
+    """人工纠偏情景记忆的反思解读字段（不改客观结算事实与 PIT 字段）。"""
+    with _map_memory_errors(), session.begin():
+        data = update_memory_reflection(session, memory_id, request)
+    return ApiResponse(data=data)
+
+
+@router.delete("/{memory_id}", response_model=ApiResponse[AgentMemoryResponse])
+def delete_memory_endpoint(
+    memory_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[AgentMemoryResponse]:
+    """人工物理删除失真或噪音情景记忆。"""
+    with _map_memory_errors(), session.begin():
+        data = delete_memory(session, memory_id)
     return ApiResponse(data=data)
 
 

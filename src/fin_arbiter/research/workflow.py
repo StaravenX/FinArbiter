@@ -110,6 +110,33 @@ class FinArbiter:
             context.unrealized_pnl_pct = round((current_price / context.cost_price - 1) * 100, 2)
 
     @staticmethod
+    def _build_memory_query_context(bundle: AnalystReportsBundle) -> tuple[str | None, str | None]:
+        """从分析师底稿提炼用于检索相似历史案例的行业标签与紧凑查询文本。"""
+        industry: str | None = None
+        for fact in (bundle.fundamental_fact, bundle.technical_fact):
+            raw_ind = getattr(fact, "industry", None) if fact is not None else None
+            if isinstance(raw_ind, str) and raw_ind.strip() and raw_ind.strip() != "UNKNOWN":
+                industry = raw_ind.strip()
+                break
+
+        snippets: list[str] = []
+        if bundle.technical_report is not None:
+            for item in (bundle.technical_report.trend_state, bundle.technical_report.summary):
+                if item and item.strip():
+                    snippets.append(item.strip())
+        if bundle.fundamental_report is not None and bundle.fundamental_report.summary:
+            snippets.append(bundle.fundamental_report.summary.strip())
+        if bundle.sentiment_report is not None and bundle.sentiment_report.main_force_intent:
+            snippets.append(bundle.sentiment_report.main_force_intent.strip())
+        if bundle.news_report is not None and bundle.news_report.summary:
+            snippets.append(bundle.news_report.summary.strip())
+
+        combined = " ".join(snippets).strip()
+        if len(combined) > 200:
+            combined = combined[:200]
+        return industry, combined or None
+
+    @staticmethod
     def _evaluate_execution_check(
         decision: FinalArbitrationDecision,
         holding_ctx: StockHoldingContext,
@@ -147,8 +174,22 @@ class FinArbiter:
             check_execution_active()
             t1 = time.perf_counter()
             loop = asyncio.get_running_loop()
+            industry, query_text = self._build_memory_query_context(state["bundle"])
+            evidence_text, mem_prov = await loop.run_in_executor(
+                None,
+                copy_context().run,
+                lambda: fetch_memory_evidence_for_judge(
+                    state["stock_code"],
+                    industry=industry,
+                    query_text=query_text,
+                ),
+            )
             sup_facts = state.get("supplementary_facts")
-            extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
+            extra_kwargs: dict[str, Any] = {}
+            if sup_facts:
+                extra_kwargs["supplementary_facts"] = sup_facts
+            if evidence_text:
+                extra_kwargs["memory_evidence"] = evidence_text
             debate_record: FullDebateRecord = await loop.run_in_executor(
                 None,
                 copy_context().run,
@@ -163,6 +204,8 @@ class FinArbiter:
             stage_elapsed["debate"] = round(time.perf_counter() - t1, 2)
             return {
                 "debate_record": debate_record,
+                "evidence_text": evidence_text,
+                "memory_provenance": mem_prov.model_dump(mode="json"),
                 "stage_elapsed": stage_elapsed,
             }
 
@@ -170,12 +213,21 @@ class FinArbiter:
             check_execution_active()
             t2 = time.perf_counter()
             loop = asyncio.get_running_loop()
-            evidence_text, mem_prov = await loop.run_in_executor(
-                None,
-                copy_context().run,
-                fetch_memory_evidence_for_judge,
-                state["stock_code"],
-            )
+            if "memory_provenance" in state:
+                evidence_text = state.get("evidence_text")
+                mem_prov_dict = state["memory_provenance"]
+            else:
+                industry, query_text = self._build_memory_query_context(state["bundle"])
+                evidence_text, mem_prov = await loop.run_in_executor(
+                    None,
+                    copy_context().run,
+                    lambda: fetch_memory_evidence_for_judge(
+                        state["stock_code"],
+                        industry=industry,
+                        query_text=query_text,
+                    ),
+                )
+                mem_prov_dict = mem_prov.model_dump(mode="json")
             sup_facts = state.get("supplementary_facts")
             extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
             decision: FinalArbitrationDecision = await loop.run_in_executor(
@@ -195,7 +247,7 @@ class FinArbiter:
             stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
             return {
                 "evidence_text": evidence_text,
-                "memory_provenance": mem_prov.model_dump(mode="json"),
+                "memory_provenance": mem_prov_dict,
                 "decision": decision,
                 "stage_elapsed": stage_elapsed,
             }

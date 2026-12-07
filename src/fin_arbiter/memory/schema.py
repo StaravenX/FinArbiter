@@ -269,12 +269,21 @@ class ReflectionGenerateRequest(BaseMemorySchema):
 class MemorySearchQuery(BaseMemorySchema):
     """点时反思经验检索参数。"""
 
+    query_text: str | None = Field(default=None, max_length=500)
     stock_code: str | None = None
     industry: str | None = None
     strategy: str | None = None
     as_of: AwareDatetime | None = None
     limit: int = Field(default=5, ge=1, le=20)
     offset: int = Field(default=0, ge=0)
+
+
+class MemoryUpdateRequest(BaseMemorySchema):
+    """人工纠偏情景记忆反思解读字段请求（严禁修改客观结算与 PIT 字段）。"""
+
+    summary: str | None = None
+    reusable_lessons: list[ReusableLessonItem] | None = None
+    evidence_limitations: list[str] | None = None
 
 
 class AgentMemoryResponse(BaseMemorySchema):
@@ -317,6 +326,7 @@ class MemorySearchItem(BaseMemorySchema):
 
     memory: AgentMemoryResponse
     match_reasons: list[str]
+    score: float | None = None
 
 
 class MemorySearchResponse(BaseMemorySchema):
@@ -333,6 +343,7 @@ class MemoryProvenanceRecord(BaseMemorySchema):
     use_memory: bool
     as_of: datetime | None = None
     hit_memory_ids: list[str] = Field(default_factory=list)
+    playbook_rule_ids: list[str] = Field(default_factory=list)
     injected_text_snapshot: str | None = None
     status: str = "DISABLED"
     error_reason: str | None = None

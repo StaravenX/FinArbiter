@@ -1,0 +1,575 @@
+"""混合语义 RAG、情景记忆人工管理、工具检索及辩论终审注入集成测试。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import Session
+
+from fin_arbiter.agent.tools import DispatchToolExecutor
+from fin_arbiter.backtest.models import BacktestRun
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.memory.models import AgentMemory
+from fin_arbiter.memory.playbook import create_playbook_rule, list_playbook_rules
+from fin_arbiter.memory.retrieval import (
+    _build_vector_recall_stmt,
+    _pit_conditions,
+    _recall_by_bm25,
+    refresh_memory_embedding,
+)
+from fin_arbiter.memory.schema import (
+    MemoryCreateRequest,
+    MemorySearchQuery,
+    MemoryUpdateRequest,
+    PlaybookCreateRequest,
+    PlaybookStatus,
+    ReflectionGenerateRequest,
+    SettlementCreateRequest,
+    SubsequentEvidencePack,
+)
+from fin_arbiter.memory.service import (
+    MemoryContext,
+    create_memory_observation,
+    generate_memory_reflection,
+    memory_context_scope,
+    search_memories,
+    settle_memory,
+    update_memory_reflection,
+)
+from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+from fin_arbiter.research.judgement.schema import FinalArbitrationDecision, RatingAction
+from fin_arbiter.research.workflow import FinArbiter
+from tests.agent.conftest import BindableFakeChatModel
+from tests.archives.test_archives import _sample_report
+from tests.memory.test_generation_and_retrieval import _seed_settled_case, _valid_analysis
+from tests.memory.test_playbook import _seed_analyzed_memory
+
+
+def test_hybrid_rag_embedding_lexical_fallback_and_pit_guard(db_session: Session):
+    """验证 jieba+BM25、持久化向量、RRF 融合、模型隔离及严格 PIT 防穿越。"""
+    m_baijiu = _seed_analyzed_memory(
+        db_session,
+        stock_code="600519",
+        industry="白酒",
+        strategy="低吸回踩",
+        lesson="白酒龙头缩量回踩60日均线企稳再介入",
+        avail_offset_hours=0,
+    )
+    t_as_of = datetime(2026, 4, 24, 15, 0, tzinfo=UTC)
+
+    # 1. 单文档极小语料库下，BM25 不应因原生 IDF 归零而漏召回
+    single_hits = _recall_by_bm25([m_baijiu], "回踩60日均线")
+    assert len(single_hits) == 1 and single_hits[0][0].id == m_baijiu.id and single_hits[0][1] > 0
+
+    m_semi = _seed_analyzed_memory(
+        db_session,
+        stock_code="688981",
+        industry="半导体",
+        strategy="突破追涨",
+        lesson="半导体板块高位放量滞涨切忌盲目追高",
+        avail_offset_hours=1,
+    )
+    # 未来记忆：available_at 在查询时刻 as_of 之后，绝不可被召回
+    m_future = _seed_analyzed_memory(
+        db_session,
+        stock_code="000858",
+        industry="白酒",
+        strategy="低吸回踩",
+        lesson="未来时点白酒经验",
+        avail_offset_hours=72,
+    )
+
+    # 2. 无 Embedding 配置时自动走 BM25 + 元数据两路 RRF
+    res_bm25 = search_memories(
+        db_session,
+        MemorySearchQuery(
+            query_text="芯片出现高位放量滞涨风险",
+            stock_code="300750",
+            industry="半导体",
+            as_of=t_as_of,
+            limit=5,
+        ),
+    )
+    hit_ids = [it.memory.id for it in res_bm25.items]
+    assert m_semi.id in hit_ids
+    assert m_future.id not in hit_ids
+    assert res_bm25.items[0].memory.id == m_semi.id
+    assert res_bm25.items[0].score is not None and res_bm25.items[0].score > 0
+    assert any("同行业匹配" in r for r in res_bm25.items[0].match_reasons)
+    assert any("BM25召回" in r for r in res_bm25.items[0].match_reasons)
+
+    # 3. 写时持久化向量：向量落库后，检索时仅编码 1 次 query（不再重算文档）
+    call_counts = {"embed": 0}
+
+    def fake_embedder(texts: list[str]) -> list[list[float]]:
+        call_counts["embed"] += 1
+        vecs: list[list[float]] = []
+        for t in texts:
+            if "消费防御" in t or "600519" in t:
+                vecs.append([1.0, 0.0])
+            elif "688981" in t:
+                vecs.append([0.0, 1.0])
+            else:
+                vecs.append([0.1, 0.1])
+        return vecs
+
+    for mem in (m_baijiu, m_semi, m_future):
+        assert refresh_memory_embedding(mem, embedder=fake_embedder) is True
+    db_session.flush()
+    assert m_baijiu.embedding == [1.0, 0.0]
+    assert m_baijiu.embedding_model == "custom"
+
+    # 若混入其他模型产出的向量，检索时绝不跨空间混算
+    m_semi.embedding_model = "other-embedding-model"
+    db_session.flush()
+
+    call_counts["embed"] = 0
+    res_vec = search_memories(
+        db_session,
+        MemorySearchQuery(query_text="消费防御型标的配置参考", as_of=t_as_of, limit=5),
+        embedder=fake_embedder,
+    )
+    assert call_counts["embed"] == 1
+    assert [it.memory.id for it in res_vec.items] == [m_baijiu.id]
+    assert any("pgvector向量召回" in r for r in res_vec.items[0].match_reasons)
+
+    # 4. 三路 RRF 融合排序：同时命中向量+BM25+元数据的 m_baijiu 应高于仅单路命中的 m_semi
+    refresh_memory_embedding(m_semi, embedder=fake_embedder)
+    m_semi.embedding = [0.6, 0.8]
+    db_session.flush()
+    res_rrf = search_memories(
+        db_session,
+        MemorySearchQuery(
+            query_text="消费防御 缩量回踩60日均线",
+            industry="白酒",
+            as_of=t_as_of,
+            limit=5,
+        ),
+        embedder=fake_embedder,
+    )
+    assert len(res_rrf.items) == 2
+    assert res_rrf.items[0].memory.id == m_baijiu.id
+    assert res_rrf.items[0].score > res_rrf.items[1].score
+    assert any("pgvector向量召回" in r for r in res_rrf.items[0].match_reasons)
+    assert any("BM25召回" in r for r in res_rrf.items[0].match_reasons)
+
+
+def test_pgvector_native_sql_compilation_and_write_time_embedding(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 PostgreSQL pgvector 原生 <=> SQL 编译结果及写入链路自动持久化向量。"""
+    t_as_of = datetime(2026, 4, 25, 0, 0, tzinfo=UTC)
+    stmt = _build_vector_recall_stmt(_pit_conditions(t_as_of), [0.1, 0.2, 0.3], "text-embedding-3-small", 10)
+    compiled_sql = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "<=>" in compiled_sql
+    assert "agent_memories.embedding IS NOT NULL" in compiled_sql
+    assert "agent_memories.embedding_model" in compiled_sql
+    assert "agent_memories.available_at <=" in compiled_sql
+    assert "agent_memories.settled_at <=" in compiled_sql
+    assert "agent_memories.due_at <=" in compiled_sql
+
+    # 配置 Embedding 模型并 mock OpenAIEmbeddings，验证 settle -> reflect -> update 三阶段写时自动向量化
+    monkeypatch.setattr(settings, "embedding_model", "mock-embed-v1")
+    monkeypatch.setattr(settings, "embedding_api_key", "mock-key")
+
+    class _FakeOpenAIEmbeddings:
+        def __init__(self, **_kwargs):
+            pass
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[round(len(t) / 100.0, 4), 1.0] for t in texts]
+
+    monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", _FakeOpenAIEmbeddings)
+    monkeypatch.setattr(
+        "fin_arbiter.memory.service.collect_subsequent_evidence",
+        lambda mem, _dec, _comp, **_kw: SubsequentEvidencePack(
+            window_start=mem.start_date, window_end=mem.due_date
+        ),
+    )
+
+    mem_row, _, _ = _seed_settled_case(db_session)
+    assert mem_row.embedding_model == "mock-embed-v1"
+    vec_settled = list(mem_row.embedding or [])
+    assert len(vec_settled) == 2
+
+    from unittest.mock import MagicMock
+
+    reflect_llm = MagicMock()
+    reflect_llm.with_structured_output.return_value.invoke.return_value = _valid_analysis("PROFIT")
+    generate_memory_reflection(
+        db_session,
+        mem_row.id,
+        ReflectionGenerateRequest(auto_distill=False),
+        model=reflect_llm,
+        now=datetime(2026, 4, 25, 10, 0, tzinfo=UTC),
+    )
+    vec_analyzed = list(mem_row.embedding or [])
+    assert len(vec_analyzed) == 2 and vec_analyzed != vec_settled
+
+    update_memory_reflection(
+        db_session,
+        mem_row.id,
+        MemoryUpdateRequest(summary="人工补充后的超长精修复盘摘要文本用于触发向量变更"),
+    )
+    vec_updated = list(mem_row.embedding or [])
+    assert len(vec_updated) == 2 and vec_updated != vec_analyzed
+
+
+def test_memory_patch_delete_and_http_hybrid_search(
+    portfolio_client: TestClient,
+    sqlite_session_factory,
+):
+    """验证 /memories/{id} 人工纠偏、FACT_ONLY 拦截、物理删除及 ?q= 混合检索接口。"""
+    with sqlite_session_factory() as s, s.begin():
+        fact_mem, _, _ = _seed_settled_case(s)
+        analyzed_mem = _seed_analyzed_memory(
+            s,
+            stock_code="300750",
+            industry="新能源",
+            strategy="趋势突破",
+            lesson="锂电板块放量突破颈线须配合成交持续放大",
+        )
+        fact_id = fact_mem.id
+        analyzed_id = analyzed_mem.id
+        orig_advice = dict(fact_mem.advice_result or {})
+        orig_avail = fact_mem.available_at
+
+    # 1. GET /api/v1/memories/search?q=...
+    search_resp = portfolio_client.get(
+        "/api/v1/memories/search",
+        params={"q": "放量突破颈线", "as_of": "2026-04-26T00:00:00Z"},
+    )
+    assert search_resp.status_code == 200
+    items = search_resp.json()["data"]["items"]
+    assert len(items) == 1
+    assert items[0]["memory"]["id"] == str(analyzed_id)
+    assert items[0]["score"] > 0
+
+    # 2. FACT_ONLY 修改 reusable_lessons 被拒绝 (400)，修改 summary 成功且客观事实零篡改
+    bad_patch = portfolio_client.patch(
+        f"/api/v1/memories/{fact_id}",
+        json={
+            "reusable_lessons": [
+                {
+                    "lesson": "不应写入的教训",
+                    "applicability_conditions": [],
+                    "invalidation_conditions": [],
+                    "confidence": "HIGH",
+                    "evidence_ids": [],
+                }
+            ]
+        },
+    )
+    assert bad_patch.status_code == 400
+
+    ok_patch_fact = portfolio_client.patch(
+        f"/api/v1/memories/{fact_id}",
+        json={"summary": "人工补充复盘注释：消费淡季量能平淡"},
+    )
+    assert ok_patch_fact.status_code == 200
+    with sqlite_session_factory() as s:
+        refreshed = s.get(AgentMemory, fact_id)
+        assert refreshed is not None
+        assert refreshed.summary == "人工补充复盘注释：消费淡季量能平淡"
+        assert refreshed.advice_result == orig_advice
+        assert refreshed.available_at == orig_avail
+
+    # 3. ANALYZED 修改 reusable_lessons 与 evidence_limitations
+    ok_patch_ana = portfolio_client.patch(
+        f"/api/v1/memories/{analyzed_id}",
+        json={
+            "summary": "纠偏后的新能源突破经验",
+            "reusable_lessons": [
+                {
+                    "lesson": "突破后三日不破5日线方可视为有效",
+                    "applicability_conditions": ["新能源"],
+                    "invalidation_conditions": ["板块整体资金净流出"],
+                    "confidence": "HIGH",
+                    "evidence_ids": [],
+                }
+            ],
+            "evidence_limitations": ["人工核验补充提示"],
+        },
+    )
+    assert ok_patch_ana.status_code == 200
+    patched_data = ok_patch_ana.json()["data"]
+    assert patched_data["summary"] == "纠偏后的新能源突破经验"
+    assert patched_data["structured_analysis"]["reusable_lessons"][0]["lesson"] == "突破后三日不破5日线方可视为有效"
+
+    # 4. 物理删除后不再可查
+    del_resp = portfolio_client.delete(f"/api/v1/memories/{analyzed_id}")
+    assert del_resp.status_code == 200
+    after_del = portfolio_client.get(
+        "/api/v1/memories/search",
+        params={"q": "突破后三日不破5日线", "as_of": "2026-04-26T00:00:00Z"},
+    )
+    assert after_del.json()["data"]["total"] == 0
+
+
+def test_settlement_auto_updates_playbook_feedback_idempotently(db_session: Session):
+    """验证观察结算按决策 memory_provenance 自动回写 Playbook 正负反馈且幂等不重复累加。"""
+    pb = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="买入须保留 0.8x ATR 止损缓冲并警惕财报前高波",
+            as_of=datetime(2026, 4, 15, 0, 0, tzinfo=UTC),
+        ),
+    )
+
+    def _create_decision_with_pb(rating: str, close_end: float) -> tuple[DecisionArchive, uuid.UUID]:
+        res = ResearchArchive(
+            id=uuid.uuid4(),
+            query=f"评估600519-{rating}",
+            stock_codes=["600519"],
+            started_at=datetime(2026, 4, 17, 15, 50, tzinfo=UTC),
+            completed_at=datetime(2026, 4, 17, 16, 0, tzinfo=UTC),
+            request_payload={"query": "600519"},
+            response_payload={"answer": rating},
+            model_info={},
+        )
+        rep = _sample_report("600519").model_dump(mode="json")
+        rep["execution_check"] = {"status": "PASSED", "reasons": []}
+        rep["memory_provenance"] = {
+            "use_memory": True,
+            "playbook_rule_ids": [pb.rule_id],
+            "hit_memory_ids": [],
+        }
+        rep["decision"].update(
+            {
+                "rating": rating,
+                "holding_horizon": "SHORT_TERM",
+                "current_price": 100.0,
+                "entry_price_low": 98.0,
+                "entry_price_high": 102.0,
+                "stop_loss_price": 90.0 if rating == "BUY" else None,
+                "target_profit_price": 120.0 if rating == "BUY" else None,
+                "recommended_position_pct": 20.0 if rating == "BUY" else 0.0,
+            }
+        )
+        dec = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=res.id,
+            ordinal=0,
+            stock_code="600519",
+            rating=rating,
+            dates={"trade_date": "2026-04-17"},
+            report_payload=rep,
+        )
+        db_session.add_all([res, dec])
+        db_session.flush()
+        mem = create_memory_observation(
+            db_session, MemoryCreateRequest(decision_id=dec.id, observation_days=5)
+        )
+        ret_ratio = str(round((close_end - 100.0) / 100.0, 4))
+        sim = BacktestRun(
+            id=uuid.uuid4(),
+            mode="DECISION_SIMULATION",
+            frozen_input={
+                "request": {
+                    "decision_ids": [str(dec.id)],
+                    "start_date": "2026-04-20",
+                    "end_date": "2026-04-24",
+                    "data_bundle": {
+                        "bars": [
+                            {
+                                "stock_code": "600519",
+                                "trade_date": "2026-04-20",
+                                "open_price": "100",
+                                "close_price": "101",
+                                "high_price": "102",
+                                "low_price": "99",
+                                "close_available_at": "2026-04-20T07:05:00+00:00",
+                            },
+                            {
+                                "stock_code": "600519",
+                                "trade_date": "2026-04-24",
+                                "open_price": "105",
+                                "close_price": str(close_end),
+                                "high_price": str(close_end + 1),
+                                "low_price": "99",
+                                "close_available_at": "2026-04-24T07:05:00+00:00",
+                            },
+                        ]
+                    },
+                }
+            },
+            result_payload={
+                "performance": {
+                    "is_complete": True,
+                    "total_return": ret_ratio,
+                    "max_drawdown": "0.01",
+                    "total_fees": "5",
+                },
+                "daily_equity": [{"total_equity": "10000", "total_market_value": "3000"}],
+                "orders": [],
+            },
+            created_at=datetime(2026, 4, 24, 8, 0, tzinfo=UTC),
+        )
+        db_session.add(sim)
+        db_session.flush()
+        settle_memory(
+            db_session,
+            mem.id,
+            SettlementCreateRequest(
+                backtest_run_id=sim.id,
+                as_of=datetime(2026, 4, 25, 0, 0, tzinfo=UTC),
+            ),
+        )
+        return dec, mem.id
+
+    _, mem_profit_id = _create_decision_with_pb("BUY", 108.0)
+    # 重复结算同条 PROFIT 记忆，helpful_count 应仍保持为 1
+    settle_memory(
+        db_session,
+        mem_profit_id,
+        SettlementCreateRequest(as_of=datetime(2026, 4, 25, 1, 0, tzinfo=UTC)),
+    )
+    rule_after_profit = list_playbook_rules(db_session, status=PlaybookStatus.ACTIVE)[0]
+    assert rule_after_profit.helpful_count == 1
+    assert rule_after_profit.contradicted_count == 0
+
+    # WATCH 踏空大涨 (+15%) 计入负反馈 contradicted_count += 1
+    _create_decision_with_pb("WATCH", 115.0)
+    rule_after_miss = list_playbook_rules(db_session, status=PlaybookStatus.ACTIVE)[0]
+    assert rule_after_miss.helpful_count == 1
+    assert rule_after_miss.contradicted_count == 1
+
+
+@pytest.mark.asyncio
+async def test_search_historical_memories_native_tool(
+    db_session: Session, sqlite_session_factory
+):
+    """验证原生工具 search_historical_memories 按 PIT 召回 Playbook 与历史案例。"""
+    create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="高位缩量滞涨阶段严禁追高",
+            applicable_scope="全市场",
+            as_of=datetime(2026, 4, 20, 0, 0, tzinfo=UTC),
+        ),
+    )
+    visible = _seed_analyzed_memory(
+        db_session,
+        stock_code="600519",
+        industry="白酒",
+        lesson="茅台缩量滞涨后往往先回踩均线",
+        avail_offset_hours=0,
+    )
+    _seed_analyzed_memory(
+        db_session,
+        stock_code="000858",
+        industry="白酒",
+        lesson="未来时间线的白酒复盘，不应提前看到",
+        avail_offset_hours=96,
+    )
+    db_session.commit()
+
+    executor = DispatchToolExecutor()
+    tools = {t.name: t for t in executor.create_tools()}
+    search_tool = tools["search_historical_memories"]
+
+    mem_ctx = MemoryContext(
+        as_of=datetime(2026, 4, 25, 0, 0, tzinfo=UTC),
+        use_memory=True,
+        session_factory=lambda: iter([sqlite_session_factory()]),
+    )
+    with memory_context_scope(mem_ctx):
+        msg = await search_tool.ainvoke(
+            {
+                "name": "search_historical_memories",
+                "args": {"query": "缩量滞涨 回踩", "industry": "白酒", "limit": 3},
+                "id": "call_mem_1",
+                "type": "tool_call",
+            }
+        )
+
+    assert "高位缩量滞涨阶段严禁追高" in msg.content
+    assert "600519" in msg.content
+    assert "未来时间线的白酒复盘" not in msg.content
+    assert msg.artifact["playbook_rule_ids"] == ["PB-001"]
+    assert [it["memory"]["id"] for it in msg.artifact["items"]] == [str(visible.id)]
+
+
+@pytest.mark.asyncio
+async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
+    db_session: Session, sqlite_session_factory
+):
+    """验证 FinArbiter 将同一份 Playbook + RAG 个案同时注入辩论和终审并落入凭据。"""
+    pb = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="连续冲高放量但净流入衰减时优先防范假突破",
+            applicable_scope="全市场",
+            as_of=datetime(2026, 4, 20, 0, 0, tzinfo=UTC),
+        ),
+    )
+    visible_mem = _seed_analyzed_memory(
+        db_session,
+        stock_code="600519",
+        industry="白酒",
+        lesson="前车之鉴：600519突破前高失败回落，须等放量确认",
+        avail_offset_hours=0,
+    )
+    future_mem = _seed_analyzed_memory(
+        db_session,
+        stock_code="600519",
+        industry="白酒",
+        lesson="未来穿越记忆：不得注入",
+        avail_offset_hours=96,
+    )
+    db_session.commit()
+
+    sample = _sample_report("600519")
+    arbiter = FinArbiter(model=BindableFakeChatModel(messages=iter([])))
+    captured: dict[str, object] = {}
+
+    def spy_conduct_debate(**kwargs):
+        captured["debate_memory"] = kwargs.get("memory_evidence")
+        return sample.debate_record
+
+    def spy_judge(**kwargs):
+        captured["judge_memory"] = kwargs.get("memory_evidence")
+        return FinalArbitrationDecision(
+            stock_code="600519",
+            current_price=1680.0,
+            rating=RatingAction.WATCH,
+            recommended_position_pct=0.0,
+            executive_summary="结合 Playbook 与历史案例保持观望",
+            review_conditions=["观察成交量配合"],
+        )
+
+    mem_ctx = MemoryContext(
+        as_of=datetime(2026, 4, 25, 10, 0, tzinfo=UTC),
+        use_memory=True,
+        session_factory=lambda: iter([sqlite_session_factory()]),
+    )
+    with (
+        patch.object(arbiter.analyst_team, "run_async", return_value=sample.bundle),
+        patch.object(arbiter.debate_arena, "conduct_debate", side_effect=spy_conduct_debate),
+        patch.object(arbiter.judge, "judge", side_effect=spy_judge),
+        memory_context_scope(mem_ctx),
+    ):
+        res = await arbiter.arbitrate_async(
+            "600519",
+            holding_context=StockHoldingContext(stock_code="600519", is_holding=False),
+        )
+
+    assert captured["debate_memory"] is not None
+    assert captured["judge_memory"] is not None
+    assert captured["debate_memory"] == captured["judge_memory"]
+    injected = str(captured["debate_memory"])
+    assert pb.rule_text in injected
+    assert str(visible_mem.summary) in injected
+    assert "未来穿越记忆" not in injected
+
+    assert res.memory_provenance is not None
+    assert res.memory_provenance["status"] == "HIT"
+    assert res.memory_provenance["playbook_rule_ids"] == [pb.rule_id]
+    assert res.memory_provenance["hit_memory_ids"] == [str(visible_mem.id)]
+    assert str(future_mem.id) not in res.memory_provenance["hit_memory_ids"]

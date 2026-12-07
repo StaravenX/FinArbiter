@@ -12,7 +12,7 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
-from sqlalchemy import and_, func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from fin_arbiter.backtest.data import serialize_canonical
@@ -26,18 +26,25 @@ from fin_arbiter.memory.generation import (
     build_fact_reflection_summary,
     generate_structured_reflection,
 )
-from fin_arbiter.memory.models import AgentMemory
+from fin_arbiter.memory.models import AgentMemory, AgentPlaybookRule
+from fin_arbiter.memory.retrieval import (
+    EmbedderFn,
+    _search_memories_hybrid,
+    refresh_memory_embedding,
+)
 from fin_arbiter.memory.schema import (
     ActualExecutionResult,
     AdviceEvaluationResult,
+    AdviceOutcome,
     AgentMemoryResponse,
     BatchSettleRequest,
     MemoryCreateRequest,
     MemoryProvenanceRecord,
-    MemorySearchItem,
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryStatus,
+    MemoryUpdateRequest,
+    PlaybookStatus,
     ReflectionGenerateRequest,
     ReflectionType,
     SettlementCreateRequest,
@@ -416,12 +423,23 @@ def settle_memory(
         <= str(b.get("trade_date") or "")[:10]
         <= effective_end_date.isoformat()
     ]
+    prev_snapshot = memory.evidence_snapshot if isinstance(memory.evidence_snapshot, dict) else None
     snapshot_payload: dict[str, Any] = {"observation_bars": snapshot_bars}
     if trigger != SettlementTrigger.MATURITY and overall_status == MemoryStatus.SETTLED:
         snapshot_payload["original_due_date"] = memory.due_date.isoformat()
         snapshot_payload["original_due_at"] = (ensure_utc(memory.due_at) or memory.due_at).isoformat()
         memory.due_date = effective_end_date
         memory.due_at = effective_due_at
+
+    if overall_status == MemoryStatus.SETTLED:
+        _apply_playbook_feedback_for_decision(
+            session=session,
+            decision=decision,
+            outcome=advice_res.outcome,
+            prev_snapshot=prev_snapshot,
+            snapshot_payload=snapshot_payload,
+            now=now,
+        )
 
     memory.status = overall_status.value
     memory.backtest_run_id = request.backtest_run_id
@@ -449,6 +467,7 @@ def settle_memory(
         memory.evidence_limitations = limitations
         memory.structured_analysis = None
         memory.model_name = None
+        refresh_memory_embedding(memory)
 
     session.flush()
     return _to_response(memory)
@@ -528,6 +547,7 @@ def generate_memory_reflection(
     prev_avail = ensure_utc(memory.available_at) or current_time
     memory.available_at = max(prev_avail, current_time)
     memory.updated_at = current_time
+    refresh_memory_embedding(memory)
     session.flush()
     if request.auto_distill:
         from fin_arbiter.memory.playbook import distill_playbook
@@ -544,50 +564,127 @@ def generate_memory_reflection(
     return _to_response(memory)
 
 
-def _match_reasons(m: AgentMemory, query: MemorySearchQuery) -> list[str]:
-    reasons: list[str] = []
-    if query.stock_code and m.stock_code == query.stock_code:
-        reasons.append(f"标的代码匹配({m.stock_code})")
-    if query.industry and m.industry == query.industry and m.industry != "UNKNOWN":
-        reasons.append(f"同行业匹配({m.industry})")
-    if query.strategy and m.strategy == query.strategy and m.strategy != "UNKNOWN":
-        reasons.append(f"同策略匹配({m.strategy})")
-    return reasons or ["历史观察结算事实证据"]
+def _apply_playbook_feedback_for_decision(
+    *,
+    session: Session,
+    decision: DecisionArchive,
+    outcome: AdviceOutcome,
+    prev_snapshot: dict[str, Any] | None,
+    snapshot_payload: dict[str, Any],
+    now: datetime,
+) -> None:
+    """观察结算完成后，按决策携带的 Playbook 凭据自动回写正负反馈计数（幂等防重）。"""
+    if prev_snapshot and prev_snapshot.get("playbook_feedback_applied"):
+        snapshot_payload["playbook_feedback_applied"] = True
+        return
 
+    prov = (decision.report_payload or {}).get("memory_provenance") or {}
+    rule_ids = [str(rid) for rid in (prov.get("playbook_rule_ids") or []) if rid]
+    if not rule_ids:
+        return
 
-def search_memories(session: Session, query: MemorySearchQuery) -> MemorySearchResponse:
-    """严格按 Point-in-Time 可用时刻检索记忆，杜绝未来信息穿越。"""
-    as_of = ensure_utc(query.as_of) or datetime.now(UTC)
-    conditions = [
-        AgentMemory.status == MemoryStatus.SETTLED.value,
-        AgentMemory.available_at.is_not(None),
-        AgentMemory.available_at <= as_of,
-        AgentMemory.settled_at.is_not(None),
-        AgentMemory.settled_at <= as_of,
-        AgentMemory.due_at <= as_of,
-    ]
-    if query.stock_code:
-        conditions.append(AgentMemory.stock_code == query.stock_code)
-    if query.industry:
-        conditions.append(AgentMemory.industry == query.industry)
-    if query.strategy:
-        conditions.append(AgentMemory.strategy == query.strategy)
+    if outcome in (AdviceOutcome.PROFIT, AdviceOutcome.WATCH_OBSERVED):
+        helpful = True
+    elif outcome in (AdviceOutcome.LOSS, AdviceOutcome.MISSED_OPPORTUNITY):
+        helpful = False
+    else:
+        return
 
-    where_clause = and_(*conditions)
-    total = session.execute(select(func.count(AgentMemory.id)).where(where_clause)).scalar() or 0
-    rows = (
+    active_rules = list(
         session.execute(
-            select(AgentMemory)
-            .where(where_clause)
-            .order_by(AgentMemory.available_at.desc(), AgentMemory.id.desc())
-            .offset(query.offset)
-            .limit(query.limit)
+            select(AgentPlaybookRule).where(
+                AgentPlaybookRule.rule_id.in_(rule_ids),
+                AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
+            )
         )
         .scalars()
         .all()
     )
-    items = [MemorySearchItem(memory=_to_response(r), match_reasons=_match_reasons(r, query)) for r in rows]
-    return MemorySearchResponse(items=items, total=total, as_of=as_of)
+    for rule in active_rules:
+        if helpful:
+            rule.helpful_count += 1
+        else:
+            rule.contradicted_count += 1
+        rule.updated_at = now
+    snapshot_payload["playbook_feedback_applied"] = True
+
+
+def update_memory_reflection(
+    session: Session,
+    memory_id: uuid.UUID,
+    request: MemoryUpdateRequest,
+) -> AgentMemoryResponse:
+    """人工纠偏情景记忆反思解读字段。"""
+    memory = session.execute(
+        select(AgentMemory).where(AgentMemory.id == memory_id)
+    ).scalar_one_or_none()
+    if memory is None:
+        raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
+    if memory.status != MemoryStatus.SETTLED.value:
+        raise InvalidMemoryOperationError("仅已结算（SETTLED）记忆允许纠偏反思解读内容")
+
+    if (
+        request.summary is None
+        and request.reusable_lessons is None
+        and request.evidence_limitations is None
+    ):
+        raise InvalidMemoryOperationError("至少需提供一项待修改的反思字段")
+
+    if request.summary is not None:
+        cleaned = request.summary.strip()
+        if not cleaned:
+            raise InvalidMemoryOperationError("反思摘要 summary 不能为空")
+        memory.summary = cleaned
+
+    if request.reusable_lessons is not None:
+        if memory.structured_analysis is None:
+            raise InvalidMemoryOperationError(
+                "FACT_ONLY 记录无结构化复盘，不可直接修改教训列表，请先生成深度复盘或仅修改 summary"
+            )
+        analysis = dict(memory.structured_analysis)
+        analysis["reusable_lessons"] = [
+            item.model_dump(mode="json") for item in request.reusable_lessons
+        ]
+        memory.structured_analysis = analysis
+
+    if request.evidence_limitations is not None:
+        memory.evidence_limitations = list(request.evidence_limitations)
+
+    memory.updated_at = datetime.now(UTC)
+    refresh_memory_embedding(memory)
+    session.flush()
+    return _to_response(memory)
+
+
+def delete_memory(
+    session: Session,
+    memory_id: uuid.UUID,
+) -> AgentMemoryResponse:
+    """人工物理删除失真或噪音情景记忆，并返回删除前快照。"""
+    memory = session.execute(
+        select(AgentMemory).where(AgentMemory.id == memory_id)
+    ).scalar_one_or_none()
+    if memory is None:
+        raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
+    snapshot = _to_response(memory)
+    session.delete(memory)
+    session.flush()
+    return snapshot
+
+
+def search_memories(
+    session: Session,
+    query: MemorySearchQuery,
+    *,
+    embedder: EmbedderFn | None = None,
+) -> MemorySearchResponse:
+    """严格按 Point-in-Time 可用时刻执行精确或混合语义 RAG 记忆检索。"""
+    return _search_memories_hybrid(
+        session,
+        query,
+        to_response=_to_response,
+        embedder=embedder,
+    )
 
 
 class MemoryContext:
@@ -633,8 +730,13 @@ def get_current_memory_context() -> MemoryContext | None:
 def fetch_memory_evidence_for_judge(
     stock_code: str,
     session: Session | None = None,
+    *,
+    industry: str | None = None,
+    strategy: str | None = None,
+    query_text: str | None = None,
+    embedder: EmbedderFn | None = None,
 ) -> tuple[str | None, MemoryProvenanceRecord]:
-    """在评估阶段按点时检索历史反思经验，供大模型综合参考。"""
+    """在辩论与终审阶段按点时检索全局 Playbook 与场景化历史个案经验。"""
     ctx = get_current_memory_context()
     if ctx is None or not ctx.use_memory:
         return None, MemoryProvenanceRecord(use_memory=False, status="DISABLED")
@@ -678,39 +780,59 @@ def fetch_memory_evidence_for_judge(
                     if session is None:
                         s.rollback()
 
+        from fin_arbiter.memory.playbook import render_active_playbook_prompt
+
+        playbook_text, playbook_rule_ids = render_active_playbook_prompt(s, as_of=as_of)
         resp = search_memories(
             s,
-            MemorySearchQuery(stock_code=stock_code, as_of=as_of, limit=ctx.max_memories, offset=0),
+            MemorySearchQuery(
+                query_text=query_text,
+                stock_code=stock_code,
+                industry=industry,
+                strategy=strategy,
+                as_of=as_of,
+                limit=ctx.max_memories,
+                offset=0,
+            ),
+            embedder=embedder,
         )
-        if not resp.items:
+        if not playbook_text and not resp.items:
             return None, MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY")
 
-        blocks: list[str] = []
+        rag_text: str | None = None
         hit_ids: list[str] = []
-        for it in resp.items:
-            m = it.memory
-            hit_ids.append(str(m.id))
-            label = (
-                f"模型可追溯复盘 ({m.model_name or 'LLM'})"
-                if m.reflection_type == ReflectionType.ANALYZED
-                else "客观事实摘要"
-            )
-            lines = [f"- [{label} | 标的: {m.stock_code} | 评级: {m.rating}] {m.summary or ''}"]
-            if m.evidence_limitations:
-                lines.append(f"  局限提示: {'；'.join(m.evidence_limitations)}")
-            blocks.append("\n".join(lines))
+        if resp.items:
+            blocks: list[str] = []
+            for it in resp.items:
+                m = it.memory
+                hit_ids.append(str(m.id))
+                label = (
+                    f"模型可追溯复盘 ({m.model_name or 'LLM'})"
+                    if m.reflection_type == ReflectionType.ANALYZED
+                    else "客观事实摘要"
+                )
+                reason_tag = f" | 召回: {'、'.join(it.match_reasons)}" if it.match_reasons else ""
+                lines = [
+                    f"- [{label} | 标的: {m.stock_code} | 评级: {m.rating}{reason_tag}] {m.summary or ''}"
+                ]
+                if m.evidence_limitations:
+                    lines.append(f"  局限提示: {'；'.join(m.evidence_limitations)}")
+                blocks.append("\n".join(lines))
 
-        text = (
-            "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
-            + "\n\n".join(blocks)
-        )
-        if len(text) > ctx.max_chars:
-            text = text[: ctx.max_chars - 3] + "..."
-        return text, MemoryProvenanceRecord(
+            rag_text = (
+                "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
+                + "\n\n".join(blocks)
+            )
+            if len(rag_text) > ctx.max_chars:
+                rag_text = rag_text[: ctx.max_chars - 3] + "..."
+
+        combined_text = "\n\n".join(part for part in (playbook_text, rag_text) if part)
+        return combined_text, MemoryProvenanceRecord(
             use_memory=True,
             as_of=as_of,
             hit_memory_ids=hit_ids,
-            injected_text_snapshot=text,
+            playbook_rule_ids=playbook_rule_ids,
+            injected_text_snapshot=combined_text,
             status="HIT",
         )
 

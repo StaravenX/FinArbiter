@@ -83,5 +83,10 @@ class Settings:
     playbook_max_active_rules: int = max(1, _env_int("PLAYBOOK_MAX_ACTIVE_RULES", 15))
     playbook_prompt_max_chars: int = max(200, _env_int("PLAYBOOK_PROMPT_MAX_CHARS", 1200))
 
+    # 混合语义反思记忆 RAG 可选 Embedding 配置（留空时自动降级为词法与结构化混合评分）
+    embedding_model: str = os.getenv("EMBEDDING_MODEL_NAME", "")
+    embedding_api_base: str = os.getenv("EMBEDDING_API_BASE", "")
+    embedding_api_key: str = os.getenv("EMBEDDING_API_KEY", "")
+
 
 settings = Settings()

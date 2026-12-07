@@ -1,5 +1,7 @@
 -- 持仓账户、投研档案与交易流水表结构定义
 
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE TABLE IF NOT EXISTS portfolio_accounts (
     id UUID PRIMARY KEY,
     name VARCHAR(128) NOT NULL,
@@ -113,6 +115,8 @@ CREATE TABLE IF NOT EXISTS agent_memories (
     evidence_limitations JSONB NOT NULL DEFAULT '[]'::jsonb,
     evidence_snapshot JSONB,
     model_name VARCHAR(64),
+    embedding vector,
+    embedding_model VARCHAR(64),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT ck_agent_memories_status CHECK (status IN ('PENDING', 'INSUFFICIENT_DATA', 'SETTLED')),
@@ -127,6 +131,8 @@ CREATE INDEX IF NOT EXISTS ix_agent_memories_status_available
     ON agent_memories (status, available_at);
 CREATE INDEX IF NOT EXISTS ix_agent_memories_lookup
     ON agent_memories (stock_code, industry, strategy);
+CREATE INDEX IF NOT EXISTS ix_agent_memories_embedding_model
+    ON agent_memories (embedding_model);
 
 CREATE TABLE IF NOT EXISTS agent_playbooks (
     id UUID PRIMARY KEY,
