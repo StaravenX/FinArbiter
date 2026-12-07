@@ -27,11 +27,13 @@ from fin_arbiter.backtest.schema import (
 from fin_arbiter.backtest.service import create_backtest_run
 from fin_arbiter.memory.generation import build_fact_reflection_summary
 from fin_arbiter.memory.models import AgentMemory
+from fin_arbiter.memory.playbook import distill_playbook
 from fin_arbiter.memory.schema import (
     AgentMemoryResponse,
     BatchSettleRequest,
     BatchSettleResponse,
     MemoryStatus,
+    PlaybookDistillRequest,
     ReflectionGenerateRequest,
     SettlementCreateRequest,
     SettlementTrigger,
@@ -312,6 +314,7 @@ def settle_due_memories(
     benchmark_fetcher: Any = None,
     reflection_model: Any = None,
     evidence_collector: Any = None,
+    distill_model: Any = None,
 ) -> BatchSettleResponse:
     """扫描到期或满足提前结算条件的 PENDING 记忆并执行批量结算。"""
     as_of = ensure_utc(request.as_of) or datetime.now(UTC)
@@ -444,6 +447,7 @@ def settle_due_memories(
                     ReflectionGenerateRequest(
                         model_name=request.reflection_model_name,
                         enable_web_search=request.enable_web_search,
+                        auto_distill=False,
                     ),
                     model=reflection_model,
                     now=as_of,
@@ -453,6 +457,29 @@ def settle_due_memories(
             except Exception as exc:
                 logger.warning("批量自动生成深度复盘失败 (%s): %s", mem_id, exc)
                 reflection_errors[str(mem_id)] = str(exc)
+
+    distilled_rule_ids: list[str] = []
+    should_distill = (
+        request.auto_distill if request.auto_distill is not None else request.auto_reflect
+    )
+    if should_distill:
+        try:
+            distill_res = distill_playbook(
+                session,
+                PlaybookDistillRequest(
+                    auto_approve=request.auto_approve_playbook,
+                    as_of=as_of,
+                    model_name=request.reflection_model_name,
+                ),
+                model=distill_model,
+            )
+            if distill_res.triggered:
+                distilled_rule_ids = [
+                    *(r.rule_id for r in distill_res.activated_rules),
+                    *(r.rule_id for r in distill_res.draft_rules),
+                ]
+        except Exception as exc:
+            logger.warning("批量结算后自动蒸馏 Playbook 失败: %s", exc)
 
     by_id = {mem.id: _to_response(mem) for mem, _ in settled_pairs}
     final_items = [by_id.get(item.id, item) for item in settled_items]
@@ -465,5 +492,6 @@ def settle_due_memories(
         deep_reflection_candidate_ids=kept_ids,
         reflected_memory_ids=reflected_ids,
         reflection_errors=reflection_errors,
+        distilled_playbook_rule_ids=list(dict.fromkeys(distilled_rule_ids)),
         items=final_items,
     )

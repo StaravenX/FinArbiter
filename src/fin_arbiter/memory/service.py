@@ -462,6 +462,7 @@ def generate_memory_reflection(
     model: BaseChatModel | ChatOpenAI | None = None,
     now: datetime | None = None,
     evidence_collector: Callable[..., SubsequentEvidencePack] | None = None,
+    distill_model: BaseChatModel | ChatOpenAI | None = None,
 ) -> AgentMemoryResponse:
     """对已结算记忆采集四维增量事实并调用模型执行可追溯复盘，原地升级为 ANALYZED。"""
     memory = session.execute(
@@ -528,6 +529,18 @@ def generate_memory_reflection(
     memory.available_at = max(prev_avail, current_time)
     memory.updated_at = current_time
     session.flush()
+    if request.auto_distill:
+        from fin_arbiter.memory.playbook import distill_playbook
+        from fin_arbiter.memory.schema import PlaybookDistillRequest
+
+        try:
+            distill_playbook(
+                session,
+                PlaybookDistillRequest(as_of=current_time, model_name=request.model_name),
+                model=distill_model,
+            )
+        except Exception as exc:
+            logger.warning("生成深度复盘后检查自动蒸馏 Playbook 失败 (%s): %s", memory_id, exc)
     return _to_response(memory)
 
 
@@ -652,6 +665,7 @@ def fetch_memory_evidence_for_judge(
                             as_of=as_of,
                             limit=10,
                             auto_reflect=False,
+                            auto_distill=False,
                         ),
                     )
                     if batch_res.settled_count or batch_res.insufficient_data_count:

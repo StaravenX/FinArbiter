@@ -128,6 +128,33 @@ CREATE INDEX IF NOT EXISTS ix_agent_memories_status_available
 CREATE INDEX IF NOT EXISTS ix_agent_memories_lookup
     ON agent_memories (stock_code, industry, strategy);
 
+CREATE TABLE IF NOT EXISTS agent_playbooks (
+    id UUID PRIMARY KEY,
+    rule_id VARCHAR(64) NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    rule_text TEXT NOT NULL,
+    applicable_scope VARCHAR(128) NOT NULL DEFAULT 'ALL',
+    invalidation_conditions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    operation VARCHAR(16) NOT NULL DEFAULT 'ADD',
+    replaces_rule_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    helpful_count INTEGER NOT NULL DEFAULT 0,
+    contradicted_count INTEGER NOT NULL DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+    effective_at TIMESTAMP WITH TIME ZONE,
+    retired_at TIMESTAMP WITH TIME ZONE,
+    approved_by VARCHAR(64),
+    rationale TEXT,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT uq_agent_playbooks_rule_version UNIQUE (rule_id, version),
+    CONSTRAINT ck_agent_playbooks_operation CHECK (operation IN ('ADD', 'MERGE', 'REVISE', 'RETIRE')),
+    CONSTRAINT ck_agent_playbooks_status CHECK (status IN ('DRAFT', 'ACTIVE', 'RETIRED'))
+);
+
+CREATE INDEX IF NOT EXISTS ix_agent_playbooks_status_effective
+    ON agent_playbooks (status, effective_at);
+
 CREATE TABLE IF NOT EXISTS research_tasks (
     id UUID PRIMARY KEY,
     idempotency_key VARCHAR(128) NOT NULL UNIQUE,

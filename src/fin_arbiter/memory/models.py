@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -88,5 +89,42 @@ class AgentMemory(Base):
     evidence_snapshot: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True)
     model_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AgentPlaybookRule(Base):
+    """版本化全局反思准则（Semantic Playbook）实体。"""
+
+    __tablename__ = "agent_playbooks"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "version", name="uq_agent_playbooks_rule_version"),
+        CheckConstraint(
+            "operation IN ('ADD', 'MERGE', 'REVISE', 'RETIRE')",
+            name="ck_agent_playbooks_operation",
+        ),
+        CheckConstraint(
+            "status IN ('DRAFT', 'ACTIVE', 'RETIRED')",
+            name="ck_agent_playbooks_status",
+        ),
+        Index("ix_agent_playbooks_status_effective", "status", "effective_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    rule_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rule_text: Mapped[str] = mapped_column(Text, nullable=False)
+    applicable_scope: Mapped[str] = mapped_column(String(128), nullable=False, default="ALL")
+    invalidation_conditions: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
+    source_memory_ids: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False, default="ADD")
+    replaces_rule_ids: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
+    helpful_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    contradicted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="DRAFT")
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

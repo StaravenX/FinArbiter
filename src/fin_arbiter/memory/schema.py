@@ -99,6 +99,23 @@ class EvidenceStrength(str, enum.Enum):
     LOW = "LOW"
 
 
+class PlaybookStatus(str, enum.Enum):
+    """全局准则生命周期状态。"""
+
+    DRAFT = "DRAFT"
+    ACTIVE = "ACTIVE"
+    RETIRED = "RETIRED"
+
+
+class PlaybookOperation(str, enum.Enum):
+    """Playbook 准则演进动作类型。"""
+
+    ADD = "ADD"
+    MERGE = "MERGE"
+    REVISE = "REVISE"
+    RETIRE = "RETIRE"
+
+
 class BaseMemorySchema(BaseModel):
     """反思记忆模型基类。"""
 
@@ -236,6 +253,8 @@ class BatchSettleRequest(BaseMemorySchema):
     auto_reflect: bool = False
     reflection_model_name: str | None = Field(default=None, max_length=64)
     enable_web_search: bool = False
+    auto_distill: bool | None = None
+    auto_approve_playbook: bool = True
 
 
 class ReflectionGenerateRequest(BaseMemorySchema):
@@ -244,6 +263,7 @@ class ReflectionGenerateRequest(BaseMemorySchema):
     model_name: str | None = Field(default=None, max_length=64)
     collect_evidence: bool = True
     enable_web_search: bool = False
+    auto_distill: bool = True
 
 
 class MemorySearchQuery(BaseMemorySchema):
@@ -329,4 +349,93 @@ class BatchSettleResponse(BaseMemorySchema):
     deep_reflection_candidate_ids: list[uuid.UUID] = Field(default_factory=list)
     reflected_memory_ids: list[uuid.UUID] = Field(default_factory=list)
     reflection_errors: dict[str, str] = Field(default_factory=dict)
+    distilled_playbook_rule_ids: list[str] = Field(default_factory=list)
     items: list[AgentMemoryResponse] = Field(default_factory=list)
+
+
+class PlaybookRuleResponse(BaseMemorySchema):
+    """Playbook 全局准则单条响应。"""
+
+    id: uuid.UUID
+    rule_id: str
+    version: int
+    rule_text: str
+    applicable_scope: str
+    invalidation_conditions: list[str] = Field(default_factory=list)
+    source_memory_ids: list[str] = Field(default_factory=list)
+    operation: PlaybookOperation
+    replaces_rule_ids: list[str] = Field(default_factory=list)
+    helpful_count: int = 0
+    contradicted_count: int = 0
+    status: PlaybookStatus
+    effective_at: datetime | None = None
+    retired_at: datetime | None = None
+    approved_by: str | None = None
+    rationale: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("effective_at", "retired_at", "created_at", "updated_at")
+    @classmethod
+    def normalize_dt(cls, v: datetime | None) -> datetime | None:
+        return ensure_utc(v)
+
+
+class PlaybookDistillRequest(BaseMemorySchema):
+    """Playbook 增量蒸馏请求。"""
+
+    memory_ids: list[uuid.UUID] | None = None
+    auto_approve: bool = True
+    as_of: AwareDatetime | None = None
+    model_name: str | None = Field(default=None, max_length=64)
+
+
+class PlaybookDistillResponse(BaseMemorySchema):
+    """Playbook 增量蒸馏结果响应。"""
+
+    triggered: bool
+    skipped_reason: str | None = None
+    consumed_memory_ids: list[uuid.UUID] = Field(default_factory=list)
+    draft_rules: list[PlaybookRuleResponse] = Field(default_factory=list)
+    activated_rules: list[PlaybookRuleResponse] = Field(default_factory=list)
+    retired_rule_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PlaybookApproveRequest(BaseMemorySchema):
+    """审批启用 DRAFT 准则请求。"""
+
+    as_of: AwareDatetime | None = None
+
+
+class PlaybookFeedbackRequest(BaseMemorySchema):
+    """记录 Playbook 准则实战反馈请求。"""
+
+    helpful: bool
+
+
+class PlaybookCreateRequest(BaseMemorySchema):
+    """人工直接新建 Playbook 准则请求。"""
+
+    rule_text: str
+    applicable_scope: str = Field(default="ALL", max_length=128)
+    invalidation_conditions: list[str] = Field(default_factory=list)
+    rationale: str | None = None
+    as_of: AwareDatetime | None = None
+
+
+class PlaybookUpdateRequest(BaseMemorySchema):
+    """人工修改 Playbook 准则请求。"""
+
+    rule_text: str | None = None
+    applicable_scope: str | None = Field(default=None, max_length=128)
+    invalidation_conditions: list[str] | None = None
+    rationale: str | None = None
+    as_of: AwareDatetime | None = None
+
+
+class PlaybookRollbackResponse(BaseMemorySchema):
+    """人工撤回并恢复旧版准则响应。"""
+
+    rolled_back_rule: PlaybookRuleResponse
+    restored_rules: list[PlaybookRuleResponse] = Field(default_factory=list)

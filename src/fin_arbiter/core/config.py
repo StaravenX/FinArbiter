@@ -77,5 +77,11 @@ class Settings:
     sandbox_pids_limit: int = _env_int("SANDBOX_PIDS_LIMIT", 64)
     sandbox_output_dir: str = os.getenv("SANDBOX_OUTPUT_DIR", "charts/sandbox")
 
+    # Playbook 全局反思准则治理配置
+    playbook_distill_min_memories: int = max(1, _env_int("PLAYBOOK_DISTILL_MIN_MEMORIES", 3))
+    playbook_distill_max_memories: int = max(1, _env_int("PLAYBOOK_DISTILL_MAX_MEMORIES", 15))
+    playbook_max_active_rules: int = max(1, _env_int("PLAYBOOK_MAX_ACTIVE_RULES", 15))
+    playbook_prompt_max_chars: int = max(200, _env_int("PLAYBOOK_PROMPT_MAX_CHARS", 1200))
+
 
 settings = Settings()

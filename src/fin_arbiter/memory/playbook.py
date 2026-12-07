@@ -1,0 +1,777 @@
+"""版本化可演进全局反思准则（Semantic Playbook）引擎。"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from fin_arbiter.core.config import settings
+from fin_arbiter.core.llm import generate_structured_output, get_chat_model
+from fin_arbiter.memory.models import AgentMemory, AgentPlaybookRule
+from fin_arbiter.memory.schema import (
+    MemoryStatus,
+    PlaybookCreateRequest,
+    PlaybookDistillRequest,
+    PlaybookDistillResponse,
+    PlaybookOperation,
+    PlaybookRollbackResponse,
+    PlaybookRuleResponse,
+    PlaybookStatus,
+    PlaybookUpdateRequest,
+    ReflectionType,
+)
+from fin_arbiter.memory.service import InvalidMemoryOperationError, MemoryNotFoundError
+from fin_arbiter.records.ledger import ensure_utc
+
+logger = logging.getLogger(__name__)
+
+_NOISE_CATEGORIES = {"MARKET_CHANCE", "UNATTRIBUTED"}
+_RULE_ID_RE = re.compile(r"^PB-(\d+)$")
+
+PLAYBOOK_DISTILL_SYSTEM_PROMPT = (
+    "你是一名投资研究系统的全局准则提炼人员。请基于现有生效准则与增量高质量个案复盘教训，"
+    "输出结构化的 Playbook 演进操作计划。\n"
+    "【核心原则】\n"
+    "1. 只提炼跨标的、可复用的高纪律交易与风控经验，严禁写入单只股票代码或短期价位。\n"
+    "2. 禁止生成试图绕过或修改程序级硬风控护栏（T+1、账本校验、ATR 止损底线）的规则。\n"
+    "3. 优先 MERGE（合并相似规则）、REVISE（修正细化旧规则）或 RETIRE（淘汰过时失效规则），"
+    "控制生效总数在上限以内，避免盲目 ADD 导致膨胀。\n"
+    "4. 每条规则文本须精炼直接，并附带清晰适用范围（applicable_scope）与失效条件（invalidation_conditions）。\n"
+    "5. source_memory_ids 只能引用本次提供的记忆 ID 白名单，target_rule_ids 只能引用现有 ACTIVE 规则编号。"
+)
+
+
+class _DistillAction(BaseModel):
+    operation: PlaybookOperation
+    rule_text: str = Field(default="")
+    applicable_scope: str = Field(default="ALL", max_length=128)
+    invalidation_conditions: list[str] = Field(default_factory=list)
+    target_rule_ids: list[str] = Field(default_factory=list)
+    source_memory_ids: list[str] = Field(default_factory=list)
+    rationale: str = Field(default="")
+
+
+class _DistillPlan(BaseModel):
+    actions: list[_DistillAction] = Field(default_factory=list)
+
+
+def _to_playbook_response(row: AgentPlaybookRule) -> PlaybookRuleResponse:
+    return PlaybookRuleResponse(
+        id=row.id,
+        rule_id=row.rule_id,
+        version=row.version,
+        rule_text=row.rule_text,
+        applicable_scope=row.applicable_scope,
+        invalidation_conditions=list(row.invalidation_conditions or []),
+        source_memory_ids=list(row.source_memory_ids or []),
+        operation=PlaybookOperation(row.operation),
+        replaces_rule_ids=list(row.replaces_rule_ids or []),
+        helpful_count=row.helpful_count,
+        contradicted_count=row.contradicted_count,
+        status=PlaybookStatus(row.status),
+        effective_at=row.effective_at,
+        retired_at=row.retired_at,
+        approved_by=row.approved_by,
+        rationale=row.rationale,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _sort_rules(rows: list[AgentPlaybookRule]) -> list[AgentPlaybookRule]:
+    def _key(r: AgentPlaybookRule) -> tuple[int, float, str, int]:
+        net_score = r.helpful_count - r.contradicted_count
+        ts = ensure_utc(r.effective_at) or ensure_utc(r.created_at) or datetime.min.replace(tzinfo=UTC)
+        return -net_score, -ts.timestamp(), r.rule_id, -r.version
+
+    return sorted(rows, key=_key)
+
+
+def _collect_consumed_memory_ids(session: Session) -> set[str]:
+    rows = session.execute(select(AgentPlaybookRule.source_memory_ids)).scalars().all()
+    consumed: set[str] = set()
+    for ids in rows:
+        for item in ids or []:
+            consumed.add(item)
+    return consumed
+
+
+def select_distillable_memories(
+    session: Session,
+    *,
+    as_of: datetime,
+    memory_ids: list[uuid.UUID] | None = None,
+) -> list[tuple[AgentMemory, list[dict[str, Any]]]]:
+    """筛选尚未消费、非纯噪音且含中高置信教训的 ANALYZED 复盘记忆。"""
+    max_memories = settings.playbook_distill_max_memories
+    as_of_utc = ensure_utc(as_of) or as_of
+    stmt = select(AgentMemory).where(
+        AgentMemory.status == MemoryStatus.SETTLED.value,
+        AgentMemory.reflection_type == ReflectionType.ANALYZED.value,
+        AgentMemory.available_at.is_not(None),
+        AgentMemory.available_at <= as_of_utc,
+        AgentMemory.structured_analysis.is_not(None),
+    )
+    if memory_ids is not None:
+        if not memory_ids:
+            return []
+        stmt = stmt.where(AgentMemory.id.in_(memory_ids))
+
+    rows = list(
+        session.execute(stmt.order_by(AgentMemory.available_at.asc(), AgentMemory.id.asc())).scalars().all()
+    )
+    consumed = set() if memory_ids is not None else _collect_consumed_memory_ids(session)
+
+    selected: list[tuple[AgentMemory, list[dict[str, Any]]]] = []
+    for mem in rows:
+        if str(mem.id) in consumed:
+            continue
+        analysis = mem.structured_analysis or {}
+        hypotheses = analysis.get("causal_hypotheses") or []
+        if hypotheses and all(str(h.get("category") or "") in _NOISE_CATEGORIES for h in hypotheses):
+            continue
+        qualified = [
+            lesson
+            for lesson in (analysis.get("reusable_lessons") or [])
+            if str(lesson.get("confidence") or "").upper() in ("HIGH", "MEDIUM")
+            and str(lesson.get("lesson") or "").strip()
+        ]
+        if not qualified:
+            continue
+        selected.append((mem, qualified))
+        if len(selected) >= max_memories:
+            break
+    return selected
+
+
+def list_playbook_rules(
+    session: Session,
+    *,
+    status: PlaybookStatus | None = None,
+    as_of: datetime | None = None,
+) -> list[PlaybookRuleResponse]:
+    """查询全局准则；传入 as_of 时按 PIT 时点精确还原历史生效版本。"""
+    stmt = select(AgentPlaybookRule)
+    if as_of is not None and (status is None or status == PlaybookStatus.ACTIVE):
+        as_of_utc = ensure_utc(as_of) or as_of
+        stmt = stmt.where(
+            AgentPlaybookRule.effective_at.is_not(None),
+            AgentPlaybookRule.effective_at <= as_of_utc,
+            or_(AgentPlaybookRule.retired_at.is_(None), AgentPlaybookRule.retired_at > as_of_utc),
+        )
+    elif status is not None:
+        stmt = stmt.where(AgentPlaybookRule.status == status.value)
+
+    rows = list(session.execute(stmt).scalars().all())
+    return [_to_playbook_response(r) for r in _sort_rules(rows)]
+
+
+def render_active_playbook_prompt(
+    session: Session,
+    *,
+    as_of: datetime | None = None,
+    max_chars: int | None = None,
+) -> tuple[str | None, list[str]]:
+    """按净有效分稳定排序并严控字符预算渲染生效中的 Playbook 文本块。"""
+    char_budget = settings.playbook_prompt_max_chars if max_chars is None else max_chars
+    rules = list_playbook_rules(session, status=PlaybookStatus.ACTIVE, as_of=as_of)
+    if not rules:
+        return None, []
+
+    header = "【全局交易准则 Playbook（跨标的经验沉淀，严禁覆盖程序硬风控护栏）】:\n"
+    if len(header) >= char_budget:
+        return None, []
+
+    lines: list[str] = []
+    used_ids: list[str] = []
+    used_len = len(header)
+    for r in rules:
+        conds = "；".join(r.invalidation_conditions) if r.invalidation_conditions else ""
+        suffix = f"（失效条件: {conds}）" if conds else ""
+        entry = f"- [{r.rule_id} v{r.version} | 适用: {r.applicable_scope}] {r.rule_text}{suffix}"
+        sep = 1 if lines else 0
+        if used_len + sep + len(entry) > char_budget:
+            continue
+        lines.append(entry)
+        used_ids.append(r.rule_id)
+        used_len += sep + len(entry)
+
+    if not lines:
+        return None, []
+    return header + "\n".join(lines), used_ids
+
+
+def approve_playbook_rule(
+    session: Session,
+    playbook_id: uuid.UUID,
+    *,
+    as_of: datetime | None = None,
+    approved_by: str = "HUMAN",
+    allow_evict_weakest: bool = False,
+) -> PlaybookRuleResponse:
+    """审批启用 DRAFT 规则，同步淘汰被修订/合并的旧规则并强校验生效数量上限。"""
+    max_active_rules = settings.playbook_max_active_rules
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    if row.status != PlaybookStatus.DRAFT.value:
+        raise InvalidMemoryOperationError(f"当前准则状态为 {row.status}，仅 DRAFT 允许审批生效")
+
+    ts = ensure_utc(as_of) or datetime.now(UTC)
+    active_rows = list(
+        session.execute(
+            select(AgentPlaybookRule).where(AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value)
+        )
+        .scalars()
+        .all()
+    )
+
+    if row.operation == PlaybookOperation.RETIRE.value:
+        target_ids = set(row.replaces_rule_ids or [])
+        for old in active_rows:
+            if old.rule_id in target_ids:
+                old.status = PlaybookStatus.RETIRED.value
+                old.retired_at = ts
+                old.updated_at = ts
+        row.status = PlaybookStatus.RETIRED.value
+        row.retired_at = ts
+        row.approved_by = approved_by
+        row.updated_at = ts
+        session.flush()
+        return _to_playbook_response(row)
+
+    target_ids = set(row.replaces_rule_ids or [])
+    if row.operation == PlaybookOperation.REVISE.value:
+        target_ids.add(row.rule_id)
+
+    to_retire = [r for r in active_rows if r.rule_id in target_ids]
+    remaining = [r for r in active_rows if r.rule_id not in target_ids]
+    projected_active = len(remaining) + 1
+
+    if projected_active > max_active_rules:
+        if not allow_evict_weakest:
+            raise InvalidMemoryOperationError(
+                f"生效规则数将达 {projected_active}，超过上限 {max_active_rules}，请先淘汰旧规则或采用合并修订"
+            )
+        need_evict = projected_active - max_active_rules
+        remaining.sort(
+            key=lambda r: (
+                r.helpful_count - r.contradicted_count,
+                (ensure_utc(r.effective_at) or ensure_utc(r.created_at) or ts).timestamp(),
+                r.rule_id,
+            )
+        )
+        if len(remaining) < need_evict:
+            raise InvalidMemoryOperationError(f"无法腾出足够规则槽位（上限 {max_active_rules}）")
+        to_retire.extend(remaining[:need_evict])
+
+    for old in to_retire:
+        old.status = PlaybookStatus.RETIRED.value
+        old.retired_at = ts
+        old.updated_at = ts
+
+    if to_retire:
+        row.replaces_rule_ids = list(
+            dict.fromkeys([*(row.replaces_rule_ids or []), *(o.rule_id for o in to_retire)])
+        )
+
+    row.status = PlaybookStatus.ACTIVE.value
+    row.effective_at = ts
+    row.approved_by = approved_by
+    row.updated_at = ts
+    session.flush()
+    return _to_playbook_response(row)
+
+
+def retire_playbook_rule(
+    session: Session,
+    playbook_id: uuid.UUID,
+    *,
+    as_of: datetime | None = None,
+) -> PlaybookRuleResponse:
+    """手动淘汰 ACTIVE 或 DRAFT 规则。"""
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    if row.status == PlaybookStatus.RETIRED.value:
+        return _to_playbook_response(row)
+
+    ts = ensure_utc(as_of) or datetime.now(UTC)
+    row.status = PlaybookStatus.RETIRED.value
+    row.retired_at = ts
+    row.updated_at = ts
+    session.flush()
+    return _to_playbook_response(row)
+
+
+def record_playbook_feedback(
+    session: Session,
+    playbook_id: uuid.UUID,
+    *,
+    helpful: bool,
+) -> PlaybookRuleResponse:
+    """记录后续实战核验对 Playbook 准则的正负反馈计数。"""
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    if helpful:
+        row.helpful_count += 1
+    else:
+        row.contradicted_count += 1
+    row.updated_at = datetime.now(UTC)
+    session.flush()
+    return _to_playbook_response(row)
+
+
+def _next_rule_version(session: Session, rule_id: str) -> int:
+    versions = session.execute(
+        select(AgentPlaybookRule.version).where(AgentPlaybookRule.rule_id == rule_id)
+    ).scalars().all()
+    return max((v for v in versions), default=0) + 1
+
+
+def create_playbook_rule(
+    session: Session,
+    request: PlaybookCreateRequest,
+) -> PlaybookRuleResponse:
+    """人工直接新建并立即激活一条 Playbook 准则。"""
+    text = request.rule_text.strip()
+    if not text:
+        raise InvalidMemoryOperationError("准则正文 rule_text 不能为空")
+
+    max_active_rules = settings.playbook_max_active_rules
+    active_rows = session.execute(
+        select(AgentPlaybookRule.id).where(AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value)
+    ).scalars().all()
+    if len(active_rows) + 1 > max_active_rules:
+        raise InvalidMemoryOperationError(
+            f"生效规则数将达 {len(active_rows) + 1}，超过上限 {max_active_rules}，请先淘汰旧规则或修改现有规则"
+        )
+
+    existing_ids = session.execute(select(AgentPlaybookRule.rule_id)).scalars().all()
+    rid = f"PB-{_next_rule_seq(list(existing_ids)):03d}"
+    ts = ensure_utc(request.as_of) or datetime.now(UTC)
+    row = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id=rid,
+        version=1,
+        rule_text=text,
+        applicable_scope=request.applicable_scope.strip() or "ALL",
+        invalidation_conditions=list(request.invalidation_conditions),
+        source_memory_ids=[],
+        operation=PlaybookOperation.ADD.value,
+        replaces_rule_ids=[],
+        status=PlaybookStatus.ACTIVE.value,
+        effective_at=ts,
+        approved_by="HUMAN",
+        rationale=request.rationale,
+        created_at=ts,
+        updated_at=ts,
+    )
+    session.add(row)
+    session.flush()
+    return _to_playbook_response(row)
+
+
+def update_playbook_rule(
+    session: Session,
+    playbook_id: uuid.UUID,
+    request: PlaybookUpdateRequest,
+) -> PlaybookRuleResponse:
+    """人工修改 Playbook 准则：DRAFT 原地更新，ACTIVE 按版本修订并保留历史。"""
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    if row.status == PlaybookStatus.RETIRED.value:
+        raise InvalidMemoryOperationError("已淘汰的历史版本不可修改")
+
+    if (
+        request.rule_text is None
+        and request.applicable_scope is None
+        and request.invalidation_conditions is None
+        and request.rationale is None
+    ):
+        raise InvalidMemoryOperationError("至少需提供一项待修改字段")
+
+    new_text = row.rule_text
+    if request.rule_text is not None:
+        stripped = request.rule_text.strip()
+        if not stripped:
+            raise InvalidMemoryOperationError("准则正文 rule_text 不能为空")
+        new_text = stripped
+
+    new_scope = row.applicable_scope
+    if request.applicable_scope is not None:
+        new_scope = request.applicable_scope.strip() or "ALL"
+
+    new_conds = (
+        list(request.invalidation_conditions)
+        if request.invalidation_conditions is not None
+        else list(row.invalidation_conditions or [])
+    )
+    new_rationale = request.rationale if request.rationale is not None else row.rationale
+    ts = ensure_utc(request.as_of) or datetime.now(UTC)
+
+    if row.status == PlaybookStatus.DRAFT.value:
+        row.rule_text = new_text
+        row.applicable_scope = new_scope
+        row.invalidation_conditions = new_conds
+        row.rationale = new_rationale
+        row.updated_at = ts
+        session.flush()
+        return _to_playbook_response(row)
+
+    new_ver = _next_rule_version(session, row.rule_id)
+    row.status = PlaybookStatus.RETIRED.value
+    row.retired_at = ts
+    row.updated_at = ts
+
+    revised = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id=row.rule_id,
+        version=new_ver,
+        rule_text=new_text,
+        applicable_scope=new_scope,
+        invalidation_conditions=new_conds,
+        source_memory_ids=list(row.source_memory_ids or []),
+        operation=PlaybookOperation.REVISE.value,
+        replaces_rule_ids=[row.rule_id],
+        status=PlaybookStatus.ACTIVE.value,
+        effective_at=ts,
+        approved_by="HUMAN",
+        rationale=new_rationale,
+        created_at=ts,
+        updated_at=ts,
+    )
+    session.add(revised)
+    session.flush()
+    return _to_playbook_response(revised)
+
+
+def rollback_playbook_rule(
+    session: Session,
+    playbook_id: uuid.UUID,
+    *,
+    as_of: datetime | None = None,
+) -> PlaybookRollbackResponse:
+    """人工撤回已生效演进动作（或 RETIRE 动作），并恢复被其替换的旧版规则。"""
+    max_active_rules = settings.playbook_max_active_rules
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    if row.status == PlaybookStatus.DRAFT.value:
+        raise InvalidMemoryOperationError("DRAFT 草案尚未生效，无需撤回，可直接修改或删除")
+    if row.status == PlaybookStatus.RETIRED.value and row.operation != PlaybookOperation.RETIRE.value:
+        raise InvalidMemoryOperationError("该规则已淘汰，不可重复撤回")
+
+    ts = ensure_utc(as_of) or datetime.now(UTC)
+    active_rows = list(
+        session.execute(
+            select(AgentPlaybookRule).where(AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value)
+        )
+        .scalars()
+        .all()
+    )
+    active_by_rule_id = {r.rule_id: r for r in active_rows}
+
+    target_ts = ensure_utc(row.effective_at if row.status == PlaybookStatus.ACTIVE.value else row.retired_at)
+    to_restore: list[AgentPlaybookRule] = []
+    for old_rid in dict.fromkeys(rid for rid in (row.replaces_rule_ids or [])):
+        existing_active = active_by_rule_id.get(old_rid)
+        if existing_active is not None and existing_active.id != row.id:
+            continue
+        candidates = list(
+            session.execute(
+                select(AgentPlaybookRule)
+                .where(
+                    AgentPlaybookRule.rule_id == old_rid,
+                    AgentPlaybookRule.id != row.id,
+                    AgentPlaybookRule.status == PlaybookStatus.RETIRED.value,
+                    AgentPlaybookRule.operation != PlaybookOperation.RETIRE.value,
+                )
+                .order_by(AgentPlaybookRule.version.desc())
+            )
+            .scalars()
+            .all()
+        )
+        if not candidates:
+            continue
+        matched = (
+            next((c for c in candidates if ensure_utc(c.retired_at) == target_ts), None)
+            if target_ts is not None
+            else None
+        )
+        to_restore.append(matched or candidates[0])
+
+    projected = len(active_rows) - (1 if row.status == PlaybookStatus.ACTIVE.value else 0) + len(to_restore)
+    if projected > max_active_rules:
+        raise InvalidMemoryOperationError(
+            f"撤回恢复后生效规则数将达 {projected}，超过上限 {max_active_rules}，请先淘汰部分准则"
+        )
+
+    if row.status == PlaybookStatus.ACTIVE.value:
+        row.status = PlaybookStatus.RETIRED.value
+        row.retired_at = ts
+        row.updated_at = ts
+
+    restored: list[AgentPlaybookRule] = []
+    for old in to_restore:
+        new_ver = _next_rule_version(session, old.rule_id)
+        revived = AgentPlaybookRule(
+            id=uuid.uuid4(),
+            rule_id=old.rule_id,
+            version=new_ver,
+            rule_text=old.rule_text,
+            applicable_scope=old.applicable_scope,
+            invalidation_conditions=list(old.invalidation_conditions or []),
+            source_memory_ids=list(old.source_memory_ids or []),
+            operation=PlaybookOperation.REVISE.value,
+            replaces_rule_ids=[row.rule_id],
+            status=PlaybookStatus.ACTIVE.value,
+            effective_at=ts,
+            approved_by="HUMAN_ROLLBACK",
+            rationale=f"人工撤回 {row.rule_id} v{row.version}",
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(revived)
+        restored.append(revived)
+
+    session.flush()
+    return PlaybookRollbackResponse(
+        rolled_back_rule=_to_playbook_response(row),
+        restored_rules=[_to_playbook_response(r) for r in restored],
+    )
+
+
+def delete_playbook_rule(
+    session: Session,
+    playbook_id: uuid.UUID,
+) -> PlaybookRuleResponse:
+    """人工物理删除指定 Playbook 准则记录。"""
+    row = session.execute(
+        select(AgentPlaybookRule).where(AgentPlaybookRule.id == playbook_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise MemoryNotFoundError(f"Playbook 准则不存在: {playbook_id}")
+    snapshot = _to_playbook_response(row)
+    session.delete(row)
+    session.flush()
+    return snapshot
+
+
+def _next_rule_seq(existing_rule_ids: list[str]) -> int:
+    max_num = 0
+    for rid in existing_rule_ids:
+        m = _RULE_ID_RE.match(rid)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
+
+
+def distill_playbook(
+    session: Session,
+    request: PlaybookDistillRequest,
+    *,
+    model: BaseChatModel | ChatOpenAI | None = None,
+) -> PlaybookDistillResponse:
+    """从增量高质量 ANALYZED 记忆中蒸馏演进 Playbook 草案，并按需自动审批生效。"""
+    as_of = ensure_utc(request.as_of) or datetime.now(UTC)
+    min_memories = settings.playbook_distill_min_memories
+    max_active_rules = settings.playbook_max_active_rules
+    selected = select_distillable_memories(
+        session,
+        as_of=as_of,
+        memory_ids=request.memory_ids,
+    )
+    if request.memory_ids is None and len(selected) < min_memories:
+        return PlaybookDistillResponse(
+            triggered=False,
+            skipped_reason=f"未消费高质量复盘记忆仅 {len(selected)} 条，未达蒸馏门槛 {min_memories} 条",
+        )
+    if not selected:
+        return PlaybookDistillResponse(
+            triggered=False,
+            skipped_reason="指定记忆中没有符合蒸馏条件的中高置信度非噪音教训",
+        )
+
+    active_rows = list(
+        session.execute(
+            select(AgentPlaybookRule)
+            .where(AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value)
+            .order_by(AgentPlaybookRule.rule_id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    active_by_id = {r.rule_id: r for r in active_rows}
+
+    active_lines = [
+        f"- [{r.rule_id} v{r.version} | 适用: {r.applicable_scope} | 正反:{r.helpful_count}/{r.contradicted_count}] "
+        f"{r.rule_text}"
+        for r in active_rows
+    ] or ["（当前无生效准则）"]
+
+    valid_mem_ids = [str(m.id) for m, _ in selected]
+    valid_mem_set = set(valid_mem_ids)
+    lesson_lines: list[str] = []
+    for mem, lessons in selected:
+        items_text = "；".join(
+            f"[{le.get('confidence')}] {le.get('lesson')} (适用: {', '.join(le.get('applicability_conditions') or []) or '通用'})"
+            for le in lessons
+        )
+        lesson_lines.append(f"- [memory_id: {mem.id} | 行业: {mem.industry} | 策略: {mem.strategy}] {items_text}")
+
+    user_prompt = (
+        f"当前 ACTIVE 准则数量: {len(active_rows)} / 上限 {max_active_rules}。\n\n"
+        f"【现有 ACTIVE 准则】:\n" + "\n".join(active_lines) + "\n\n"
+        f"【待蒸馏增量高质量复盘教训（共 {len(selected)} 条）】:\n" + "\n".join(lesson_lines)
+    )
+
+    resolved_model_name = request.model_name or settings.deep_model or settings.quick_model
+    llm = model or get_chat_model(model_name=resolved_model_name, temperature=0.2, max_tokens=4096)
+    plan = generate_structured_output(
+        system_prompt=PLAYBOOK_DISTILL_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        response_model=_DistillPlan,
+        model_name=resolved_model_name,
+        model=llm,
+    )
+
+    all_rule_rows = session.execute(select(AgentPlaybookRule.rule_id, AgentPlaybookRule.version)).all()
+    next_seq = _next_rule_seq([r[0] for r in all_rule_rows])
+    max_ver_by_id: dict[str, int] = {}
+    for rid, ver in all_rule_rows:
+        max_ver_by_id[rid] = max(max_ver_by_id.get(rid, 0), int(ver))
+
+    drafts: list[AgentPlaybookRule] = []
+    warnings: list[str] = []
+    for act in plan.actions:
+        srcs = [sid for sid in act.source_memory_ids if sid in valid_mem_set] or valid_mem_ids[:3]
+        targets = [tid for tid in act.target_rule_ids if tid in active_by_id]
+        text = act.rule_text.strip()
+        scope = (act.applicable_scope or "ALL").strip() or "ALL"
+
+        if act.operation == PlaybookOperation.RETIRE:
+            if not targets:
+                warnings.append("跳过无有效目标规则的 RETIRE 动作")
+                continue
+            for tid in targets:
+                ver = max_ver_by_id.get(tid, 0) + 1
+                max_ver_by_id[tid] = ver
+                drafts.append(
+                    AgentPlaybookRule(
+                        id=uuid.uuid4(),
+                        rule_id=tid,
+                        version=ver,
+                        rule_text=text or f"淘汰失效准则 {tid}",
+                        applicable_scope=active_by_id[tid].applicable_scope,
+                        invalidation_conditions=act.invalidation_conditions,
+                        source_memory_ids=srcs,
+                        operation=PlaybookOperation.RETIRE.value,
+                        replaces_rule_ids=[tid],
+                        status=PlaybookStatus.DRAFT.value,
+                        rationale=act.rationale or None,
+                        created_at=as_of,
+                        updated_at=as_of,
+                    )
+                )
+            continue
+
+        if not text:
+            warnings.append(f"跳过空文本的 {act.operation.value} 动作")
+            continue
+
+        if act.operation == PlaybookOperation.REVISE:
+            if len(targets) != 1:
+                warnings.append("REVISE 动作须精确指定 1 条现有 ACTIVE 目标规则，已跳过")
+                continue
+            rid = targets[0]
+            ver = max_ver_by_id.get(rid, 0) + 1
+            max_ver_by_id[rid] = ver
+            replaces = [rid]
+        else:
+            if act.operation == PlaybookOperation.MERGE and not targets:
+                warnings.append("MERGE 动作缺少有效目标规则，已跳过")
+                continue
+            rid = f"PB-{next_seq:03d}"
+            next_seq += 1
+            ver = 1
+            max_ver_by_id[rid] = ver
+            replaces = targets if act.operation == PlaybookOperation.MERGE else []
+
+        drafts.append(
+            AgentPlaybookRule(
+                id=uuid.uuid4(),
+                rule_id=rid,
+                version=ver,
+                rule_text=text,
+                applicable_scope=scope,
+                invalidation_conditions=act.invalidation_conditions,
+                source_memory_ids=srcs,
+                operation=act.operation.value,
+                replaces_rule_ids=replaces,
+                status=PlaybookStatus.DRAFT.value,
+                rationale=act.rationale or None,
+                created_at=as_of,
+                updated_at=as_of,
+            )
+        )
+
+    for d in drafts:
+        session.add(d)
+    session.flush()
+
+    activated: list[PlaybookRuleResponse] = []
+    retired_ids: list[str] = []
+    if request.auto_approve and drafts:
+        op_order = {
+            PlaybookOperation.RETIRE.value: 0,
+            PlaybookOperation.MERGE.value: 1,
+            PlaybookOperation.REVISE.value: 2,
+            PlaybookOperation.ADD.value: 3,
+        }
+        for d in sorted(drafts, key=lambda x: op_order.get(x.operation, 9)):
+            try:
+                res = approve_playbook_rule(
+                    session,
+                    d.id,
+                    as_of=as_of,
+                    approved_by="AUTO",
+                    allow_evict_weakest=True,
+                )
+                if res.status == PlaybookStatus.RETIRED:
+                    retired_ids.extend(res.replaces_rule_ids or [res.rule_id])
+                else:
+                    activated.append(res)
+                    retired_ids.extend(res.replaces_rule_ids)
+            except InvalidMemoryOperationError as exc:
+                warnings.append(f"规则 {d.rule_id} 自动审批未通过: {exc}")
+
+    return PlaybookDistillResponse(
+        triggered=True,
+        consumed_memory_ids=[m.id for m, _ in selected],
+        draft_rules=[_to_playbook_response(d) for d in drafts if d.status == PlaybookStatus.DRAFT.value],
+        activated_rules=activated,
+        retired_rule_ids=list(dict.fromkeys(retired_ids)),
+        warnings=warnings,
+    )

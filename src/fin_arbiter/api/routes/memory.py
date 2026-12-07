@@ -14,6 +14,17 @@ from sqlalchemy.orm import Session
 from fin_arbiter.api.dto.base import ApiResponse
 from fin_arbiter.api.routes.portfolio import _map_portfolio_errors, get_portfolio_db
 from fin_arbiter.memory.batch import settle_due_memories
+from fin_arbiter.memory.playbook import (
+    approve_playbook_rule,
+    create_playbook_rule,
+    delete_playbook_rule,
+    distill_playbook,
+    list_playbook_rules,
+    record_playbook_feedback,
+    retire_playbook_rule,
+    rollback_playbook_rule,
+    update_playbook_rule,
+)
 from fin_arbiter.memory.schema import (
     AgentMemoryResponse,
     BatchSettleRequest,
@@ -22,6 +33,15 @@ from fin_arbiter.memory.schema import (
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryStatus,
+    PlaybookApproveRequest,
+    PlaybookCreateRequest,
+    PlaybookDistillRequest,
+    PlaybookDistillResponse,
+    PlaybookFeedbackRequest,
+    PlaybookRollbackResponse,
+    PlaybookRuleResponse,
+    PlaybookStatus,
+    PlaybookUpdateRequest,
     ReflectionGenerateRequest,
     SettlementCreateRequest,
 )
@@ -38,6 +58,7 @@ from fin_arbiter.memory.service import (
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
 router = APIRouter(prefix="/memories", tags=["反思记忆"])
+playbook_router = APIRouter(prefix="/playbooks", tags=["全局准则 Playbook"])
 
 
 @contextmanager
@@ -168,4 +189,121 @@ def reflect_memory_endpoint(
     """对已结算记忆生成结构化可追溯模型复盘。"""
     with _map_memory_errors(), session.begin():
         data = generate_memory_reflection(session, memory_id, request)
+    return ApiResponse(data=data)
+
+
+@playbook_router.get("", response_model=ApiResponse[list[PlaybookRuleResponse]])
+def list_playbook_endpoint(
+    session: Annotated[Session, Depends(get_portfolio_db)],
+    status_filter: Annotated[
+        PlaybookStatus | None, Query(alias="status", description="准则状态过滤")
+    ] = None,
+    as_of: Annotated[datetime | None, Query(description="点时还原生效准则时刻")] = None,
+) -> ApiResponse[list[PlaybookRuleResponse]]:
+    """查询全局交易准则列表，支持按状态或 PIT 历史时刻查看。"""
+    with _map_memory_errors():
+        data = list_playbook_rules(session, status=status_filter, as_of=as_of)
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("", response_model=ApiResponse[PlaybookRuleResponse])
+def create_playbook_endpoint(
+    request: PlaybookCreateRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookRuleResponse]:
+    """人工直接新建并激活一条 Playbook 全局准则。"""
+    with _map_memory_errors(), session.begin():
+        data = create_playbook_rule(session, request)
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("/distill", response_model=ApiResponse[PlaybookDistillResponse])
+def distill_playbook_endpoint(
+    request: PlaybookDistillRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookDistillResponse]:
+    """从增量高质量 ANALYZED 记忆蒸馏全局 Playbook 草案。"""
+    with _map_memory_errors(), session.begin():
+        data = distill_playbook(session, request)
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("/{playbook_id}/approve", response_model=ApiResponse[PlaybookRuleResponse])
+def approve_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+    request: PlaybookApproveRequest | None = None,
+) -> ApiResponse[PlaybookRuleResponse]:
+    """人工审批启用 DRAFT 准则。"""
+    req = request or PlaybookApproveRequest()
+    with _map_memory_errors(), session.begin():
+        data = approve_playbook_rule(
+            session,
+            playbook_id,
+            as_of=req.as_of,
+            approved_by="HUMAN",
+        )
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("/{playbook_id}/retire", response_model=ApiResponse[PlaybookRuleResponse])
+def retire_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookRuleResponse]:
+    """手动淘汰过时或失效的 Playbook 准则。"""
+    with _map_memory_errors(), session.begin():
+        data = retire_playbook_rule(session, playbook_id)
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("/{playbook_id}/feedback", response_model=ApiResponse[PlaybookRuleResponse])
+def feedback_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    request: PlaybookFeedbackRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookRuleResponse]:
+    """记录后续实战对 Playbook 准则的正负验证反馈。"""
+    with _map_memory_errors(), session.begin():
+        data = record_playbook_feedback(session, playbook_id, helpful=request.helpful)
+    return ApiResponse(data=data)
+
+
+@playbook_router.patch("/{playbook_id}", response_model=ApiResponse[PlaybookRuleResponse])
+def update_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    request: PlaybookUpdateRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookRuleResponse]:
+    """人工修改 Playbook 准则（DRAFT 原地更新，ACTIVE 按版本修订）。"""
+    with _map_memory_errors(), session.begin():
+        data = update_playbook_rule(session, playbook_id, request)
+    return ApiResponse(data=data)
+
+
+@playbook_router.post("/{playbook_id}/rollback", response_model=ApiResponse[PlaybookRollbackResponse])
+def rollback_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+    request: PlaybookApproveRequest | None = None,
+) -> ApiResponse[PlaybookRollbackResponse]:
+    """人工撤回已生效的 Playbook 演进或淘汰动作，并恢复被替换的旧版规则。"""
+    req = request or PlaybookApproveRequest()
+    with _map_memory_errors(), session.begin():
+        data = rollback_playbook_rule(
+            session,
+            playbook_id,
+            as_of=req.as_of,
+        )
+    return ApiResponse(data=data)
+
+
+@playbook_router.delete("/{playbook_id}", response_model=ApiResponse[PlaybookRuleResponse])
+def delete_playbook_endpoint(
+    playbook_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[PlaybookRuleResponse]:
+    """人工物理删除指定 Playbook 准则记录。"""
+    with _map_memory_errors(), session.begin():
+        data = delete_playbook_rule(session, playbook_id)
     return ApiResponse(data=data)
