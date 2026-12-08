@@ -91,3 +91,41 @@ def test_news_analyst_analyze():
     )
     assert fact.stock_code == "600519"
     assert len(fact.headline_summaries) == 1
+
+
+def test_news_agent_reason_injects_global_snapshot_and_flashes(monkeypatch, sample_news_fact):
+    """验证 NewsAnalystAgent 将外盘基准与全球财经快讯注入模型提示词由模型自主筛选。"""
+    import fin_arbiter.research.analysts.news as news_mod
+
+    captured: dict[str, str] = {}
+
+    def _fake_structured(system_prompt: str, user_prompt: str, response_model, model=None):
+        captured["system_prompt"] = system_prompt
+        captured["user_prompt"] = user_prompt
+        return NewsInterpretation(
+            stock_code=sample_news_fact.stock_code,
+            as_of_date=sample_news_fact.as_of_date,
+            macro_policy_impact="已筛选相关海外映射。",
+            company_announcement_impact="正常。",
+            catalysts_and_risks="关注海外流动性传导。",
+            bullish_signals=[],
+            bearish_signals=["纳斯达克回调引发板块情绪传导"],
+            summary="完成解读",
+        )
+
+    monkeypatch.setattr(news_mod, "generate_structured_output", _fake_structured)
+    fact = sample_news_fact.model_copy(
+        update={
+            "global_market_snapshot": ["纳斯达克综指: 23826.04 (-1.49%)"],
+            "global_macro_flashes": ["[财联社 08:10] 英伟达盘后下跌影响算力链风险偏好"],
+        }
+    )
+
+    agent = NewsAnalystAgent(model=MagicMock())
+    report = agent.reason(fact)
+
+    assert report.summary == "完成解读"
+    assert "【核心外盘基准快照】" in captured["user_prompt"]
+    assert "纳斯达克综指: 23826.04 (-1.49%)" in captured["user_prompt"]
+    assert "【最新全球财经快讯】" in captured["user_prompt"]
+    assert "英伟达盘后下跌影响算力链风险偏好" in captured["user_prompt"]

@@ -177,6 +177,12 @@ class NewsFact(BaseModel):
     official_announcements: list[str] = Field(default_factory=list, description="近期官方公告摘要")
     industry_macro_events: list[str] = Field(default_factory=list, description="行业与宏观政策事件")
     upcoming_calendar_events: list[str] = Field(default_factory=list, description="未来待发生重大事件节点")
+    global_market_snapshot: list[str] = Field(
+        default_factory=list, description="核心外盘基准指数最新涨跌快照"
+    )
+    global_macro_flashes: list[str] = Field(
+        default_factory=list, description="7×24 全球财经最新快讯流"
+    )
     summary: str = Field(description="客观消息面与政策总结")
 
 

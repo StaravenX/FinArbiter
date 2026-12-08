@@ -9,7 +9,7 @@ import secrets
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from math import isfinite
 from threading import Lock
 from typing import Any
@@ -35,6 +35,20 @@ def _to_float(val: Any) -> float | None:
     except (ValueError, TypeError):
         return None
     return num if isfinite(num) else None
+
+
+def _extract_row_float(
+    row: dict[str, Any],
+    exact_keys: tuple[str, ...],
+    prefix_keys: tuple[str, ...],
+) -> float | None:
+    for key in exact_keys:
+        if (val := _to_float(row.get(key))) is not None:
+            return val
+    for k, raw in row.items():
+        if any(k.startswith(prefix) for prefix in prefix_keys) and (val := _to_float(raw)) is not None:
+            return val
+    return None
 
 
 def _normalize_date(raw: Any) -> str:
@@ -265,13 +279,49 @@ class IwencaiClient:
         raw = _run_parallel(
             {
                 "news": lambda: self.search(f"{code} 最新财经新闻", channel="news", skill_id="news-search", size=5, as_of_date=as_of_date),
+                "attribution": lambda: self.search(
+                    f"{code} 涨跌原因 产业链 行业动态",
+                    channel="news",
+                    skill_id="news-search",
+                    size=4,
+                    as_of_date=as_of_date,
+                ),
                 "notices": lambda: self.search(f"{code} 公告", channel="announcement", skill_id="announcement-search", size=5, as_of_date=as_of_date),
                 "reports": lambda: self.search(f"{code} 研报 盈利预测 目标价", channel="report", skill_id="research-report-search", size=4, as_of_date=as_of_date),
                 "events": lambda: self.query2data(f"{code} 股权质押 限售解禁 业绩预告 监管函", skill_id="event-data", limit=3),
             }
         )
 
-        headlines = [f"[{i['source']} {i['date'] or '近期'}] {i['title']}（{i['summary']}）" if i["summary"] else f"[{i['source']} {i['date'] or '近期'}] {i['title']}" for i in (raw["news"] or [])]
+        def _fmt_news(item: dict[str, Any]) -> str:
+            head = f"[{item['source']} {item['date'] or '近期'}] {item['title']}"
+            return f"{head}（{item['summary']}）" if item["summary"] else head
+
+        headlines: list[str] = []
+        seen_titles: set[str] = set()
+        for item in raw["news"] or []:
+            title_key = item["title"].strip()
+            if title_key:
+                seen_titles.add(title_key)
+            headlines.append(_fmt_news(item))
+
+        ref_date = date.fromisoformat(cutoff or datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d"))
+        for item in raw.get("attribution") or []:
+            if len(headlines) >= 8:
+                break
+            item_dt_str = item.get("date") or ""
+            if item_dt_str:
+                try:
+                    if (ref_date - date.fromisoformat(item_dt_str)).days > 90:
+                        continue
+                except ValueError:
+                    pass
+            title_key = item["title"].strip()
+            if title_key and title_key in seen_titles:
+                continue
+            if title_key:
+                seen_titles.add(title_key)
+            headlines.append(_fmt_news(item))
+
         notices = [f"[同花顺公告 {i['date'] or '近期'}] {i['title']}：{i['summary']}" if i["summary"] else f"[同花顺公告 {i['date'] or '近期'}] {i['title']}" for i in (raw["notices"] or [])]
         reports = [f"[同花顺研报 {i['date'] or '近期'}] {i['title']}（{i['summary']}）" if i["summary"] else f"[同花顺研报 {i['date'] or '近期'}] {i['title']}" for i in (raw["reports"] or [])]
 
@@ -327,6 +377,32 @@ class IwencaiClient:
                 out["consensus_summary"] = text
 
         return out or None
+
+    def fetch_global_indices(self) -> list[str] | None:
+        """查询核心外盘基准指数最新收盘或实时涨跌幅快照。"""
+        if not self.is_enabled:
+            return None
+        res = self.query2data(
+            "纳斯达克 标普500 道琼斯 恒生指数 恒生科技 最新价 涨跌幅",
+            skill_id="market-data",
+            limit=10,
+        )
+        if not res:
+            return None
+
+        items: list[str] = []
+        seen_names: set[str] = set()
+        for row in res[1]:
+            name = str(row.get("指数简称") or row.get("指数名称") or "").strip()
+            if not name or name in seen_names:
+                continue
+            price = _extract_row_float(row, ("最新价", "收盘价"), ("最新价[", "收盘价["))
+            pct = _extract_row_float(row, ("涨跌幅",), ("涨跌幅[",))
+            if price is None or pct is None:
+                continue
+            seen_names.add(name)
+            items.append(f"{name}: {price:.2f} ({pct:+.2f}%)")
+        return items or None
 
     def fetch_sentiment_enrichment(self, stock_code: str) -> dict[str, Any] | None:
         """采集最新主力资金与两融余额/净买入增强信息。"""

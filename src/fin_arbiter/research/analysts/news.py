@@ -25,7 +25,7 @@ NEWS_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股消息、公告与宏观
 【核心专业准则】
 1. 分析师负责解读政策、行业、公告及舆情对经营的影响，交易决策由综合评估环节给出。
 2. 多维系统化研判：
-   - 宏观环境与行业政策导向：客观评估产业政策支持力度、行业供给侧结构变化以及宏观经济周期对标的内生增长的影响。
+   - 宏观环境与行业政策导向：结合标的自身主营业务、供应链定位与行业周期，从外盘基准与全球财经快讯中自主筛选与该标的存在真实传导关系的内容（无关快讯直接忽略，严禁牵强关联）
    - 核心公告与公司动态事件：深入穿透官方公告（对外投资、合资设立基金、股份回购、股东增减持等），剖析其经营协同效应与资产运作实质。
    - 催化剂与排雷隐患研判：客观甄别实质性确定性利好与短期虚火概念，识别减持套现、质押受限、行业监管反风等中长期潜在风险。
 3. 保持双向客观平衡：分别梳理【客观偏多特征】与【客观偏空风险特征】，不预设单边立场。
@@ -39,24 +39,15 @@ class NewsAnalyst:
 
     @staticmethod
     def analyze(
-            stock_code: str,
+        stock_code: str,
         df_news: pd.DataFrame | list[dict[str, Any]] | None = None,
         df_notices: pd.DataFrame | list[dict[str, Any]] | None = None,
         df_researches: pd.DataFrame | list[dict[str, Any]] | None = None,
         as_of_date: str | None = None,
+        global_market_snapshot: list[str] | None = None,
+        global_macro_flashes: list[str] | None = None,
     ) -> NewsFact:
-        """执行消息与公告数据提取流水线。
-
-        Args:
-            stock_code: 股票代码。
-            df_news: 可选的新闻数据。
-            df_notices: 可选的公告数据。
-            df_researches: 可选的研报数据。
-            as_of_date: 统计基准日。
-
-        Returns:
-            结构化 NewsFact 实体。
-        """
+        """执行消息与公告数据提取流水线。"""
         clean_code = normalize_stock_code(stock_code)
         return fetch_news_fact(
             stock_code=clean_code,
@@ -64,6 +55,8 @@ class NewsAnalyst:
             df_notices=df_notices,
             df_researches=df_researches,
             as_of_date=as_of_date,
+            global_market_snapshot=global_market_snapshot,
+            global_macro_flashes=global_macro_flashes,
         )
 
 
@@ -90,6 +83,8 @@ class NewsAnalystAgent:
         df_notices: pd.DataFrame | list[dict[str, Any]] | None = None,
         df_researches: pd.DataFrame | list[dict[str, Any]] | None = None,
         as_of_date: str | None = None,
+        global_market_snapshot: list[str] | None = None,
+        global_macro_flashes: list[str] | None = None,
     ) -> tuple[NewsFact, NewsReport]:
         """执行端到端消息面研判：采掘事实 -> LLM 批判性推演 -> 产出结构化研报。"""
         fact = self.worker.analyze(
@@ -98,6 +93,8 @@ class NewsAnalystAgent:
             df_notices=df_notices,
             df_researches=df_researches,
             as_of_date=as_of_date,
+            global_market_snapshot=global_market_snapshot,
+            global_macro_flashes=global_macro_flashes,
         )
         report = self.reason(fact)
         return fact, report
@@ -116,6 +113,19 @@ class NewsAnalystAgent:
             events_block = "\n".join(f"- {ev}" for ev in fact.upcoming_calendar_events)
             events_section = f"\n【风险事件与重要节点】\n{events_block}\n"
 
+        global_idx_section = ""
+        if fact.global_market_snapshot:
+            idx_block = "\n".join(f"- {item}" for item in fact.global_market_snapshot)
+            global_idx_section = f"\n【核心外盘基准快照】\n{idx_block}\n"
+
+        global_flash_section = ""
+        if fact.global_macro_flashes:
+            flash_block = "\n".join(f"- {item}" for item in fact.global_macro_flashes)
+            global_flash_section = (
+                "\n【最新全球财经快讯】\n"
+                f"{flash_block}\n"
+            )
+
         user_prompt = f"""请基于以下客观资讯、官方公告与行业研报事实，输出严谨、专业的消息面深度解读报告：
 
 【标的与统计基准日】
@@ -130,7 +140,7 @@ class NewsAnalystAgent:
 
 【行业观点与券商研报】
 {researches_block}
-{events_section}
+{events_section}{global_idx_section}{global_flash_section}
 【客观事实摘要】
 {fact.summary}
 

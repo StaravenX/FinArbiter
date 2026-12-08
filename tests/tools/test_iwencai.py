@@ -127,3 +127,67 @@ def test_iwencai_enrichment_parsers(monkeypatch: pytest.MonkeyPatch):
         "trade_date": "2026-11-30",
         "summary_line": "最新融资余额 158.80 亿元，近2日融资净买入 +6000.00 万元，问财主力资金流向 -26323.00 万元",
     }
+
+
+def test_iwencai_news_bundle_merges_attribution_and_filters_stale(monkeypatch: pytest.MonkeyPatch):
+    """验证资讯采掘合并近期归因/产业链报道并剔除超90天旧文。"""
+    client = IwencaiClient(api_key="test-key")
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        sid = (headers or {}).get("X-Claw-Skill-Id")
+        if url.endswith("/v1/comprehensive/search"):
+            q = (json or {}).get("query", "")
+            if "涨跌原因" in q:
+                return _mock_resp(
+                    200,
+                    {
+                        "status_code": 0,
+                        "data": [
+                            {"title": "常规新闻", "summary": "重复应去重", "publish_date": "2026-12-07"},
+                            {"title": "两年前旧闻", "summary": "应被时效过滤", "publish_date": "2024-10-25"},
+                            {"title": "海外算力产业链整理", "summary": "英伟达链动态", "publish_date": "2026-11-26"},
+                        ],
+                    },
+                )
+            if sid == "news-search":
+                return _mock_resp(
+                    200,
+                    {"status_code": 0, "data": [{"title": "常规新闻", "summary": "公司最新动态", "publish_date": "2026-12-07"}]},
+                )
+            return _mock_resp(200, {"status_code": 0, "data": []})
+        return _mock_resp(200, {"status_code": 0, "columns": [], "datas": []})
+
+    monkeypatch.setattr("fin_arbiter.research.data.iwencai.requests.post", _fake_post)
+
+    bundle = client.fetch_news_bundle("300308", as_of_date="2026-12-08")
+    assert bundle is not None
+    joined = "\n".join(bundle["headline_summaries"])
+    assert len(bundle["headline_summaries"]) == 2
+    assert "常规新闻" in joined
+    assert "海外算力产业链整理" in joined
+    assert "两年前旧闻" not in joined
+
+
+def test_iwencai_fetch_global_indices_dedups_and_skips_incomplete(monkeypatch: pytest.MonkeyPatch):
+    """验证外盘指数查询跳过缺失行并对同名多代码指数去重。"""
+    client = IwencaiClient(api_key="test-key")
+    payload = {
+        "status_code": 0,
+        "columns": [],
+        "datas": [
+            {"指数代码": "HSI.GI", "指数简称": "恒生指数", "收盘价[20261208]": "22552.780", "涨跌幅[20261208]": 0.899},
+            {"指数代码": "HSI.HK", "指数简称": "恒生指数", "收盘价[20261208]": "22552.78", "涨跌幅[20261208]": 0.90},
+            {"指数代码": "@CCO.NQI", "指数简称": "纳斯达克综指"},
+            {"指数代码": "IXIC.GI", "指数简称": "纳斯达克综指", "收盘价": "23826.040", "涨跌幅": -1.492},
+        ],
+    }
+    monkeypatch.setattr(
+        "fin_arbiter.research.data.iwencai.requests.post",
+        lambda *args, **kwargs: _mock_resp(200, payload),
+    )
+
+    indices = client.fetch_global_indices()
+    assert indices == [
+        "恒生指数: 22552.78 (+0.90%)",
+        "纳斯达克综指: 23826.04 (-1.49%)",
+    ]
