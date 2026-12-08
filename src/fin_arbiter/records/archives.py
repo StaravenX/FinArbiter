@@ -117,6 +117,10 @@ def save_research_archive(
     persisted_response = response.model_copy(update={"archive": saved_receipt})
     response_payload = persisted_response.model_dump(mode="json")
 
+    resolved_model_info = dict(model_info) if model_info is not None else extract_model_info()
+    if response.token_usage is not None and "token_usage" not in resolved_model_info:
+        resolved_model_info["token_usage"] = response.token_usage.model_dump(mode="json")
+
     research = ResearchArchive(
         id=research_id,
         query=query,
@@ -125,7 +129,7 @@ def save_research_archive(
         completed_at=ensure_utc(completed_at) or completed_at,
         request_payload=request_payload,
         response_payload=response_payload,
-        model_info=model_info if model_info is not None else extract_model_info(),
+        model_info=resolved_model_info,
     )
 
     for i, (dec_id, report) in enumerate(zip(decision_ids, response.artifacts.arbitration_reports)):

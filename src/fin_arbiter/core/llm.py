@@ -90,7 +90,7 @@ def get_chat_model(
         "api_key": settings.openai_api_key or "EMPTY_API_KEY",
         "temperature": temperature,
     }
-    if ctx is not None:
+    if ctx is not None and ctx.enforce_budget:
         rem = ctx.remaining_timeout()
         if rem is not None:
             effective_timeout = min(timeout, rem)
@@ -217,8 +217,15 @@ def generate_structured_output[T: BaseModel](
                 ctx.remaining_timeout()
                 ctx.reserve_model_call(retrying=(attempt > 0))
             result = structured_llm.invoke(messages)
+            raw_msg = result.get("raw") if isinstance(result, dict) else result
+            if ctx is not None:
+                ctx.record_model_usage(
+                    messages=messages,
+                    raw_response=raw_msg,
+                    retrying=(attempt > 0),
+                )
             if isinstance(result, dict):
-                raw_args = _extract_raw_tool_args(result.get("raw"))
+                raw_args = _extract_raw_tool_args(raw_msg)
             return _validate_structured_result(
                 result,
                 response_model=response_model,
@@ -293,10 +300,16 @@ def chat_completion(
     if ctx is not None:
         ctx.remaining_timeout()
         ctx.reserve_model_call(retrying=False)
-    content = _extract_message_text(llm.invoke(messages))
+    response = llm.invoke(messages)
+    if ctx is not None:
+        ctx.record_model_usage(messages=messages, raw_response=response, retrying=False)
+    content = _extract_message_text(response)
     if not content.strip():
         if ctx is not None:
             ctx.remaining_timeout()
             ctx.reserve_model_call(retrying=True)
-        content = _extract_message_text(llm.invoke(messages))
+        response = llm.invoke(messages)
+        if ctx is not None:
+            ctx.record_model_usage(messages=messages, raw_response=response, retrying=True)
+        content = _extract_message_text(response)
     return content

@@ -19,7 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from fin_arbiter.core.config import settings
-from fin_arbiter.core.execution import check_execution_active
+from fin_arbiter.core.execution import check_execution_active, execution_stage_scope
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
 from fin_arbiter.memory.service import fetch_memory_evidence_for_judge
 from fin_arbiter.records.advice import check_execution_constraints
@@ -155,10 +155,11 @@ class FinArbiter:
             check_execution_active()
             t0 = time.perf_counter()
             tech_kwargs = {"generate_chart": True} if state.get("include_chart") else None
-            bundle: AnalystReportsBundle = await self.analyst_team.run_async(
-                stock_code=state["stock_code"],
-                technical_kwargs=tech_kwargs,
-            )
+            with execution_stage_scope("analysts"):
+                bundle: AnalystReportsBundle = await self.analyst_team.run_async(
+                    stock_code=state["stock_code"],
+                    technical_kwargs=tech_kwargs,
+                )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
             stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
             holding_ctx = state["holding_context"].model_copy(deep=True)
@@ -190,16 +191,18 @@ class FinArbiter:
                 extra_kwargs["supplementary_facts"] = sup_facts
             if evidence_text:
                 extra_kwargs["memory_evidence"] = evidence_text
-            debate_record: FullDebateRecord = await loop.run_in_executor(
-                None,
-                copy_context().run,
-                lambda: self.debate_arena.conduct_debate(
-                    stock_code=state["stock_code"],
-                    bundle=state["bundle"],
-                    holding_context=state["holding_context"],
-                    **extra_kwargs,
-                ),
-            )
+            with execution_stage_scope("debate"):
+                debate_ctx = copy_context()
+                debate_record: FullDebateRecord = await loop.run_in_executor(
+                    None,
+                    debate_ctx.run,
+                    lambda: self.debate_arena.conduct_debate(
+                        stock_code=state["stock_code"],
+                        bundle=state["bundle"],
+                        holding_context=state["holding_context"],
+                        **extra_kwargs,
+                    ),
+                )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
             stage_elapsed["debate"] = round(time.perf_counter() - t1, 2)
             return {
@@ -230,19 +233,21 @@ class FinArbiter:
                 mem_prov_dict = mem_prov.model_dump(mode="json")
             sup_facts = state.get("supplementary_facts")
             extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
-            decision: FinalArbitrationDecision = await loop.run_in_executor(
-                None,
-                copy_context().run,
-                lambda: self.judge.judge(
-                    stock_code=state["stock_code"],
-                    bundle=state["bundle"],
-                    debate_record=state["debate_record"],
-                    holding_context=state["holding_context"],
-                    current_price=state["bundle"].technical_fact.current_price,
-                    memory_evidence=evidence_text,
-                    **extra_kwargs,
-                ),
-            )
+            with execution_stage_scope("judgement"):
+                judge_ctx = copy_context()
+                decision: FinalArbitrationDecision = await loop.run_in_executor(
+                    None,
+                    judge_ctx.run,
+                    lambda: self.judge.judge(
+                        stock_code=state["stock_code"],
+                        bundle=state["bundle"],
+                        debate_record=state["debate_record"],
+                        holding_context=state["holding_context"],
+                        current_price=state["bundle"].technical_fact.current_price,
+                        memory_evidence=evidence_text,
+                        **extra_kwargs,
+                    ),
+                )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
             stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
             return {

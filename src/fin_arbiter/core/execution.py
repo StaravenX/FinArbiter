@@ -9,10 +9,18 @@ import contextlib
 import contextvars
 import threading
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
+
+from fin_arbiter.core.token_budget import (
+    TokenUsageLedger,
+    TokenUsageSummary,
+    estimate_messages_tokens,
+    extract_usage_from_message,
+)
 
 
 class ExecutionControlSignal(Exception):
@@ -55,6 +63,7 @@ class ExecutionContext:
         initial_usage: ExecutionBudgetUsage | None = None,
         is_cancelled_callback: Callable[[], bool] | None = None,
         on_budget_consume: Callable[[int, int], None] | None = None,
+        enforce_budget: bool = True,
     ) -> None:
         self.task_id = task_id
         if deadline is not None:
@@ -68,8 +77,10 @@ class ExecutionContext:
         self.usage = initial_usage or ExecutionBudgetUsage()
         self._is_cancelled_callback = is_cancelled_callback
         self._on_budget_consume = on_budget_consume
+        self.enforce_budget = enforce_budget
         self._lock = threading.Lock()
         self._cancelled = False
+        self._token_ledger = TokenUsageLedger()
 
     def mark_cancelled(self) -> None:
         """在内存中标记取消意图。"""
@@ -108,11 +119,11 @@ class ExecutionContext:
         """在发起模型请求前原子预占调用预算与重试预算。"""
         self.check_active()
         with self._lock:
-            if self.usage.model_calls >= self.budget.max_model_calls:
+            if self.enforce_budget and self.usage.model_calls >= self.budget.max_model_calls:
                 raise BudgetExhaustedError(
                     f"模型调用次数达到上限: {self.usage.model_calls}/{self.budget.max_model_calls}"
                 )
-            if retrying and self.usage.retries >= self.budget.max_retries:
+            if self.enforce_budget and retrying and self.usage.retries >= self.budget.max_retries:
                 raise BudgetExhaustedError(
                     f"模型重试次数达到上限: {self.usage.retries}/{self.budget.max_retries}"
                 )
@@ -126,15 +137,82 @@ class ExecutionContext:
             with contextlib.suppress(Exception):
                 self._on_budget_consume(current_calls, current_retries)
 
+    def record_model_usage(
+        self,
+        *,
+        messages: Sequence[Any],
+        raw_response: Any,
+        stage: str | None = None,
+        retrying: bool = False,
+    ) -> None:
+        """从模型输入消息与原始响应提取并记录 Token 用量。"""
+        in_tok, out_tok, cached_tok = extract_usage_from_message(raw_response)
+        self.record_token_usage(
+            stage=stage,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            estimated_input_tokens=estimate_messages_tokens(messages),
+            estimated_output_tokens=(
+                estimate_messages_tokens([raw_response]) if raw_response is not None else 0
+            ),
+            retrying=retrying,
+        )
+
+    def record_token_usage(
+        self,
+        *,
+        stage: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        estimated_input_tokens: int = 0,
+        estimated_output_tokens: int = 0,
+        retrying: bool = False,
+    ) -> None:
+        """向当前上下文账本记录一次模型调用的真实与估算 Token 用量。"""
+        resolved_stage = stage or get_current_execution_stage()
+        self._token_ledger.record_call(
+            stage=resolved_stage,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            estimated_input_tokens=estimated_input_tokens,
+            estimated_output_tokens=estimated_output_tokens,
+            retrying=retrying,
+        )
+
+    def export_token_usage(self) -> TokenUsageSummary:
+        """导出当前上下文累计 Token 用量快照。"""
+        return self._token_ledger.export_summary()
+
 
 _current_execution_context: contextvars.ContextVar[ExecutionContext | None] = (
     contextvars.ContextVar("current_execution_context", default=None)
+)
+_current_execution_stage: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_execution_stage", default="default"
 )
 
 
 def get_current_execution_context() -> ExecutionContext | None:
     """获取当前协程或线程中的执行控制上下文。"""
     return _current_execution_context.get()
+
+
+def get_current_execution_stage() -> str:
+    """获取当前协程或线程中的执行阶段标签。"""
+    return _current_execution_stage.get()
+
+
+@contextmanager
+def execution_stage_scope(stage: str) -> Generator[str]:
+    """绑定执行阶段标签到当前上下文变量。"""
+    token = _current_execution_stage.set(stage)
+    try:
+        yield stage
+    finally:
+        _current_execution_stage.reset(token)
 
 
 def check_execution_active() -> None:

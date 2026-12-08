@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import before_model
+from langchain.agents.middleware import wrap_model_call
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -30,8 +30,9 @@ from fin_arbiter.agent.schema import (
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
 from fin_arbiter.core.execution import (
+    ExecutionContext,
     ExecutionControlSignal,
-    check_execution_active,
+    execution_context_scope,
     get_current_execution_context,
 )
 from fin_arbiter.core.llm import get_chat_model
@@ -338,12 +339,29 @@ def _record_tool_artifact(
     return None
 
 
-@before_model
-def _execution_control_guard(state: Any, runtime: Any) -> None:
-    """每次调度模型调用前校验执行激活状态并预占预算。"""
+@wrap_model_call
+async def _execution_control_guard(request: Any, handler: Any) -> Any:
+    """每次调度模型调用前预占预算，返回后统一记入 Token 用量账本。"""
     ctx = get_current_execution_context()
     if ctx is not None:
         ctx.reserve_model_call(retrying=False)
+    response = await handler(request)
+    if ctx is not None:
+        req_messages = list(request.messages)
+        if request.system_message is not None:
+            req_messages.insert(0, request.system_message)
+        result_msgs = getattr(response, "result", None)
+        raw_msg = (
+            result_msgs[-1]
+            if isinstance(result_msgs, list) and result_msgs
+            else response
+        )
+        ctx.record_model_usage(
+            messages=req_messages,
+            raw_response=raw_msg,
+            stage="dispatcher",
+        )
+    return response
 
 
 class DispatcherAgent:
@@ -568,7 +586,12 @@ class DispatcherAgent:
     ) -> AsyncGenerator[DispatchStreamEvent]:
         """流式执行研究服务并推送思考、工具执行与最终总结事件。"""
         t_start = time.perf_counter()
-        check_execution_active()
+        existing_ctx = get_current_execution_context()
+        active_ctx = existing_ctx or ExecutionContext(
+            task_id=f"dispatch-{uuid.uuid4().hex[:8]}",
+            enforce_budget=False,
+        )
+        active_ctx.check_active()
 
         yield DispatchStreamEvent(
             event="think",
@@ -582,7 +605,8 @@ class DispatcherAgent:
             effective_thread_id = thread_id or str(uuid.uuid4())
             run_config["configurable"] = {"thread_id": effective_thread_id}
             if thread_id is not None:
-                existing_messages = await self._repair_dangling_tool_calls(run_config)
+                with execution_context_scope(active_ctx):
+                    existing_messages = await self._repair_dangling_tool_calls(run_config)
                 has_saved_thread = bool(existing_messages)
 
         messages: list[dict[str, Any]] = (
@@ -598,16 +622,26 @@ class DispatcherAgent:
         tool_rounds = 0
         screener_failed = False
         final_answer_text = ""
+        agent_stream = None
 
         try:
-            async for chunk in self.agent.astream(
-                {"messages": messages},
-                stream_mode="updates",
-                config=run_config,
-            ):
+            with execution_context_scope(active_ctx):
+                agent_stream = self.agent.astream(
+                    {"messages": messages},
+                    stream_mode="updates",
+                    config=run_config,
+                )
+                aiter_chunks = aiter(agent_stream)
+            while True:
+                with execution_context_scope(active_ctx):
+                    try:
+                        chunk = await anext(aiter_chunks)
+                    except StopAsyncIteration:
+                        break
+
                 for node, update in chunk.items():
                     if node == "model":
-                        check_execution_active()
+                        active_ctx.check_active()
                         msgs = update.get("messages", [])
                         if not msgs:
                             continue
@@ -692,7 +726,7 @@ class DispatcherAgent:
                             )
 
                     elif node == "tools":
-                        check_execution_active()
+                        active_ctx.check_active()
                         for tool_msg in update.get("messages", []):
                             tc_id = getattr(tool_msg, "tool_call_id", "")
                             t0, cached_name, fargs = tool_call_meta.get(
@@ -764,6 +798,10 @@ class DispatcherAgent:
             raise
         except GraphRecursionError:
             artifacts.exhausted = True
+        finally:
+            if agent_stream is not None and hasattr(agent_stream, "aclose"):
+                with execution_context_scope(active_ctx):
+                    await agent_stream.aclose()
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)
@@ -780,5 +818,6 @@ class DispatcherAgent:
                 tool_records=tool_records,
                 artifacts=artifacts,
                 total_elapsed=round(time.perf_counter() - t_start, 2),
+                token_usage=active_ctx.export_token_usage(),
             ).model_dump(),
         )

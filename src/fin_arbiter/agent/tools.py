@@ -12,7 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from fin_arbiter.agent.schema import ScreenerFailureResult
 from fin_arbiter.core.database import get_db_session
-from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
+from fin_arbiter.core.execution import (
+    ExecutionControlSignal,
+    execution_stage_scope,
+    get_current_execution_context,
+)
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.records.context import (
     build_stock_holding_context,
@@ -327,13 +331,14 @@ class DispatchToolExecutor:
         args = _FilterArguments.model_validate(kwargs)
         query = args.query.strip()
         try:
-            res = await asyncio.to_thread(
-                self.screener_pipeline.run,
-                user_query=query,
-                max_iterations=args.max_iterations,
-                trend_filter=args.trend_filter,
-                allow_relaxation=args.allow_relaxation,
-            )
+            with execution_stage_scope("screener"):
+                res = await asyncio.to_thread(
+                    self.screener_pipeline.run,
+                    user_query=query,
+                    max_iterations=args.max_iterations,
+                    trend_filter=args.trend_filter,
+                    allow_relaxation=args.allow_relaxation,
+                )
         except MarketSnapshotUnavailableError as exc:
             logger.warning("全市场行情快照数据源不可用: %s", exc)
             failure = ScreenerFailureResult(message=str(exc))
@@ -353,10 +358,11 @@ class DispatchToolExecutor:
         args = _AnalystArguments.model_validate(kwargs)
         code = args.stock_code.strip()
         try:
-            bundle: AnalystReportsBundle = await self.analyst_team.run_async(
-                stock_code=code,
-                dimensions=args.dimensions,
-            )
+            with execution_stage_scope("analysts"):
+                bundle: AnalystReportsBundle = await self.analyst_team.run_async(
+                    stock_code=code,
+                    dimensions=args.dimensions,
+                )
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except Exception as exc:
@@ -502,13 +508,14 @@ class DispatchToolExecutor:
             return "【联网检索参数错误】start_date 不能晚于 end_date。", None
 
         try:
-            res = await asyncio.to_thread(
-                self.web_search_handler,
-                args.query.strip(),
-                start_date=start_dt,
-                end_date=end_dt,
-                max_results=args.max_results,
-            )
+            with execution_stage_scope("web_search"):
+                res = await asyncio.to_thread(
+                    self.web_search_handler,
+                    args.query.strip(),
+                    start_date=start_dt,
+                    end_date=end_dt,
+                    max_results=args.max_results,
+                )
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except WebSearchUnavailableError as exc:

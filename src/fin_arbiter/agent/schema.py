@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fin_arbiter.core.token_budget import TokenUsageSummary
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.web_search import WebSearchResult
@@ -141,6 +142,9 @@ class DispatchResponse(BaseModel):
         default_factory=DispatchArtifacts, description="结构化业务底稿"
     )
     total_elapsed: float = Field(default=0.0, description="总耗时(秒)")
+    token_usage: TokenUsageSummary | None = Field(
+        default=None, description="全链路 Token 用量账本摘要"
+    )
     archive: ArchiveReceipt = Field(default_factory=ArchiveReceipt, description="持久化归档凭据")
 
 
