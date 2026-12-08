@@ -380,7 +380,10 @@ def _collect_outputs(
                 warnings.append(f"result.json 超过 {_MAX_RESULT_JSON_BYTES // 1024}KB 上限，已忽略")
                 continue
             try:
-                parsed = json.loads(resolved_entry.read_text(encoding="utf-8"))
+                parsed = json.loads(
+                    resolved_entry.read_text(encoding="utf-8"),
+                    parse_constant=lambda _: None,
+                )
                 if isinstance(parsed, (dict, list)):
                     structured_output = parsed
                 else:

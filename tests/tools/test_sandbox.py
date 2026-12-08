@@ -302,6 +302,29 @@ def test_collect_outputs_skips_invalid_json_oversize_and_symlink(tmp_path: Path)
     assert any("too_big.png" in w for w in warnings)
 
 
+def test_collect_outputs_normalizes_nan_and_infinity_to_none(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    persist_dir = tmp_path / "persist"
+    out_dir.mkdir()
+    (out_dir / "result.json").write_text(
+        '{"rows": [{"date": "2025-11-27", "close": 521.81, "chg_pct": NaN, "inf": Infinity, "ninf": -Infinity}]}',
+        encoding="utf-8",
+    )
+
+    warnings: list[str] = []
+    structured, _charts = _collect_outputs(
+        temp_output_dir=out_dir,
+        persist_dir=persist_dir,
+        run_id="r2",
+        warnings=warnings,
+    )
+    assert structured == {
+        "rows": [{"date": "2025-11-27", "close": 521.81, "chg_pct": None, "inf": None, "ninf": None}]
+    }
+    assert json.dumps(structured, allow_nan=False)
+    assert warnings == []
+
+
 @pytest.mark.asyncio
 async def test_tool_executor_run_python_analysis_success_and_unavailable():
     ok_result = PythonAnalysisResult(
