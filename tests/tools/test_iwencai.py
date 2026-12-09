@@ -129,30 +129,56 @@ def test_iwencai_enrichment_parsers(monkeypatch: pytest.MonkeyPatch):
     }
 
 
-def test_iwencai_news_bundle_merges_attribution_and_filters_stale(monkeypatch: pytest.MonkeyPatch):
-    """验证资讯采掘合并近期归因/产业链报道并剔除超90天旧文。"""
+def test_iwencai_news_bundle_single_news_call_cleans_source_and_filters_stale(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证资讯采掘单次并发合并新闻与归因、清洗过长来源名并按日期倒序剔除过期旧文与旧研报。"""
     client = IwencaiClient(api_key="test-key")
+    news_search_calls = 0
 
     def _fake_post(url, headers=None, json=None, timeout=None):
+        nonlocal news_search_calls
         sid = (headers or {}).get("X-Claw-Skill-Id")
         if url.endswith("/v1/comprehensive/search"):
-            q = (json or {}).get("query", "")
-            if "涨跌原因" in q:
+            if sid == "news-search":
+                news_search_calls += 1
                 return _mock_resp(
                     200,
                     {
                         "status_code": 0,
                         "data": [
-                            {"title": "常规新闻", "summary": "重复应去重", "publish_date": "2026-12-07"},
-                            {"title": "两年前旧闻", "summary": "应被时效过滤", "publish_date": "2024-10-25"},
-                            {"title": "海外算力产业链整理", "summary": "英伟达链动态", "publish_date": "2026-11-26"},
+                            {
+                                "title": "旧归因报道",
+                                "summary": "应被90天过滤",
+                                "publish_date": "2024-10-25",
+                                "source_original": "新浪财经",
+                            },
+                            {
+                                "title": "海外算力产业链整理",
+                                "summary": "英伟达链动态",
+                                "publish_date": "2026-11-26",
+                                "source_original": "这是一个错误塞入正文导致长度超过二十个字的网页原始内容而不是媒体来源名称",
+                                "data_source": "财联社",
+                            },
+                            {
+                                "title": "常规新闻",
+                                "summary": "公司最新动态",
+                                "publish_date": "2026-12-07",
+                                "source_original": "证券时报",
+                            },
                         ],
                     },
                 )
-            if sid == "news-search":
+            if sid == "research-report-search":
                 return _mock_resp(
                     200,
-                    {"status_code": 0, "data": [{"title": "常规新闻", "summary": "公司最新动态", "publish_date": "2026-12-07"}]},
+                    {
+                        "status_code": 0,
+                        "data": [
+                            {"title": "两年前旧研报", "summary": "过时目标价", "publish_date": "2025-08-28"},
+                            {"title": "近期深度研报", "summary": "28年订单可见", "publish_date": "2026-11-01"},
+                        ],
+                    },
                 )
             return _mock_resp(200, {"status_code": 0, "data": []})
         return _mock_resp(200, {"status_code": 0, "columns": [], "datas": []})
@@ -160,12 +186,14 @@ def test_iwencai_news_bundle_merges_attribution_and_filters_stale(monkeypatch: p
     monkeypatch.setattr("fin_arbiter.research.data.iwencai.requests.post", _fake_post)
 
     bundle = client.fetch_news_bundle("300308", as_of_date="2026-12-08")
+    assert news_search_calls == 1
     assert bundle is not None
-    joined = "\n".join(bundle["headline_summaries"])
     assert len(bundle["headline_summaries"]) == 2
-    assert "常规新闻" in joined
-    assert "海外算力产业链整理" in joined
-    assert "两年前旧闻" not in joined
+    # 按日期倒序排列且清洗脏来源
+    assert bundle["headline_summaries"][0].startswith("[证券时报 2026-12-07] 常规新闻")
+    assert bundle["headline_summaries"][1].startswith("[财联社 2026-11-26] 海外算力产业链整理")
+    assert len(bundle["industry_macro_events"]) == 1
+    assert "近期深度研报" in bundle["industry_macro_events"][0]
 
 
 def test_iwencai_fetch_global_indices_dedups_and_skips_incomplete(monkeypatch: pytest.MonkeyPatch):

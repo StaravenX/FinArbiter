@@ -29,6 +29,7 @@ from fin_arbiter.research.data.web_search import (
     WebSearchResult,
     WebSearchUnavailableError,
     format_web_search_summary,
+    is_web_search_configured,
     run_web_fact_search,
 )
 from fin_arbiter.research.judgement.schema import ArbitrationResult
@@ -236,7 +237,8 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
         _AnalystArguments,
         (
             "对单只 A 股按需并发调用指定维度分析师（fundamental/technical/sentiment/news），"
-            "仅做事实采掘与研报解读，不触发多空辩论与买卖评估；仅在全面分析时留空 dimensions。"
+            "仅做事实采掘与研报解读（含财经垂直资讯、7×24 全球快讯与外盘快照）；"
+            "个股近期动态与异动归因优先调用此工具，全面分析时留空 dimensions。"
         ),
     ),
     (
@@ -256,8 +258,8 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
         "web_search",
         _WebSearchArguments,
         (
-            "联网检索相关动态与突发事件客观事实，"
-            "自动过滤越界日期并剥离看多/看空网文情绪；仅作增量事实补充，不可替代量化行情与财报数据。"
+            "联网检索垂直接口未覆盖的政策草案、产业动态与海外关联事件，"
+            "按时间窗过滤并直出财经报道/研报摘要；仅作增量补充，不替代量化行情与财报数据。"
         ),
     ),
     (
@@ -384,8 +386,20 @@ class DispatchToolExecutor:
                 f"资金情绪解读: 主力意图={bundle.sentiment_report.main_force_intent}，"
                 f"{bundle.sentiment_report.summary}"
             )
+        if bundle.news_fact and bundle.news_fact.global_market_snapshot:
+            parts.append(f"外盘基准: {'；'.join(bundle.news_fact.global_market_snapshot)}")
         if bundle.news_report:
-            parts.append(f"消息舆情解读: {bundle.news_report.summary}")
+            nr = bundle.news_report
+            news_parts = [f"消息舆情解读: {nr.summary}"]
+            if nr.macro_policy_impact:
+                news_parts.append(f"宏观与传导: {nr.macro_policy_impact}")
+            if nr.catalysts_and_risks:
+                news_parts.append(f"催化与隐患: {nr.catalysts_and_risks}")
+            if nr.bullish_signals:
+                news_parts.append(f"偏多信号: {'；'.join(nr.bullish_signals[:2])}")
+            if nr.bearish_signals:
+                news_parts.append(f"偏空风险: {'；'.join(nr.bearish_signals[:2])}")
+            parts.append(" | ".join(news_parts))
 
         return "\n".join(parts), bundle
 
@@ -496,7 +510,7 @@ class DispatchToolExecutor:
         return "\n".join(lines), res
 
     async def web_search(self, **kwargs: Any) -> tuple[str, Any]:
-        """执行联网客观事实检索（带时间窗过滤与去观点化提炼）。"""
+        """执行联网资讯检索并按时间窗过滤直出摘要。"""
         args = _WebSearchArguments.model_validate(kwargs)
         try:
             start_dt = date.fromisoformat(args.start_date.strip()) if args.start_date else None
@@ -508,14 +522,13 @@ class DispatchToolExecutor:
             return "【联网检索参数错误】start_date 不能晚于 end_date。", None
 
         try:
-            with execution_stage_scope("web_search"):
-                res = await asyncio.to_thread(
-                    self.web_search_handler,
-                    args.query.strip(),
-                    start_date=start_dt,
-                    end_date=end_dt,
-                    max_results=args.max_results,
-                )
+            res = await asyncio.to_thread(
+                self.web_search_handler,
+                args.query.strip(),
+                start_date=start_dt,
+                end_date=end_dt,
+                max_results=args.max_results,
+            )
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except WebSearchUnavailableError as exc:
@@ -660,6 +673,12 @@ class DispatchToolExecutor:
         """创建绑定当前执行器的 LangChain 原生工具列表。"""
         tools: list[BaseTool] = []
         for name, schema, description in _TOOL_SPECS:
+            if (
+                name == "web_search"
+                and getattr(self, "web_search_handler", run_web_fact_search) is run_web_fact_search
+                and not is_web_search_configured()
+            ):
+                continue
             fn = getattr(self, name)
 
             async def _invoke(

@@ -130,8 +130,8 @@ def test_fetch_news_fact_prefers_iwencai_and_falls_back_per_channel(monkeypatch)
     assert "风险事件 1 条" in fact.summary
 
 
-def test_fetch_global_market_snapshot_iwencai_and_sina_fallback(monkeypatch):
-    """验证外盘基准快照优先问财、不足时新浪兜底并支持 TTL 缓存。"""
+def test_fetch_global_market_snapshot_sina_primary_and_iwencai_fallback(monkeypatch):
+    """验证外盘基准快照以新浪免费源为主（零问财额度）、不足时问财兜底并支持 TTL 缓存。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -139,13 +139,16 @@ def test_fetch_global_market_snapshot_iwencai_and_sina_fallback(monkeypatch):
 
     news_mod._live_cache.clear()
     monkeypatch.setattr(news_mod.iwencai_client, "_explicit_api_key", "test-key")
-    monkeypatch.setattr(
-        news_mod.iwencai_client,
-        "fetch_global_indices",
-        lambda: ["纳斯达克综指: 23826.04 (-1.49%)"],
-    )
+    iw_calls = 0
 
-    class _FakeResp:
+    def _fake_iw_indices():
+        nonlocal iw_calls
+        iw_calls += 1
+        return ["道琼斯工业平均: 50486.11 (+0.13%)", "纳斯达克综指: 23915.40 (+0.38%)"]
+
+    monkeypatch.setattr(news_mod.iwencai_client, "fetch_global_indices", _fake_iw_indices)
+
+    class _FullSinaResp:
         text = (
             'var hq_str_gb_ixic="纳斯达克,23826.04,-1.49,2026-12-08";\n'
             'var hq_str_gb_inx="标普500指数,7222.54,-1.02,2026-12-08";\n'
@@ -155,24 +158,42 @@ def test_fetch_global_market_snapshot_iwencai_and_sina_fallback(monkeypatch):
         def raise_for_status(self):
             return None
 
-    calls = 0
+    sina_calls = 0
 
-    def _fake_get(self, url, **kwargs):
-        nonlocal calls
-        calls += 1
-        return _FakeResp()
+    def _fake_get_full(self, url, **kwargs):
+        nonlocal sina_calls
+        sina_calls += 1
+        return _FullSinaResp()
 
-    monkeypatch.setattr(news_mod.requests.Session, "get", _fake_get)
+    monkeypatch.setattr(news_mod.requests.Session, "get", _fake_get_full)
 
     snap1 = news_mod.fetch_global_market_snapshot()
     snap2 = news_mod.fetch_global_market_snapshot()
 
-    assert calls == 1
+    assert sina_calls == 1
+    assert iw_calls == 0
     assert snap1 == snap2
     assert snap1 == [
-        "纳斯达克综指: 23826.04 (-1.49%)",
+        "纳斯达克: 23826.04 (-1.49%)",
         "标普500指数: 7222.54 (-1.02%)",
         "恒生指数: 22552.78 (+0.90%)",
+    ]
+
+    # 当新浪返回不足 3 项时触发问财补充，按核心标签去重
+    news_mod._live_cache.clear()
+
+    class _PartialSinaResp:
+        text = 'var hq_str_gb_ixic="纳斯达克,23826.04,-1.49,2026-12-08";\n'
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(news_mod.requests.Session, "get", lambda self, url, **kw: _PartialSinaResp())
+    merged = news_mod.fetch_global_market_snapshot()
+    assert iw_calls == 1
+    assert merged == [
+        "纳斯达克: 23826.04 (-1.49%)",
+        "道琼斯工业平均: 50486.11 (+0.13%)",
     ]
 
     # 历史基准日不拉取实时外盘与快讯（PIT 防穿越），当日基准日自动附带

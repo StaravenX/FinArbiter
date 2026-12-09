@@ -97,24 +97,31 @@ def _fetch_sina_global_indices() -> list[tuple[str, str]]:
     return parsed
 
 
+def _match_index_tag(text: str) -> str:
+    for _, tag in _INDEX_TAGS:
+        if tag in text:
+            return tag
+    return text.split(":", 1)[0].strip()
+
+
 def fetch_global_market_snapshot() -> list[str]:
-    """获取跨行业通用外盘基准指数最新快照（问财为主、新浪接口兜底）。"""
+    """获取跨行业通用外盘基准指数最新快照（新浪免费接口为主、问财兜底）。"""
 
     def _load() -> list[str]:
-        items: list[str] = []
-        if iwencai_client.is_enabled:
-            items = iwencai_client.fetch_global_indices() or []
-        if len(items) >= 3:
+        items = [text for _, text in _fetch_sina_global_indices()]
+        if len(items) >= 3 or not iwencai_client.is_enabled:
             return items
 
-        sina_items = _fetch_sina_global_indices()
+        iw_items = iwencai_client.fetch_global_indices() or []
         if not items:
-            return [text for _, text in sina_items]
+            return iw_items
 
-        joined = " ".join(items)
+        covered_tags = {_match_index_tag(text) for text in items}
         merged = list(items)
-        for tag, text in sina_items:
-            if tag not in joined:
+        for text in iw_items:
+            tag = _match_index_tag(text)
+            if tag not in covered_tags:
+                covered_tags.add(tag)
                 merged.append(text)
         return merged
 

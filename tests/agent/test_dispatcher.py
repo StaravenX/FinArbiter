@@ -229,12 +229,17 @@ async def test_tool_executor_arbitrate_concurrency_limit(mock_arbitration_result
 
 
 @pytest.mark.asyncio
-async def test_create_tools_returns_native_tools():
+async def test_create_tools_returns_native_tools(monkeypatch):
+    from fin_arbiter.core import config as config_module
+
     engine = MagicMock()
     engine.resolve_stock_code.return_value = [
         {"stock_code": "600519", "stock_name": "贵州茅台", "current_price": 1680.0, "industry": "白酒"}
     ]
     executor = DispatchToolExecutor(screener_engine=engine)
+
+    monkeypatch.setattr(config_module.settings, "web_search_provider", "eastmoney")
+    monkeypatch.setattr(config_module.settings, "web_search_api_key", "em-test-key")
     tools = executor.create_tools()
 
     assert [t.name for t in tools] == [
@@ -255,6 +260,11 @@ async def test_create_tools_returns_native_tools():
     )
     assert "600519" in msg.content
     assert msg.artifact[0]["stock_code"] == "600519"
+
+    # 未配置联网搜索 Key 时自动省略 web_search 工具
+    monkeypatch.setattr(config_module.settings, "web_search_api_key", "")
+    tools_without_ws = executor.create_tools()
+    assert "web_search" not in [t.name for t in tools_without_ws]
 
 
 @pytest.mark.asyncio
@@ -719,3 +729,22 @@ async def test_dispatcher_streams_thinking_steps_and_sandbox_code():
     assert "先算60日最大回撤" in complete_ev.data["thinking_steps"][0]["reasoning"]
     assert complete_ev.data["thinking_steps"][0]["code_blocks"][0]["code"] == py_code
     assert complete_ev.data["artifacts"]["analysis_results"][0]["code"] == py_code
+
+
+@pytest.mark.asyncio
+async def test_tool_executor_run_analysts_exposes_news_and_global_snapshot(mock_analyst_bundle):
+    """验证 run_analysts 工具返回值向主控透出外盘基准及消息面宏观与风险要点。"""
+    enriched = mock_analyst_bundle.model_copy(deep=True)
+    enriched.news_fact.global_market_snapshot = ["纳斯达克: 23826.04 (-1.49%)"]
+    enriched.news_report.macro_policy_impact = "海外算力链短期受纳指回调情绪传导"
+    enriched.news_report.catalysts_and_risks = "关注 1.6T 放量与关税边界"
+    enriched.news_report.bearish_signals = ["北美需求预期扰动"]
+
+    analyst_team = MagicMock()
+    analyst_team.run_async = AsyncMock(return_value=enriched)
+    executor = DispatchToolExecutor(analyst_team=analyst_team)
+
+    summary, _ = await executor.run_analysts(stock_code="600519")
+    assert "外盘基准: 纳斯达克: 23826.04 (-1.49%)" in summary
+    assert "宏观与传导: 海外算力链短期受纳指回调情绪传导" in summary
+    assert "偏空风险: 北美需求预期扰动" in summary

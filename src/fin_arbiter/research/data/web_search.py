@@ -1,8 +1,7 @@
-"""模型无关的联网客观事实检索、时间窗防穿越过滤与去观点化提炼模块。"""
+"""中文联网资讯检索与 Point-in-Time 时间窗过滤模块。"""
 
 from __future__ import annotations
 
-import logging
 import re
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
@@ -12,25 +11,41 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import requests
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import ExecutionControlSignal, check_execution_active
-from fin_arbiter.core.llm import generate_structured_output
-
-logger = logging.getLogger(__name__)
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _WEB_SEARCH_TIMEOUT = 15.0
-_MAX_DISTILL_SNIPPET_CHARS = 1000
-_MAX_DISTILLED_FACTS = 8
+_MAX_FACT_CHARS = 480
+_MAX_OUTPUT_FACTS = 8
+_WHITESPACE_RE = re.compile(r"\s+")
 _ZH_DATE_RE = re.compile(r"(20\d{2}|19\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _SEP_DATE_RE = re.compile(r"(20\d{2}|19\d{2})[-/](\d{1,2})[-/](\d{1,2})")
 _COMPACT_DATE_RE = re.compile(r"\b(20\d{2}|19\d{2})(\d{2})(\d{2})\b")
 
-FactCategory = Literal["INDUSTRY", "COMPANY_EVENT", "POLICY", "SUPPLY_CHAIN", "OTHER"]
+FactCategory = Literal[
+    "NEWS",
+    "REPORT",
+    "ANNOUNCEMENT",
+    "INDUSTRY",
+    "COMPANY_EVENT",
+    "POLICY",
+    "SUPPLY_CHAIN",
+    "OTHER",
+]
+
+_DEFAULT_URLS: dict[str, str] = {
+    "eastmoney": "https://mkapi2.dfcfs.com/finskillshub/api/claw/news-search",
+    "baidu": "https://qianfan.baidubce.com/v2/ai_search/web_search",
+    "bocha": "https://api.bochaai.com/v1/web-search",
+}
+
+_EASTMONEY_TYPE_MAP: dict[str, FactCategory] = {
+    "REPORT": "REPORT",
+    "ANNOUNCEMENT": "ANNOUNCEMENT",
+}
 
 
 class WebSearchUnavailableError(RuntimeError):
@@ -45,20 +60,21 @@ class RawSearchHit(BaseModel):
     snippet: str = Field(default="")
     source: str = Field(default="")
     published_date: str | None = Field(default=None, description="标准化发布日期 YYYY-MM-DD")
+    category: FactCategory = Field(default="NEWS")
 
 
 class ExtractedWebFact(BaseModel):
-    """经去观点化提炼的可核验联网客观事实。"""
+    """按时间窗过滤与清洗去重后的联网检索摘要条目。"""
 
     event_date: str = Field(default="未知", description="事件发生日期 YYYY-MM-DD 或 '未知'")
-    category: FactCategory = Field(default="OTHER", description="事实类别")
-    fact: str = Field(..., min_length=1, description="客观事件或数据描述，剥离看多/看空观点")
+    category: FactCategory = Field(default="NEWS", description="资讯类别")
+    fact: str = Field(..., min_length=1, description="清洗裁剪后的标题与摘要正文")
     source: str = Field(default="", description="信源站点或发布方")
-    url: str = Field(default="", description="可核验原文链接")
+    url: str = Field(default="", description="原文链接")
 
 
 class WebSearchResult(BaseModel):
-    """联网客观事实检索最终产物。"""
+    """联网资讯检索最终产物。"""
 
     query: str
     provider: str
@@ -69,21 +85,6 @@ class WebSearchResult(BaseModel):
     facts: list[ExtractedWebFact] = Field(default_factory=list)
     summary: str = Field(default="")
     limitations: list[str] = Field(default_factory=list)
-
-
-class _DistilledFactItem(BaseModel):
-    hit_index: int | None = Field(default=None, ge=1, description="对应原始条目序号 [1..N]")
-    event_date: str = Field(default="未知", description="事件发生日期 YYYY-MM-DD 或 '未知'")
-    category: FactCategory = Field(default="OTHER", description="事实类别")
-    fact: str = Field(..., min_length=1, description="客观事件或数据描述，剥离看多/看空观点")
-    source: str = Field(default="", description="信源站点或发布方")
-    url: str = Field(default="", description="可核验原文链接")
-
-
-class _DistilledFactsOutput(BaseModel):
-    facts: list[_DistilledFactItem] = Field(default_factory=list)
-    filtered_opinion_count: int = Field(default=0, ge=0)
-    summary: str = Field(default="")
 
 
 class SearchProvider(Protocol):
@@ -99,7 +100,11 @@ class SearchProvider(Protocol):
         end_date: date | None = None,
         max_results: int = 8,
     ) -> list[RawSearchHit]:
-        """执行网页检索并返回原始命中列表。"""
+        """执行检索并返回原始命中列表。"""
+
+
+def _normalize_whitespace(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
 
 
 def _extract_host(url: str) -> str:
@@ -202,14 +207,24 @@ def _request_json(
     return data
 
 
-_DEFAULT_URLS: dict[str, str] = {
-    "bocha": "https://api.bochaai.com/v1/web-search",
-    "tavily": "https://api.tavily.com/search",
-}
+def _baidu_recency_filter(start_date: date | None) -> str | None:
+    if start_date is None:
+        return None
+    days_ago = (datetime.now(_SHANGHAI_TZ).date() - start_date).days
+    if days_ago <= 7:
+        return "week"
+    if days_ago <= 31:
+        return "month"
+    if days_ago <= 183:
+        return "semiyear"
+    if days_ago <= 366:
+        return "year"
+    # 超过 1 年的历史 PIT 窗口不传 recency 过滤器，避免近端窗口提前截断历史条目
+    return None
 
 
 class HttpSearchProvider:
-    """统一 HTTP 联网搜索适配器（支持 Bocha / Tavily）。"""
+    """统一 HTTP 中文联网搜索适配器（支持 Eastmoney / Baidu / Bocha）。"""
 
     def __init__(self, provider_name: str, api_key: str, base_url: str = "") -> None:
         key = provider_name.strip().lower()
@@ -217,11 +232,128 @@ class HttpSearchProvider:
             raise WebSearchUnavailableError(f"不支持的联网检索提供方: {provider_name}")
         clean_key = api_key.strip()
         if not clean_key:
-            raise WebSearchUnavailableError(f"使用 {key.capitalize()} 搜索必须配置 WEB_SEARCH_API_KEY")
+            raise WebSearchUnavailableError(f"使用 {key} 搜索必须配置 WEB_SEARCH_API_KEY")
 
         self.provider_name = key
         self.api_key = clean_key
         self.base_url = base_url.strip() or _DEFAULT_URLS[key]
+
+    def _build_request(
+        self,
+        query: str,
+        *,
+        start_date: date | None,
+        end_date: date | None,
+        max_results: int,
+    ) -> tuple[dict[str, str], dict[str, Any]]:
+        if self.provider_name == "eastmoney":
+            return (
+                {"Content-Type": "application/json", "apikey": self.api_key},
+                {"query": query},
+            )
+        if self.provider_name == "baidu":
+            body: dict[str, Any] = {
+                "messages": [{"role": "user", "content": query}],
+                "edition": "standard",
+                "search_source": "baidu_search_v2",
+                "resource_type_filter": [{"type": "web", "top_k": max_results}],
+            }
+            if recency := _baidu_recency_filter(start_date):
+                body["search_recency_filter"] = recency
+            return (
+                {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+                body,
+            )
+
+        bocha_body: dict[str, Any] = {"query": query, "summary": True, "count": max_results}
+        if start_date is not None:
+            eff_end = end_date or datetime.now(_SHANGHAI_TZ).date()
+            bocha_body["freshness"] = (
+                start_date.isoformat()
+                if start_date == eff_end
+                else f"{start_date.isoformat()}..{eff_end.isoformat()}"
+            )
+        return (
+            {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            bocha_body,
+        )
+
+    def _parse_response(self, data: dict[str, Any], *, max_results: int) -> list[RawSearchHit]:
+        if self.provider_name == "eastmoney":
+            status = data.get("status")
+            if status not in (0, None):
+                msg = data.get("message") or f"status={status}"
+                raise WebSearchUnavailableError(f"Eastmoney 检索返回异常: {msg}")
+            d1 = data.get("data") if isinstance(data.get("data"), dict) else {}
+            d2 = d1.get("data") if isinstance(d1.get("data"), dict) else {}
+            llm_resp = d2.get("llmSearchResponse") if isinstance(d2.get("llmSearchResponse"), dict) else {}
+            raw_items = llm_resp.get("data")
+        elif self.provider_name == "baidu":
+            if data.get("code") and "references" not in data:
+                msg = data.get("message") or f"code={data.get('code')}"
+                raise WebSearchUnavailableError(f"Baidu 检索返回异常: {msg}")
+            raw_items = data.get("references")
+        else:
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            pages = inner.get("webPages") if isinstance(inner.get("webPages"), dict) else {}
+            raw_items = pages.get("value")
+
+        items = raw_items if isinstance(raw_items, list) else []
+        hits: list[RawSearchHit] = []
+        for item in items[:max_results]:
+            if not isinstance(item, dict):
+                continue
+            if self.provider_name == "eastmoney":
+                url = str(item.get("jumpUrl") or item.get("url") or "").strip()
+                title = _normalize_whitespace(str(item.get("title") or ""))
+                snippet = _normalize_whitespace(str(item.get("content") or item.get("trunk") or ""))
+                source = str(item.get("insName") or item.get("source") or _extract_host(url)).strip()
+                pub = parse_published_date(item.get("date")) or _extract_date_from_url(url)
+                info_type = str(item.get("informationType") or "").strip().upper()
+                category: FactCategory = _EASTMONEY_TYPE_MAP.get(info_type, "NEWS")
+            elif self.provider_name == "baidu":
+                url = str(item.get("url") or "").strip()
+                title = _normalize_whitespace(str(item.get("title") or ""))
+                snippet = _normalize_whitespace(str(item.get("content") or item.get("snippet") or ""))
+                source = str(item.get("website") or _extract_host(url)).strip()
+                pub = (
+                    parse_published_date(item.get("date"))
+                    or _extract_date_from_url(url)
+                    or parse_published_date(snippet[:160])
+                )
+                category = "NEWS"
+            else:
+                url = str(item.get("url") or "").strip()
+                title = _normalize_whitespace(str(item.get("name") or item.get("title") or ""))
+                snippet = _normalize_whitespace(
+                    str(item.get("summary") or item.get("content") or item.get("snippet") or "")
+                )
+                source = str(item.get("siteName") or item.get("source") or _extract_host(url)).strip()
+                pub = (
+                    next(
+                        (
+                            d
+                            for v in (item.get("datePublished"), item.get("dateLastCrawled"))
+                            if (d := parse_published_date(v))
+                        ),
+                        None,
+                    )
+                    or _extract_date_from_url(url)
+                    or parse_published_date(snippet[:160])
+                )
+                category = "NEWS"
+
+            hits.append(
+                RawSearchHit(
+                    title=title,
+                    url=url,
+                    snippet=snippet,
+                    source=source,
+                    published_date=pub.isoformat() if pub else None,
+                    category=category,
+                )
+            )
+        return hits
 
     def search(
         self,
@@ -231,61 +363,28 @@ class HttpSearchProvider:
         end_date: date | None = None,
         max_results: int = 8,
     ) -> list[RawSearchHit]:
-        is_bocha = self.provider_name == "bocha"
-        if is_bocha:
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            }
-            body: dict[str, Any] = {"query": query, "summary": True, "count": max_results}
-        else:
-            headers = {"Content-Type": "application/json"}
-            body = {
-                "api_key": self.api_key,
-                "query": query,
-                "max_results": max_results,
-                "include_answer": False,
-            }
-            if start_date is not None:
-                body["start_date"] = start_date.isoformat()
-            if end_date is not None:
-                body["end_date"] = end_date.isoformat()
-
+        headers, body = self._build_request(
+            query,
+            start_date=start_date,
+            end_date=end_date,
+            max_results=max_results,
+        )
         data = _request_json(
             self.base_url,
             headers=headers,
             json_body=body,
             provider_label=self.provider_name.capitalize(),
         )
-        if is_bocha:
-            inner = data.get("data") if isinstance(data.get("data"), dict) else data
-            pages = inner.get("webPages") if isinstance(inner.get("webPages"), dict) else {}
-            raw_items = pages.get("value")
-        else:
-            raw_items = data.get("results")
-        items = raw_items if isinstance(raw_items, list) else []
+        return self._parse_response(data, max_results=max_results)
 
-        hits: list[RawSearchHit] = []
-        for item in items[:max_results]:
-            if not isinstance(item, dict):
-                continue
-            url = str(item.get("url") or "").strip()
-            raw_dates = (
-                (item.get("datePublished"), item.get("dateLastCrawled"))
-                if is_bocha
-                else (item.get("published_date"),)
-            )
-            pub = next((d for v in raw_dates if (d := parse_published_date(v))), None) or _extract_date_from_url(url)
-            hits.append(
-                RawSearchHit(
-                    title=str(item.get("name") or item.get("title") or "").strip(),
-                    url=url,
-                    snippet=str(item.get("summary") or item.get("content") or item.get("snippet") or "").strip(),
-                    source=str(item.get("siteName") or item.get("source") or _extract_host(url)).strip(),
-                    published_date=pub.isoformat() if pub else None,
-                )
-            )
-        return hits
+
+def is_web_search_configured() -> bool:
+    """判断当前是否配置了可用的联网检索后端与 API Key。"""
+    api_key = settings.web_search_api_key.strip()
+    if not api_key:
+        return False
+    provider = settings.web_search_provider.strip().lower() or "eastmoney"
+    return provider in _DEFAULT_URLS
 
 
 def build_default_search_provider() -> SearchProvider:
@@ -299,7 +398,7 @@ def build_default_search_provider() -> SearchProvider:
             raise WebSearchUnavailableError(
                 "未配置联网检索后端（请设置 WEB_SEARCH_PROVIDER 与 WEB_SEARCH_API_KEY）"
             )
-        provider = "bocha"
+        provider = "eastmoney"
 
     return HttpSearchProvider(provider_name=provider, api_key=api_key, base_url=base_url)
 
@@ -312,17 +411,20 @@ def filter_hits_by_date_window(
     strict_pit: bool = False,
     today: date | None = None,
 ) -> tuple[list[RawSearchHit], int]:
-    """按时间窗与 Point-in-Time 规则过滤网页结果并按 URL 去重。"""
+    """按时间窗与 Point-in-Time 规则过滤网页结果、去重并按日期降序排列。"""
     ref_today = today or datetime.now(_SHANGHAI_TZ).date()
     require_known_date = end_date is not None and (strict_pit or end_date < ref_today)
 
     kept: list[RawSearchHit] = []
-    seen_urls: set[str] = set()
+    seen_keys: set[str | tuple[str, str]] = set()
     filtered_out = 0
 
     for hit in hits:
         norm_url = hit.url.strip()
-        if norm_url and norm_url in seen_urls:
+        norm_title = _normalize_whitespace(hit.title)
+        norm_snippet = _normalize_whitespace(hit.snippet)
+        dedup_key: str | tuple[str, str] = norm_url if norm_url else (norm_title, norm_snippet[:80])
+        if dedup_key and dedup_key in seen_keys:
             continue
 
         pub = parse_published_date(hit.published_date)
@@ -338,155 +440,64 @@ def filter_hits_by_date_window(
                 filtered_out += 1
                 continue
 
-        if norm_url:
-            seen_urls.add(norm_url)
+        if dedup_key:
+            seen_keys.add(dedup_key)
         kept.append(
-            hit.model_copy(update={"url": norm_url, "published_date": pub.isoformat() if pub else None})
+            hit.model_copy(
+                update={
+                    "title": norm_title,
+                    "snippet": norm_snippet,
+                    "url": norm_url,
+                    "published_date": pub.isoformat() if pub else None,
+                }
+            )
         )
 
+    kept.sort(key=lambda h: h.published_date or "", reverse=True)
     return kept, filtered_out
 
 
-_DISTILL_SYSTEM_PROMPT = """你是一名客观金融情报信息清洗员。
-你的唯一任务是从原始网页搜索命中中提炼最多 8 条高信息量的可核验客观事件、数字、公告、订单、产能、上下游动向与政策变化。
-
-【规则】：
-1. 严禁输出任何网文情绪词、看多/看空观点、投资建议、买入/卖出呼吁、分析师主观目标价或情绪推测；
-2. 纯情绪评论贴或无实质事实的网文直接丢弃并计入 filtered_opinion_count；相同事件合并去重；
-3. 每条事实必须填写 hit_index（对应输入条目编号 [1]、[2]...），不得合并多个无关来源或编造编号；
-4. event_date 优先从输入日期或正文披露的明确年月日提取（YYYY-MM-DD），无明确日期统一填 '未知'。"""
-
-
-def _fallback_facts_from_hits(hits: list[RawSearchHit]) -> list[ExtractedWebFact]:
+def _build_facts_from_hits(hits: list[RawSearchHit], *, limit: int) -> list[ExtractedWebFact]:
     facts: list[ExtractedWebFact] = []
+    cap = max(1, min(limit, _MAX_OUTPUT_FACTS))
     for hit in hits:
-        body = f"{hit.title}：{hit.snippet}" if hit.title and hit.snippet else (hit.title or hit.snippet)
-        if not body.strip():
+        title = _normalize_whitespace(hit.title)
+        snippet = _normalize_whitespace(hit.snippet)
+        if title and snippet:
+            body = f"{title}：{snippet}"
+        else:
+            body = title or snippet
+        if not body:
             continue
+        if len(body) > _MAX_FACT_CHARS:
+            body = body[: _MAX_FACT_CHARS - 3] + "..."
         facts.append(
             ExtractedWebFact(
                 event_date=hit.published_date or "未知",
-                category="OTHER",
-                fact=body.strip()[:220],
+                category=hit.category,
+                fact=body,
                 source=hit.source or _extract_host(hit.url) or "未知来源",
                 url=hit.url,
             )
         )
+        if len(facts) >= cap:
+            break
     return facts
 
 
-def distill_objective_facts(
-    query: str,
-    hits: list[RawSearchHit],
-    *,
-    end_date: date | None = None,
-    model: BaseChatModel | ChatOpenAI | Any | None = None,
-    model_name: str | None = None,
-    use_llm: bool = True,
-) -> tuple[list[ExtractedWebFact], str, list[str]]:
-    """将原始检索条目提炼为剥离观点情绪的客观事实清单，并校验日期与来源边界。"""
-    if not hits:
-        return [], "未检索到符合时间条件的可核验联网客观事实。", []
-
-    limitations: list[str] = []
-    if not use_llm:
-        facts = _fallback_facts_from_hits(hits)
-        summary = f"保留 {len(facts)} 条原始联网检索摘要（未启用模型去观点提炼）。"
-        return facts, summary, limitations
-
-    allowed_hits = {h.url: h for h in hits if h.url}
-    lines = []
-    for idx, hit in enumerate(hits, start=1):
-        snippet = hit.snippet.strip()
-        if len(snippet) > _MAX_DISTILL_SNIPPET_CHARS:
-            snippet = snippet[:_MAX_DISTILL_SNIPPET_CHARS] + "..."
-        lines.append(
-            f"[{idx}] 日期={hit.published_date or '未知'} | 来源={hit.source or '未知'} | URL={hit.url}\n"
-            f"标题={hit.title}\n摘要={snippet}"
-        )
-    user_prompt = (
-        f"【检索主题】: {query}\n"
-        f"{f'【截止日期上限】: {end_date.isoformat()}\n' if end_date else ''}\n"
-        f"【原始检索条目】:\n" + "\n\n".join(lines)
-    )
-
-    try:
-        distilled = generate_structured_output(
-            system_prompt=_DISTILL_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            response_model=_DistilledFactsOutput,
-            model=model,
-            model_name=model_name or settings.quick_model,
-            temperature=0.1,
-            max_tokens=2048,
-        )
-    except ExecutionControlSignal:
-        raise
-    except Exception as exc:
-        logger.warning("联网事实去观点化提炼失败，降级返回原始命中摘要: %s", exc)
-        facts = _fallback_facts_from_hits(hits)
-        limitations.append("模型去观点提炼失败，已降级展示原始网页摘要")
-        return facts, f"检索到 {len(facts)} 条联网信息（模型提炼降级）。", limitations
-
-    valid_facts: list[ExtractedWebFact] = []
-    for item in distilled.facts:
-        if len(valid_facts) >= _MAX_DISTILLED_FACTS:
-            break
-        matched_hit: RawSearchHit | None = None
-        if item.hit_index is not None:
-            if not 1 <= item.hit_index <= len(hits):
-                continue
-            matched_hit = hits[item.hit_index - 1]
-            resolved_url = matched_hit.url
-            resolved_source = matched_hit.source or item.source or _extract_host(resolved_url)
-        else:
-            if allowed_hits and item.url not in allowed_hits:
-                continue
-            matched_hit = allowed_hits.get(item.url)
-            resolved_url = item.url
-            resolved_source = item.source or (matched_hit.source if matched_hit else "")
-
-        raw_date = item.event_date
-        if (not raw_date or raw_date == "未知") and matched_hit is not None and matched_hit.published_date:
-            raw_date = matched_hit.published_date
-        parsed_ev_date = parse_published_date(raw_date)
-        if end_date is not None and parsed_ev_date is not None and parsed_ev_date > end_date:
-            continue
-        clean_date = parsed_ev_date.isoformat() if parsed_ev_date else "未知"
-        valid_facts.append(
-            ExtractedWebFact(
-                event_date=clean_date,
-                category=item.category,
-                fact=item.fact,
-                source=resolved_source or "未知来源",
-                url=resolved_url,
-            )
-        )
-
-    if distilled.filtered_opinion_count > 0:
-        limitations.append(f"已过滤 {distilled.filtered_opinion_count} 条偏观点/情绪类信息")
-
-    if not valid_facts and distilled.filtered_opinion_count < len(hits):
-        valid_facts = _fallback_facts_from_hits(hits[:6])
-        limitations.append("模型提炼结果未命中有效条目索引，已降级展示原始网页摘要")
-
-    summary = distilled.summary.strip() or f"提炼出 {len(valid_facts)} 条可核验客观事实。"
-    return valid_facts, summary, limitations
-
-
 def format_web_search_summary(result: WebSearchResult) -> str:
-    """将 WebSearchResult 渲染为面向模型与终端的简洁客观摘要。"""
+    """将 WebSearchResult 渲染为面向模型与终端的简洁摘要。"""
     window = ""
     if result.start_date or result.end_date:
         window = f"（时间窗: {result.start_date or '不限'} ~ {result.end_date or '不限'}）"
-    lines = [f"【联网客观事实检索: {result.query}】{window} 来源={result.provider}"]
+    lines = [f"【联网资讯检索: {result.query}】{window} 来源={result.provider}"]
     if result.summary:
         lines.append(result.summary)
     if result.facts:
         for item in result.facts:
             lines.append(f"- [{item.event_date}][{item.category}] {item.fact}（来源: {item.source}）")
     else:
-        lines.append("未获取符合条件的可核验客观事实。")
+        lines.append("未检索到符合时间条件的联网资讯。")
     if result.time_filtered_out > 0:
         lines.append(f"已按时间窗过滤 {result.time_filtered_out} 条越界或缺少日期的记录。")
     for note in result.limitations:
@@ -499,13 +510,11 @@ def run_web_fact_search(
     *,
     start_date: date | None = None,
     end_date: date | None = None,
-    max_results: int = 6,
+    max_results: int = 8,
     strict_pit: bool = False,
     provider: SearchProvider | None = None,
-    model: BaseChatModel | ChatOpenAI | Any | None = None,
-    use_llm: bool = True,
 ) -> WebSearchResult:
-    """执行宽召回、时间窗硬过滤与去观点化客观事实提炼的完整流程。"""
+    """执行联网检索、时间窗过滤去重与原文摘要直出的完整流程。"""
     clean_query = query.strip()
     if not clean_query:
         raise ValueError("联网检索关键词 query 不能为空")
@@ -514,11 +523,12 @@ def run_web_fact_search(
 
     check_execution_active()
     active_provider = provider or build_default_search_provider()
+    effective_limit = max(1, min(max_results, 15))
     raw_hits = active_provider.search(
         clean_query,
         start_date=start_date,
         end_date=end_date,
-        max_results=max(1, min(max_results, 15)),
+        max_results=effective_limit,
     )
     kept_hits, filtered_out = filter_hits_by_date_window(
         raw_hits,
@@ -526,12 +536,11 @@ def run_web_fact_search(
         end_date=end_date,
         strict_pit=strict_pit,
     )
-    facts, summary, limitations = distill_objective_facts(
-        clean_query,
-        kept_hits,
-        end_date=end_date,
-        model=model,
-        use_llm=use_llm,
+    facts = _build_facts_from_hits(kept_hits, limit=min(effective_limit, _MAX_OUTPUT_FACTS))
+    summary = (
+        f"检索到 {len(facts)} 条符合时间条件的联网资讯摘要。"
+        if facts
+        else "未检索到符合时间条件的联网资讯。"
     )
     return WebSearchResult(
         query=clean_query,
@@ -542,5 +551,5 @@ def run_web_fact_search(
         time_filtered_out=filtered_out,
         facts=facts,
         summary=summary,
-        limitations=limitations,
+        limitations=[],
     )

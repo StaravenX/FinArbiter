@@ -30,8 +30,8 @@ from fin_arbiter.core.token_budget import (
     extract_usage_from_message,
 )
 from fin_arbiter.records.archives import get_research, save_research_archive
-from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.debate.schema import DebateMemo
+from fin_arbiter.research.screener.schema import ScreenerStrategy, ScreeningResult
 from tests.agent.conftest import BindableFakeChatModel
 
 
@@ -249,37 +249,44 @@ def test_llm_helpers_record_real_and_retry_token_usage():
 
 @pytest.mark.asyncio
 async def test_dispatcher_records_token_usage_without_outer_context():
-    def _fake_web_search(query: str, **kwargs) -> WebSearchResult:
-        ctx = None
-        # 模拟下游工具内使用 chat_completion 记录所属阶段用量
+    screener_pipeline = MagicMock()
+
+    def _fake_screener_run(user_query: str, **_kwargs) -> ScreeningResult:
+        # 模拟下游选股流水线内部使用 chat_completion 并归属到 screener 阶段
         chat_model = MagicMock()
         chat_model.invoke.return_value = AIMessage(
-            content="提炼客观事实",
+            content="筛选逻辑已生成",
             usage_metadata={"input_tokens": 80, "output_tokens": 25, "total_tokens": 105},
         )
-        ctx = chat_completion("sys", query, model=chat_model)
-        assert ctx == "提炼客观事实"
-        return WebSearchResult(query=query, provider="bocha", facts=[])
+        text = chat_completion("sys", user_query, model=chat_model)
+        assert text == "筛选逻辑已生成"
+        return ScreeningResult(
+            user_query=user_query,
+            strategy=ScreenerStrategy(strategy_name="低估值策略"),
+            summary="命中 0 只标的",
+        )
+
+    screener_pipeline.run.side_effect = _fake_screener_run
 
     fake_model = BindableFakeChatModel(
         messages=iter(
             [
                 AIMessage(
-                    content="先检索信息",
-                    tool_calls=[{"id": "call-ws", "name": "web_search", "args": {"query": "茅台动态"}}],
+                    content="先执行选股筛选",
+                    tool_calls=[{"id": "call-sc", "name": "filter_stocks", "args": {"query": "低估值"}}],
                     usage_metadata={"input_tokens": 150, "output_tokens": 30, "total_tokens": 180},
                 ),
                 AIMessage(
-                    content="已完成检索与梳理。",
+                    content="已完成筛选与梳理。",
                     usage_metadata={"input_tokens": 210, "output_tokens": 40, "total_tokens": 250},
                 ),
             ]
         )
     )
-    executor = DispatchToolExecutor(web_search_handler=_fake_web_search)
+    executor = DispatchToolExecutor(screener_pipeline=screener_pipeline)
     dispatcher = DispatcherAgent(model=fake_model, tool_executor=executor)
 
-    response = await dispatcher.chat_async(user_query="查询茅台近期动态")
+    response = await dispatcher.chat_async(user_query="筛选低估值标的")
     assert response.token_usage is not None
     assert response.token_usage.total_calls == 3
     assert response.token_usage.input_tokens == 440
@@ -287,8 +294,8 @@ async def test_dispatcher_records_token_usage_without_outer_context():
     assert response.token_usage.total_tokens == 535
     assert response.token_usage.by_stage["dispatcher"].calls == 2
     assert response.token_usage.by_stage["dispatcher"].estimated_input_tokens > 0
-    assert response.token_usage.by_stage["web_search"].calls == 1
-    assert response.token_usage.by_stage["web_search"].input_tokens == 80
+    assert response.token_usage.by_stage["screener"].calls == 1
+    assert response.token_usage.by_stage["screener"].input_tokens == 80
 
 
 def test_archive_persists_token_usage_in_model_info(db_session: Session):
