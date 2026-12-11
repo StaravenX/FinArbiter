@@ -11,12 +11,14 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
+from fin_arbiter.core.context_assembler import ContextSlot, assemble_context
 from fin_arbiter.core.llm import (
     chat_completion,
     generate_structured_output,
     get_chat_model,
 )
 from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.core.token_budget import ContextBudget
 from fin_arbiter.research.analysts.schema import (
     AnalystReportsBundle,
     FundamentalInterpretation,
@@ -81,8 +83,6 @@ def format_facts_summary(
     sentiment: SentimentInterpretation | dict[str, Any] | str,
     news: NewsInterpretation | dict[str, Any] | str,
     holding_context: StockHoldingContext | None = None,
-    supplementary_facts: str | None = None,
-    memory_evidence: str | None = None,
 ) -> str:
     """整合四大分析师客观研报底稿与持仓上下文。"""
 
@@ -133,17 +133,86 @@ def format_facts_summary(
             lines.append(f"- 保守可卖股数: {holding_context.sellable_shares} 股")
         holding_text = "\n".join(lines) + "\n"
 
-    sup_text = (
-        f"\n\n=== 联网补充客观事实 ===\n{supplementary_facts.strip()}"
-        if supplementary_facts and supplementary_facts.strip()
-        else ""
+    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}".strip()
+
+
+def build_p2_evidence_slots(
+    supplementary_facts: str | None = None,
+    memory_evidence: str | None = None,
+) -> list[ContextSlot]:
+    """构建辩论与终审共用的 P2 辅助证据槽位列表。"""
+    slots: list[ContextSlot] = []
+    if supplementary_facts and supplementary_facts.strip():
+        slots.append(
+            ContextSlot(
+                name="supplementary_facts",
+                priority="P2",
+                content=f"=== 跨工具与联网补充客观事实 ===\n{supplementary_facts.strip()}",
+                truncatable=True,
+            )
+        )
+    if memory_evidence and memory_evidence.strip():
+        slots.append(
+            ContextSlot(
+                name="rag_memories",
+                priority="P2",
+                content=(
+                    "=== 历史复盘案例参考（不可覆盖当期硬数据与程序风控）===\n"
+                    f"{memory_evidence.strip()}"
+                ),
+                truncatable=True,
+            )
+        )
+    return slots
+
+
+def _assemble_debate_prompts(
+    *,
+    base_system: str,
+    stock_code: str,
+    facts_summary: str,
+    task_instruction: str,
+    debate_history: str | None = None,
+    supplementary_facts: str | None = None,
+    memory_evidence: str | None = None,
+    playbook_text: str | None = None,
+    budget: ContextBudget | None = None,
+    reserved_tokens: int = 0,
+    history_truncatable: bool = True,
+) -> tuple[str, str]:
+    """按 P0→P2→P1→指令 的物理顺序与 P0→P1→P2 预算顺序组装辩论阶段 Prompt。"""
+    slots: list[ContextSlot] = [
+        ContextSlot(
+            name="core_facts",
+            priority="P0",
+            content=f"【标的代码】: {stock_code}\n\n【客观事实底稿】:\n{facts_summary}",
+        ),
+        *build_p2_evidence_slots(supplementary_facts, memory_evidence),
+    ]
+    if debate_history and debate_history.strip():
+        slots.append(
+            ContextSlot(
+                name="debate_history",
+                priority="P1",
+                content=debate_history.strip(),
+                truncatable=history_truncatable,
+            )
+        )
+    slots.append(
+        ContextSlot(
+            name="task_instruction",
+            priority="P0",
+            content=task_instruction,
+        )
     )
-    mem_text = (
-        f"\n\n=== 历史复盘经验与全局准则参考（不可覆盖当期硬数据与程序风控）===\n{memory_evidence.strip()}"
-        if memory_evidence and memory_evidence.strip()
-        else ""
+    assembled = assemble_context(
+        system_prompt=base_system,
+        slots=slots,
+        budget=budget,
+        playbook_text=playbook_text,
+        reserved_tokens=reserved_tokens,
     )
-    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}{sup_text}{mem_text}".strip()
+    return assembled.system_prompt, assembled.user_prompt
 
 
 class BullResearcher:
@@ -153,22 +222,26 @@ class BullResearcher:
         self,
         model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
+        budget: ContextBudget | None = None,
     ) -> None:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
             max_tokens=4096,
         )
+        self.budget = budget
 
     def present_argument(
         self,
         stock_code: str,
         facts_summary: str,
+        *,
+        supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> str:
         """第一轮立论：系统阐述做多核心逻辑与重估催化剂。"""
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n\n"
-            f"【客观事实底稿】:\n{facts_summary}\n\n"
+        task_instruction = (
             "【第一轮多头发言要求】:\n"
             "请基于事实底稿，全面阐述本标的的做多逻辑。按以下维度结构化陈述:\n"
             "1. 核心增长逻辑与行业景气度重估\n"
@@ -178,8 +251,18 @@ class BullResearcher:
             "【讨论范围】聚焦支持因素，交易决策由综合评估环节给出。\n"
             "（字数控制在 400~600 字，重点突出，切中要害）"
         )
+        system_prompt, user_prompt = _assemble_debate_prompts(
+            base_system=BULL_RESEARCHER_SYSTEM,
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            task_instruction=task_instruction,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
+            budget=self.budget,
+        )
         return chat_completion(
-            system_prompt=BULL_RESEARCHER_SYSTEM,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=self.model,
             temperature=0.3,
@@ -191,13 +274,17 @@ class BullResearcher:
         facts_summary: str,
         round1_bull: str,
         round1_bear: str,
+        *,
+        supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> str:
         """第二轮答辩：针对空方的质询进行防守，并给出核心逻辑证伪边界。"""
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n\n"
-            f"【客观事实底稿】:\n{facts_summary}\n\n"
+        debate_history = (
             f"【第一轮你的做多陈述】:\n{round1_bull}\n\n"
-            f"【空头第一轮观点】:\n{round1_bear}\n\n"
+            f"【空头第一轮观点】:\n{round1_bear}"
+        )
+        task_instruction = (
             "【第二轮多头回应要求】:\n"
             "逐项回应空方指出的下行风险：\n"
             "1. 说明空方列举的哪些风险已经被市场充分预期（Priced In），为何不足以颠覆整体向好趋势\n"
@@ -206,8 +293,19 @@ class BullResearcher:
             "【讨论范围】围绕事实和证伪条件展开，交易决策由综合评估环节给出。\n"
             "（字数控制在 350~500 字，条理清晰）"
         )
+        system_prompt, user_prompt = _assemble_debate_prompts(
+            base_system=BULL_RESEARCHER_SYSTEM,
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            debate_history=debate_history,
+            task_instruction=task_instruction,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
+            budget=self.budget,
+        )
         return chat_completion(
-            system_prompt=BULL_RESEARCHER_SYSTEM,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=self.model,
             temperature=0.3,
@@ -221,24 +319,28 @@ class BearResearcher:
         self,
         model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
+        budget: ContextBudget | None = None,
     ) -> None:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
             max_tokens=4096,
         )
+        self.budget = budget
 
     def cross_examine(
         self,
         stock_code: str,
         facts_summary: str,
         round1_bull: str,
+        *,
+        supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> str:
         """第一轮分析：检查多方观点，说明主要风险。"""
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n\n"
-            f"【客观事实底稿】:\n{facts_summary}\n\n"
-            f"【多头第一轮做多主张】:\n{round1_bull}\n\n"
+        debate_history = f"【多方第一轮观点】:\n{round1_bull}"
+        task_instruction = (
             "【第一轮空头质询与反驳要求】:\n"
             "请针对多头的陈述分析可能的风险和不同观点：\n"
             "1. 拆解多方论据中经不起推敲的乐观假设（如估值泡沫、成长性不可持续）\n"
@@ -251,8 +353,19 @@ class BearResearcher:
             "- 聚焦风险分析，交易决策由综合评估环节给出。\n"
             "（字数控制在 400~600 字，表达清晰，突出重点）"
         )
+        system_prompt, user_prompt = _assemble_debate_prompts(
+            base_system=BEAR_RESEARCHER_SYSTEM,
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            debate_history=debate_history,
+            task_instruction=task_instruction,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
+            budget=self.budget,
+        )
         return chat_completion(
-            system_prompt=BEAR_RESEARCHER_SYSTEM,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=self.model,
             temperature=0.3,
@@ -265,14 +378,18 @@ class BearResearcher:
         round1_bull: str,
         round1_bear: str,
         round2_bull: str,
+        *,
+        supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> str:
         """第二轮终局质询：针对多头的防守进行最终施压与下行空间定性。"""
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n\n"
-            f"【客观事实底稿】:\n{facts_summary}\n\n"
+        debate_history = (
             f"【多方第一轮观点】:\n{round1_bull}\n\n"
             f"【空头一辩已列出观点要点（辩论范围界限）】:\n{round1_bear}\n\n"
-            f"【多头第二轮最新回应】:\n{round2_bull}\n\n"
+            f"【多头第二轮最新回应】:\n{round2_bull}"
+        )
+        task_instruction = (
             "【第二轮空头终局质询任务】:\n"
             "请针对多头的第二轮最新防守分析多方回应并评估下行情景：\n"
             "1. 检查论证：直击多头第二轮答辩中自相矛盾之处（如避重就轻美化缩量阴跌、把预期未落空美化为免费期权）\n"
@@ -281,8 +398,19 @@ class BearResearcher:
             "4. 最终定性：从风险收益比视角区分核心风险属于“底层逻辑受损（基本面恶化/趋势破位）”还是“短期节奏与买点偏贵（回踩后可改善）”，客观界定下行敞口\n"
             "【表达要求】直接阐述压力测算与风险依据，控制在 350—450 字；交易决策由综合评估环节给出。"
         )
+        system_prompt, user_prompt = _assemble_debate_prompts(
+            base_system=BEAR_RESEARCHER_SYSTEM,
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            debate_history=debate_history,
+            task_instruction=task_instruction,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
+            budget=self.budget,
+        )
         return chat_completion(
-            system_prompt=BEAR_RESEARCHER_SYSTEM,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=self.model,
             temperature=0.3,
@@ -296,14 +424,16 @@ class DebateArena:
         self,
         model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
+        budget: ContextBudget | None = None,
     ) -> None:
         self.model = model or get_chat_model(
             model_name=model_name or settings.deep_model,
             temperature=0.2,
             max_tokens=4096,
         )
-        self.bull_researcher = BullResearcher(model=self.model)
-        self.bear_researcher = BearResearcher(model=self.model)
+        self.budget = budget
+        self.bull_researcher = BullResearcher(model=self.model, budget=budget)
+        self.bear_researcher = BearResearcher(model=self.model, budget=budget)
 
     def conduct_debate(
         self,
@@ -316,6 +446,7 @@ class DebateArena:
         holding_context: StockHoldingContext | None = None,
         supplementary_facts: str | None = None,
         memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> FullDebateRecord:
         """执行两轮标准多空分析流水线，并生成结构化备忘录。"""
         if bundle is not None:
@@ -327,25 +458,29 @@ class DebateArena:
         if any(r is None for r in (technical_report, fundamental_report, sentiment_report, news_report)):
             raise ValueError("必须完整提供四大分析师研报或传入 AnalystReportsBundle")
 
-        facts_summary = format_facts_summary(
+        core_facts = format_facts_summary(
             technical=technical_report,  # type: ignore[arg-type]
             fundamental=fundamental_report,  # type: ignore[arg-type]
             sentiment=sentiment_report,  # type: ignore[arg-type]
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_context,
-            supplementary_facts=supplementary_facts,
-            memory_evidence=memory_evidence,
         )
 
         # 第一轮分析：多头立论与空头质询
         round1_bull = self.bull_researcher.present_argument(
             stock_code=stock_code,
-            facts_summary=facts_summary,
+            facts_summary=core_facts,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
         )
         round1_bear = self.bear_researcher.cross_examine(
             stock_code=stock_code,
-            facts_summary=facts_summary,
+            facts_summary=core_facts,
             round1_bull=round1_bull,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
         )
         round1 = DebateRound(
             round_num=1,
@@ -356,16 +491,22 @@ class DebateArena:
         # 第二轮分析：多头答辩与空头施压
         round2_bull = self.bull_researcher.rebut_and_defend(
             stock_code=stock_code,
-            facts_summary=facts_summary,
+            facts_summary=core_facts,
             round1_bull=round1_bull,
             round1_bear=round1_bear,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
         )
         round2_bear = self.bear_researcher.final_pushback(
             stock_code=stock_code,
-            facts_summary=facts_summary,
+            facts_summary=core_facts,
             round1_bull=round1_bull,
             round1_bear=round1_bear,
             round2_bull=round2_bull,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
         )
         round2 = DebateRound(
             round_num=2,
@@ -376,8 +517,11 @@ class DebateArena:
         # 提炼结构化多空博弈备忘录
         memo = self.synthesize_memo(
             stock_code=stock_code,
-            facts_summary=facts_summary,
+            facts_summary=core_facts,
             rounds=[round1, round2],
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
         )
 
         return FullDebateRecord(
@@ -391,6 +535,10 @@ class DebateArena:
         stock_code: str,
         facts_summary: str,
         rounds: list[DebateRound],
+        *,
+        supplementary_facts: str | None = None,
+        memory_evidence: str | None = None,
+        playbook_text: str | None = None,
     ) -> DebateMemo:
         """将两轮辩论实录综合提炼为结构化 DebateMemo。"""
         rounds_transcript_lines = []
@@ -400,12 +548,8 @@ class DebateArena:
                 f"【多头方】:\n{r.bull_statement}\n\n"
                 f"【空头方】:\n{r.bear_statement}\n"
             )
-        transcript = "\n".join(rounds_transcript_lines)
-
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n\n"
-            f"【客观事实底稿】:\n{facts_summary}\n\n"
-            f"【两轮多空分析记录】:\n{transcript}\n\n"
+        transcript = "【两轮多空分析记录】:\n" + "\n".join(rounds_transcript_lines)
+        task_instruction = (
             "请根据客观事实底稿与上述两轮分析记录，客观提炼总结出结构化的《多空博弈备忘录》（DebateMemo）。\n"
             "必须输出纯 JSON 对象，字段要求如下:\n"
             f"1. stock_code: 字符串，固定取值为 '{stock_code}'\n"
@@ -419,9 +563,21 @@ class DebateArena:
             "9. debate_verdict: 字符串，多空观点总结 (60字以内短评)\n"
             "【输出要求】每项列表最多2条，输出完整合法的 JSON。"
         )
+        system_prompt, user_prompt = _assemble_debate_prompts(
+            base_system=DEBATE_SYNTHESIS_SYSTEM,
+            stock_code=stock_code,
+            facts_summary=facts_summary,
+            debate_history=transcript,
+            task_instruction=task_instruction,
+            supplementary_facts=supplementary_facts,
+            memory_evidence=memory_evidence,
+            playbook_text=playbook_text,
+            budget=self.budget,
+            reserved_tokens=4096,
+        )
 
         return generate_structured_output(
-            system_prompt=DEBATE_SYNTHESIS_SYSTEM,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             response_model=DebateMemo,
             model=self.model,

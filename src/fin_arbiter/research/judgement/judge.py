@@ -10,11 +10,13 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
 from fin_arbiter.core.config import settings
+from fin_arbiter.core.context_assembler import ContextSlot, assemble_context
 from fin_arbiter.core.llm import (
     generate_structured_output,
     get_chat_model,
 )
 from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.core.token_budget import ContextBudget
 from fin_arbiter.research.analysts.schema import (
     AnalystReportsBundle,
     FundamentalInterpretation,
@@ -22,7 +24,7 @@ from fin_arbiter.research.analysts.schema import (
     SentimentInterpretation,
     TechnicalInterpretation,
 )
-from fin_arbiter.research.debate.arena import format_facts_summary
+from fin_arbiter.research.debate.arena import build_p2_evidence_slots, format_facts_summary
 from fin_arbiter.research.debate.schema import DebateMemo, FullDebateRecord
 from fin_arbiter.research.judgement.schema import FinalArbitrationDecision
 
@@ -50,12 +52,14 @@ class JudgementJudge:
         self,
         model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
+        budget: ContextBudget | None = None,
     ) -> None:
         self.model = model or get_chat_model(
             model_name=model_name or settings.deep_model,
             temperature=0.1,
             max_tokens=4096,
         )
+        self.budget = budget
 
     def judge(
         self,
@@ -71,6 +75,7 @@ class JudgementJudge:
         current_price: float | None = None,
         memory_evidence: str | None = None,
         supplementary_facts: str | None = None,
+        playbook_text: str | None = None,
     ) -> FinalArbitrationDecision:
         """统筹全部事实研报与多空备忘录，做出投资与风险评估。"""
         if bundle is not None:
@@ -90,13 +95,12 @@ class JudgementJudge:
             raise ValueError("必须提供辩论备忘录 DebateMemo 或辩论实录 FullDebateRecord")
 
         holding_ctx = holding_context or StockHoldingContext(stock_code=stock_code, is_holding=False)
-        facts_summary = format_facts_summary(
+        core_facts = format_facts_summary(
             technical=technical_report,  # type: ignore[arg-type]
             fundamental=fundamental_report,  # type: ignore[arg-type]
             sentiment=sentiment_report,  # type: ignore[arg-type]
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_ctx,
-            supplementary_facts=supplementary_facts,
         )
 
         memo_str = self._format_memo(debate_memo)
@@ -123,22 +127,41 @@ class JudgementJudge:
                     f"ATR(14) 波动幅度: {atr_yuan} 元（{tech_fact.atr_14_pct}%），买入止损距建仓均价须 >= {min_stop_dist} 元（0.8x ATR14）"
                 )
         price_hint = ("\n".join(risk_anchor_lines) + "\n") if risk_anchor_lines else ""
-        memory_hint = (
-            f"\n\n{memory_evidence}"
-            if memory_evidence and memory_evidence.strip()
-            else ""
-        )
-        user_prompt = (
-            f"【标的代码】: {stock_code}\n"
-            f"{price_hint}\n"
-            f"【四大分析师客观研报底稿】:\n{facts_summary}\n\n"
-            f"【多空分析辩论备忘录】:\n{memo_str}"
-            f"{memory_hint}\n\n"
-            "【评估决议任务】:\n"
-            "请依据客观事实研报底稿、多空博弈备忘录，并参考历史复盘经验与全局 Playbook 准则（严禁覆盖程序硬风控），做出最终投资决议：\n"
-            "1. 结合持仓上下文与双向机会/风险代价判定评级和持仓周期（基本面与趋势健康但现价略高时，优先评估回踩限价 BUY 方案）；\n"
-            "2. 结合支撑阻力、ATR 波动率与持仓周期制定完整交易价格与止损缓冲（目标价勿机械受限于近 20 日高点）；\n"
-            "3. 确定目标仓位百分比并简明阐明配置理由，各字段严格遵守 Schema 契约。"
+
+        slots: list[ContextSlot] = [
+            ContextSlot(
+                name="core_facts",
+                priority="P0",
+                content=(
+                    f"【标的代码】: {stock_code}\n"
+                    f"{price_hint}\n"
+                    f"【四大分析师客观研报底稿】:\n{core_facts}"
+                ),
+            ),
+            *build_p2_evidence_slots(supplementary_facts, memory_evidence),
+            ContextSlot(
+                name="debate_memo",
+                priority="P1",
+                content=f"【多空分析辩论备忘录】:\n{memo_str}",
+                truncatable=False,
+            ),
+            ContextSlot(
+                name="task_instruction",
+                priority="P0",
+                content=(
+                    "【评估决议任务】:\n"
+                    "请依据客观事实研报底稿、多空博弈备忘录，并参考历史复盘经验与全局 Playbook 准则（严禁覆盖程序硬风控），做出最终投资决议：\n"
+                    "1. 结合持仓上下文与双向机会/风险代价判定评级和持仓周期（基本面与趋势健康但现价略高时，优先评估回踩限价 BUY 方案）；\n"
+                    "2. 结合支撑阻力、ATR 波动率与持仓周期制定完整交易价格与止损缓冲（目标价勿机械受限于近 20 日高点）；\n"
+                    "3. 确定目标仓位百分比并简明阐明配置理由，各字段严格遵守 Schema 契约。"
+                ),
+            ),
+        ]
+        assembled = assemble_context(
+            system_prompt=JUDGEMENT_JUDGE_SYSTEM,
+            slots=slots,
+            budget=self.budget,
+            playbook_text=playbook_text,
         )
 
         validation_context: dict[str, Any] = {
@@ -153,8 +176,8 @@ class JudgementJudge:
             validation_context["current_position_pct"] = holding_ctx.current_position_pct
 
         return generate_structured_output(
-            system_prompt=JUDGEMENT_JUDGE_SYSTEM,
-            user_prompt=user_prompt,
+            system_prompt=assembled.system_prompt,
+            user_prompt=assembled.user_prompt,
             response_model=FinalArbitrationDecision,
             model=self.model,
             validation_context=validation_context,

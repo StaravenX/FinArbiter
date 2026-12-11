@@ -325,11 +325,11 @@ def test_lazy_settle_before_judge_retrieval(db_session, monkeypatch: pytest.Monk
     monkeypatch.setattr("fin_arbiter.memory.batch.fetch_index_daily_kline", lambda *_a, **_kw: idx_df)
 
     with memory_context_scope(MemoryContext(as_of=datetime(2026, 4, 24, 9, 0, tzinfo=UTC), use_memory=True, lazy_settle=True)):
-        text, prov = fetch_memory_evidence_for_judge("600519", session=db_session)
+        mem_ev = fetch_memory_evidence_for_judge("600519", session=db_session)
 
-    assert prov.status == "HIT"
-    assert text is not None
-    assert "WATCH_OBSERVED" in text
+    assert mem_ev.provenance.status == "HIT"
+    assert mem_ev.rag_text is not None
+    assert "WATCH_OBSERVED" in mem_ev.rag_text
 
 
 def test_settle_due_auto_reflect_pushes_deduped_candidates_to_generation(

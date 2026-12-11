@@ -32,6 +32,7 @@ from fin_arbiter.research.data.web_search import (
     is_web_search_configured,
     run_web_fact_search,
 )
+from fin_arbiter.research.fact_store import get_current_fact_store
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import (
     PythonAnalysisResult,
@@ -317,6 +318,10 @@ class DispatchToolExecutor:
             failure = ScreenerFailureResult(message=str(exc))
             return failure.summary, failure
 
+        if matches and (store := get_current_fact_store()) is not None:
+            for m in matches:
+                store.record_resolved_stock(str(m.get("stock_code") or ""), str(m.get("stock_name") or ""))
+
         summary = (
             f"股票检索 '{kw}' 命中 {len(matches)} 条结果: "
             + ", ".join(
@@ -476,11 +481,17 @@ class DispatchToolExecutor:
 
         try:
             async with self._arbitrate_semaphore:
-                extra_kwargs = (
-                    {"supplementary_facts": args.supplementary_facts.strip()}
-                    if args.supplementary_facts and args.supplementary_facts.strip()
-                    else {}
+                store = get_current_fact_store()
+                merged_sup = (
+                    store.build_supplementary_facts(code, explicit_facts=args.supplementary_facts)
+                    if store is not None
+                    else (
+                        args.supplementary_facts.strip()
+                        if args.supplementary_facts and args.supplementary_facts.strip()
+                        else None
+                    )
                 )
+                extra_kwargs = {"supplementary_facts": merged_sup} if merged_sup else {}
                 res: ArbitrationResult = await handler(
                     stock_code=code,
                     holding_context=ctx,
@@ -538,6 +549,9 @@ class DispatchToolExecutor:
             logger.exception("联网检索执行失败: %s", args.query)
             return f"【联网检索失败】{exc}", None
 
+        if isinstance(res, WebSearchResult) and (store := get_current_fact_store()) is not None:
+            store.record_web_search(res)
+
         return format_web_search_summary(res), res
 
     async def run_python_analysis(self, **kwargs: Any) -> tuple[str, Any]:
@@ -564,6 +578,13 @@ class DispatchToolExecutor:
         except Exception as exc:
             logger.exception("沙箱计算执行失败: %s", args.title)
             return f"【沙箱计算失败】{exc}", None
+
+        if (
+            isinstance(res, PythonAnalysisResult)
+            and res.status == "SUCCEEDED"
+            and (store := get_current_fact_store()) is not None
+        ):
+            store.record_python_analysis(res, stock_codes=args.stock_codes)
 
         return format_python_analysis_summary(res), res
 

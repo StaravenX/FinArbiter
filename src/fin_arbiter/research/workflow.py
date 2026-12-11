@@ -51,7 +51,8 @@ class _ArbitrationGraphState(TypedDict, total=False):
     stage_elapsed: dict[str, float]
     bundle: AnalystReportsBundle
     debate_record: FullDebateRecord
-    evidence_text: str
+    playbook_text: str | None
+    rag_evidence_text: str | None
     memory_provenance: dict[str, Any]
     decision: FinalArbitrationDecision
     execution_check: ExecutionCheckResult
@@ -176,7 +177,7 @@ class FinArbiter:
             t1 = time.perf_counter()
             loop = asyncio.get_running_loop()
             industry, query_text = self._build_memory_query_context(state["bundle"])
-            evidence_text, mem_prov = await loop.run_in_executor(
+            mem_ev = await loop.run_in_executor(
                 None,
                 copy_context().run,
                 lambda: fetch_memory_evidence_for_judge(
@@ -189,8 +190,10 @@ class FinArbiter:
             extra_kwargs: dict[str, Any] = {}
             if sup_facts:
                 extra_kwargs["supplementary_facts"] = sup_facts
-            if evidence_text:
-                extra_kwargs["memory_evidence"] = evidence_text
+            if mem_ev.rag_text:
+                extra_kwargs["memory_evidence"] = mem_ev.rag_text
+            if mem_ev.playbook_text:
+                extra_kwargs["playbook_text"] = mem_ev.playbook_text
             with execution_stage_scope("debate"):
                 debate_ctx = copy_context()
                 debate_record: FullDebateRecord = await loop.run_in_executor(
@@ -207,8 +210,9 @@ class FinArbiter:
             stage_elapsed["debate"] = round(time.perf_counter() - t1, 2)
             return {
                 "debate_record": debate_record,
-                "evidence_text": evidence_text,
-                "memory_provenance": mem_prov.model_dump(mode="json"),
+                "playbook_text": mem_ev.playbook_text,
+                "rag_evidence_text": mem_ev.rag_text,
+                "memory_provenance": mem_ev.provenance.model_dump(mode="json"),
                 "stage_elapsed": stage_elapsed,
             }
 
@@ -217,11 +221,12 @@ class FinArbiter:
             t2 = time.perf_counter()
             loop = asyncio.get_running_loop()
             if "memory_provenance" in state:
-                evidence_text = state.get("evidence_text")
+                playbook_text = state.get("playbook_text")
+                rag_text = state.get("rag_evidence_text")
                 mem_prov_dict = state["memory_provenance"]
             else:
                 industry, query_text = self._build_memory_query_context(state["bundle"])
-                evidence_text, mem_prov = await loop.run_in_executor(
+                mem_ev = await loop.run_in_executor(
                     None,
                     copy_context().run,
                     lambda: fetch_memory_evidence_for_judge(
@@ -230,9 +235,15 @@ class FinArbiter:
                         query_text=query_text,
                     ),
                 )
-                mem_prov_dict = mem_prov.model_dump(mode="json")
+                playbook_text = mem_ev.playbook_text
+                rag_text = mem_ev.rag_text
+                mem_prov_dict = mem_ev.provenance.model_dump(mode="json")
             sup_facts = state.get("supplementary_facts")
-            extra_kwargs = {"supplementary_facts": sup_facts} if sup_facts else {}
+            extra_kwargs: dict[str, Any] = {}
+            if sup_facts:
+                extra_kwargs["supplementary_facts"] = sup_facts
+            if playbook_text:
+                extra_kwargs["playbook_text"] = playbook_text
             with execution_stage_scope("judgement"):
                 judge_ctx = copy_context()
                 decision: FinalArbitrationDecision = await loop.run_in_executor(
@@ -244,14 +255,15 @@ class FinArbiter:
                         debate_record=state["debate_record"],
                         holding_context=state["holding_context"],
                         current_price=state["bundle"].technical_fact.current_price,
-                        memory_evidence=evidence_text,
+                        memory_evidence=rag_text,
                         **extra_kwargs,
                     ),
                 )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
             stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
             return {
-                "evidence_text": evidence_text,
+                "playbook_text": playbook_text,
+                "rag_evidence_text": rag_text,
                 "memory_provenance": mem_prov_dict,
                 "decision": decision,
                 "stage_elapsed": stage_elapsed,

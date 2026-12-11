@@ -42,6 +42,7 @@ from fin_arbiter.memory.service import (
     settle_memory,
     update_memory_reflection,
 )
+from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive, ResearchArchive
 from fin_arbiter.research.judgement.schema import FinalArbitrationDecision, RatingAction
 from fin_arbiter.research.workflow import FinArbiter
@@ -278,7 +279,7 @@ def test_memory_patch_delete_and_http_hybrid_search(
         assert refreshed is not None
         assert refreshed.summary == "人工补充复盘注释：消费淡季量能平淡"
         assert refreshed.advice_result == orig_advice
-        assert refreshed.available_at == orig_avail
+        assert ensure_utc(refreshed.available_at) == ensure_utc(orig_avail)
 
     # 3. ANALYZED 修改 reusable_lessons 与 evidence_limitations
     ok_patch_ana = portfolio_client.patch(
@@ -531,10 +532,12 @@ async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
 
     def spy_conduct_debate(**kwargs):
         captured["debate_memory"] = kwargs.get("memory_evidence")
+        captured["debate_playbook"] = kwargs.get("playbook_text")
         return sample.debate_record
 
     def spy_judge(**kwargs):
         captured["judge_memory"] = kwargs.get("memory_evidence")
+        captured["judge_playbook"] = kwargs.get("playbook_text")
         return FinalArbitrationDecision(
             stock_code="600519",
             current_price=1680.0,
@@ -560,13 +563,16 @@ async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
             holding_context=StockHoldingContext(stock_code="600519", is_holding=False),
         )
 
+    assert captured["debate_playbook"] is not None
+    assert captured["debate_playbook"] == captured["judge_playbook"]
+    assert pb.rule_text in str(captured["debate_playbook"])
+
     assert captured["debate_memory"] is not None
-    assert captured["judge_memory"] is not None
     assert captured["debate_memory"] == captured["judge_memory"]
-    injected = str(captured["debate_memory"])
-    assert pb.rule_text in injected
-    assert str(visible_mem.summary) in injected
-    assert "未来穿越记忆" not in injected
+    injected_rag = str(captured["debate_memory"])
+    assert str(visible_mem.summary) in injected_rag
+    assert pb.rule_text not in injected_rag
+    assert "未来穿越记忆" not in injected_rag
 
     assert res.memory_provenance is not None
     assert res.memory_provenance["status"] == "HIT"

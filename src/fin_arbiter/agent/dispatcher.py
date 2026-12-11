@@ -42,6 +42,12 @@ from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.data.web_search import WebSearchResult
+from fin_arbiter.research.fact_store import (
+    SessionFactStore,
+    fact_reuse_scope,
+    get_current_fact_store,
+    get_thread_fact_store,
+)
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningResult
@@ -594,6 +600,12 @@ class DispatcherAgent:
             enforce_budget=False,
         )
         active_ctx.check_active()
+        existing_store = get_current_fact_store()
+        active_fact_store = (
+            existing_store
+            if existing_store is not None
+            else (get_thread_fact_store(thread_id) if thread_id else SessionFactStore())
+        )
 
         yield DispatchStreamEvent(
             event="think",
@@ -627,7 +639,7 @@ class DispatcherAgent:
         agent_stream = None
 
         try:
-            with execution_context_scope(active_ctx):
+            with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
                 agent_stream = self.agent.astream(
                     {"messages": messages},
                     stream_mode="updates",
@@ -635,7 +647,7 @@ class DispatcherAgent:
                 )
                 aiter_chunks = aiter(agent_stream)
             while True:
-                with execution_context_scope(active_ctx):
+                with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
                     try:
                         chunk = await anext(aiter_chunks)
                     except StopAsyncIteration:

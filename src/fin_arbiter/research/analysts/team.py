@@ -1,6 +1,6 @@
 """投研分析师团队并发调度模块。
 
-协调技术面、基本面、资金情绪、消息面四大分析师并发执行，缩短初审证据采掘与研报推演总耗时。
+协调技术面、基本面、资金情绪、消息面四大分析师并发执行，支持会话短时效按维度复用。
 """
 
 import asyncio
@@ -23,6 +23,7 @@ from fin_arbiter.research.analysts.schema import (
 )
 from fin_arbiter.research.analysts.sentiment import SentimentAnalystAgent
 from fin_arbiter.research.analysts.technical import TechnicalAnalystAgent
+from fin_arbiter.research.fact_store import get_current_fact_store
 
 
 class AnalystTeam:
@@ -68,6 +69,12 @@ class AnalystTeam:
             raise ValueError(f"分析师维度列表无效: {dimensions}")
         return selected
 
+    @staticmethod
+    def _is_cacheable_kwargs(dim: AnalystDimension, kwargs: dict[str, Any] | None) -> bool:
+        if not kwargs:
+            return True
+        return dim == "technical" and set(kwargs.keys()) <= {"generate_chart"}
+
     def run_parallel(
         self,
         stock_code: str,
@@ -89,29 +96,52 @@ class AnalystTeam:
         t_start = time.perf_counter()
         bundle_kwargs: dict[str, Any] = {}
         elapsed_times: dict[str, float] = {}
-        with ThreadPoolExecutor(max_workers=len(selected)) as executor:
-            futures = {
-                dim: executor.submit(
-                    contextvars.copy_context().run,
-                    self._run_agent,
-                    dim_specs[dim][0],
-                    stock_code,
-                    dim_specs[dim][1],
-                )
-                for dim in selected
-            }
-            for dim, future in futures.items():
-                fact, report, elapsed = future.result()
-                bundle_kwargs[f"{dim}_fact"] = fact
-                bundle_kwargs[f"{dim}_report"] = report
-                elapsed_times[dim] = elapsed
+        store = get_current_fact_store()
 
-        return AnalystReportsBundle(
+        missing_dims: list[AnalystDimension] = []
+        cacheable_missing: list[AnalystDimension] = []
+        for dim in selected:
+            dim_kwargs = dim_specs[dim][1]
+            cacheable = store is not None and self._is_cacheable_kwargs(dim, dim_kwargs)
+            if cacheable and store is not None:
+                require_chart = bool((dim_kwargs or {}).get("generate_chart")) if dim == "technical" else False
+                cached = store.get_analyst_slice(stock_code, dim, require_chart=require_chart)
+                if cached is not None:
+                    fact, report = cached
+                    bundle_kwargs[f"{dim}_fact"] = fact
+                    bundle_kwargs[f"{dim}_report"] = report
+                    elapsed_times[dim] = 0.0
+                    continue
+                cacheable_missing.append(dim)
+            missing_dims.append(dim)
+
+        if missing_dims:
+            with ThreadPoolExecutor(max_workers=len(missing_dims)) as executor:
+                futures = {
+                    dim: executor.submit(
+                        contextvars.copy_context().run,
+                        self._run_agent,
+                        dim_specs[dim][0],
+                        stock_code,
+                        dim_specs[dim][1],
+                    )
+                    for dim in missing_dims
+                }
+                for dim, future in futures.items():
+                    fact, report, elapsed = future.result()
+                    bundle_kwargs[f"{dim}_fact"] = fact
+                    bundle_kwargs[f"{dim}_report"] = report
+                    elapsed_times[dim] = elapsed
+
+        bundle = AnalystReportsBundle(
             stock_code=stock_code,
             **bundle_kwargs,
             elapsed_times=elapsed_times,
             total_elapsed=round(time.perf_counter() - t_start, 2),
         )
+        if store is not None and cacheable_missing:
+            store.put_analyst_bundle(bundle, dimensions=cacheable_missing)
+        return bundle
 
     async def run_async(
         self,

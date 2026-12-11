@@ -349,6 +349,19 @@ class MemoryProvenanceRecord(BaseMemorySchema):
     error_reason: str | None = None
 
 
+class JudgeMemoryEvidence(BaseMemorySchema):
+    """辩论与终审阶段使用的结构化长期记忆证据（分离静态 Playbook 与动态 RAG）。"""
+
+    playbook_text: str | None = None
+    rag_text: str | None = None
+    provenance: MemoryProvenanceRecord
+
+    @property
+    def combined_text(self) -> str | None:
+        parts = [p for p in (self.playbook_text, self.rag_text) if p and p.strip()]
+        return "\n\n".join(parts) if parts else None
+
+
 class BatchSettleResponse(BaseMemorySchema):
     """批量结算扫描结果响应。"""
 

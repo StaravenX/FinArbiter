@@ -38,6 +38,7 @@ from fin_arbiter.memory.schema import (
     AdviceOutcome,
     AgentMemoryResponse,
     BatchSettleRequest,
+    JudgeMemoryEvidence,
     MemoryCreateRequest,
     MemoryProvenanceRecord,
     MemorySearchQuery,
@@ -735,15 +736,17 @@ def fetch_memory_evidence_for_judge(
     strategy: str | None = None,
     query_text: str | None = None,
     embedder: EmbedderFn | None = None,
-) -> tuple[str | None, MemoryProvenanceRecord]:
-    """在辩论与终审阶段按点时检索全局 Playbook 与场景化历史个案经验。"""
+) -> JudgeMemoryEvidence:
+    """在辩论与终审阶段按点时分离检索全局 Playbook 与场景化历史个案经验。"""
     ctx = get_current_memory_context()
     if ctx is None or not ctx.use_memory:
-        return None, MemoryProvenanceRecord(use_memory=False, status="DISABLED")
+        return JudgeMemoryEvidence(
+            provenance=MemoryProvenanceRecord(use_memory=False, status="DISABLED"),
+        )
 
     as_of = ctx.as_of or datetime.now(UTC)
 
-    def _run_query(s: Session) -> tuple[str | None, MemoryProvenanceRecord]:
+    def _run_query(s: Session) -> JudgeMemoryEvidence:
         if ctx.lazy_settle:
             has_pending = (
                 s.execute(
@@ -797,7 +800,9 @@ def fetch_memory_evidence_for_judge(
             embedder=embedder,
         )
         if not playbook_text and not resp.items:
-            return None, MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY")
+            return JudgeMemoryEvidence(
+                provenance=MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY"),
+            )
 
         rag_text: str | None = None
         hit_ids: list[str] = []
@@ -826,14 +831,18 @@ def fetch_memory_evidence_for_judge(
             if len(rag_text) > ctx.max_chars:
                 rag_text = rag_text[: ctx.max_chars - 3] + "..."
 
-        combined_text = "\n\n".join(part for part in (playbook_text, rag_text) if part)
-        return combined_text, MemoryProvenanceRecord(
-            use_memory=True,
-            as_of=as_of,
-            hit_memory_ids=hit_ids,
-            playbook_rule_ids=playbook_rule_ids,
-            injected_text_snapshot=combined_text,
-            status="HIT",
+        combined_text = "\n\n".join(part for part in (playbook_text, rag_text) if part) or None
+        return JudgeMemoryEvidence(
+            playbook_text=playbook_text,
+            rag_text=rag_text,
+            provenance=MemoryProvenanceRecord(
+                use_memory=True,
+                as_of=as_of,
+                hit_memory_ids=hit_ids,
+                playbook_rule_ids=playbook_rule_ids,
+                injected_text_snapshot=combined_text,
+                status="HIT",
+            ),
         )
 
     try:
@@ -850,9 +859,11 @@ def fetch_memory_evidence_for_judge(
                 pass
     except Exception as exc:
         logger.warning("记忆检索异常: %s", exc)
-        return None, MemoryProvenanceRecord(
-            use_memory=True,
-            as_of=as_of,
-            status="UNAVAILABLE",
-            error_reason=str(exc),
+        return JudgeMemoryEvidence(
+            provenance=MemoryProvenanceRecord(
+                use_memory=True,
+                as_of=as_of,
+                status="UNAVAILABLE",
+                error_reason=str(exc),
+            ),
         )

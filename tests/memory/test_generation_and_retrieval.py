@@ -282,9 +282,9 @@ async def test_judge_and_arbiter_consume_memory_scope(db_session: Session, sqlit
         patch.object(arbiter.judge, "judge", side_effect=fake_judge),
         memory_context_scope(mem_ctx),
     ):
-        text_preview, prov = fetch_memory_evidence_for_judge("600519", session=db_session)
-        assert prov.status == "HIT"
-        assert text_preview is not None
+        mem_ev = fetch_memory_evidence_for_judge("600519", session=db_session)
+        assert mem_ev.provenance.status == "HIT"
+        assert mem_ev.combined_text is not None
         res = await arbiter.arbitrate_async(
             "600519",
             holding_context=StockHoldingContext(stock_code="600519", is_holding=False),
