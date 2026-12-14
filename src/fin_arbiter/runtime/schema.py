@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from fin_arbiter.agent.schema import DispatchResponse
+from fin_arbiter.core.token_budget import ContextWindowSnapshot
 
 
 class TaskCreateRequest(BaseModel):
@@ -143,3 +144,4 @@ class ThreadMessagesResponse(BaseModel):
 
     thread_id: str
     messages: list[ThreadMessageItem] = Field(default_factory=list)
+    context_window: ContextWindowSnapshot | None = None

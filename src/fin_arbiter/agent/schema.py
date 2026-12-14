@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from fin_arbiter.core.token_budget import TokenUsageSummary
+from fin_arbiter.core.token_budget import ContextWindowSnapshot, TokenUsageSummary
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.web_search import WebSearchResult
@@ -145,6 +145,7 @@ class DispatchResponse(BaseModel):
     token_usage: TokenUsageSummary | None = Field(
         default=None, description="全链路 Token 用量账本摘要"
     )
+    context_window: ContextWindowSnapshot | None = None
     archive: ArchiveReceipt = Field(default_factory=ArchiveReceipt, description="持久化归档凭据")
 
 

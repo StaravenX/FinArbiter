@@ -12,10 +12,12 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy.orm import Session
 
-from fin_arbiter.agent.dispatcher import DispatcherAgent
+from fin_arbiter.agent.dispatcher import SYSTEM_PROMPT, DispatcherAgent, _context_window
 from fin_arbiter.agent.schema import DispatchArtifacts, DispatchResponse
 from fin_arbiter.agent.tools import DispatchToolExecutor
+from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import (
+    BudgetExhaustedError,
     ExecutionContext,
     execution_context_scope,
     execution_stage_scope,
@@ -156,6 +158,8 @@ async def test_execution_context_stage_propagation_and_thread_safe_ledger():
     assert summary.input_tokens == 406
     assert summary.output_tokens == 80
     assert summary.total_tokens == 486
+    assert summary.effective_input_tokens == 456
+    assert summary.effective_output_tokens == 95
     assert summary.cached_tokens == 40
     assert summary.unknown_usage_calls == 1
     assert summary.by_stage["analysts"].calls == 4
@@ -175,6 +179,8 @@ async def test_execution_context_stage_propagation_and_thread_safe_ledger():
     assert partial.input_tokens == 10
     assert partial.output_tokens is None
     assert partial.total_tokens is None
+    assert partial.effective_input_tokens == 10
+    assert partial.effective_output_tokens == 5
 
 
 def test_llm_helpers_record_real_and_retry_token_usage():
@@ -245,6 +251,27 @@ def test_llm_helpers_record_real_and_retry_token_usage():
     assert text_summary.total_retries == 1
     assert text_summary.by_stage["debate"].input_tokens == 60
     assert text_summary.by_stage["debate"].output_tokens == 13
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_checks_window_before_charging_model_call(monkeypatch):
+    query = "分析" * 1200
+    dispatcher = DispatcherAgent(model=BindableFakeChatModel(messages=iter([AIMessage(content="OK")])))
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, HumanMessage(content=query)]
+    required = _context_window(messages, dispatcher.tools).estimated_input_tokens
+    assert required > estimate_messages_tokens(messages)
+    reserve = ContextBudget().output_reserve_tokens
+    ctx = ExecutionContext(task_id="window")
+    with execution_context_scope(ctx):
+        monkeypatch.setattr(settings, "context_window_tokens", required + reserve - 1)
+        with pytest.raises(BudgetExhaustedError, match=f"预计需要 {required} Token"):
+            await dispatcher.chat_async(query)
+        assert ctx.usage.model_calls == 0
+        monkeypatch.setattr(settings, "context_window_tokens", required + reserve)
+        response = await dispatcher.chat_async(query)
+        assert ctx.usage.model_calls == 1
+        assert response.context_window.input_limit_tokens == required
+        assert response.context_window.estimated_input_tokens > required
 
 
 @pytest.mark.asyncio

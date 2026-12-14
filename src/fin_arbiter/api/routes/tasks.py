@@ -162,9 +162,17 @@ def get_thread_messages_endpoint(
     with _map_portfolio_errors():
         session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
         raw_messages = get_thread_messages(thread_id, session_factory=session_factory)
+        context_window = None
+        if raw_messages:
+            completed, _ = list_research_tasks(
+                db, thread_id=thread_id, status=TaskStatus.SUCCEEDED.value, limit=1
+            )
+            if completed:
+                context_window = (completed[0].result_payload or {}).get("context_window")
     return ThreadMessagesResponse(
         thread_id=thread_id,
         messages=[ThreadMessageItem.model_validate(item) for item in raw_messages],
+        context_window=context_window,
     )
 
 

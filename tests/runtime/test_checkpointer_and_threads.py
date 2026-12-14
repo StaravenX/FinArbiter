@@ -283,6 +283,13 @@ def test_tasks_api_thread_filter_messages_and_delete(portfolio_client, sqlite_se
         msgs_data = msgs_resp.json()
         assert msgs_data["thread_id"] == "ui-session-1"
         assert [m["role"] for m in msgs_data["messages"]] == ["user", "assistant"]
+        snapshot = msgs_data["context_window"]
+        assert snapshot["estimated_input_tokens"] > 0
+        assert snapshot["input_limit_tokens"] > 0
+        result = portfolio_client.get(f"/api/v1/tasks/{task_id}/result").json()
+        assert result["result"]["context_window"] == snapshot
+        other = portfolio_client.get("/api/v1/tasks/threads/other-session/messages").json()
+        assert other["context_window"] is None
 
         del_resp = portfolio_client.delete("/api/v1/tasks/threads/ui-session-1")
         assert del_resp.status_code == 204
@@ -290,5 +297,6 @@ def test_tasks_api_thread_filter_messages_and_delete(portfolio_client, sqlite_se
         after_del = portfolio_client.get("/api/v1/tasks/threads/ui-session-1/messages")
         assert after_del.status_code == 200
         assert after_del.json()["messages"] == []
+        assert after_del.json()["context_window"] is None
     finally:
         manager.configure(session_factory=None, dispatcher=None)

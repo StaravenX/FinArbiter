@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -16,6 +17,7 @@ from langchain.agents.middleware import wrap_model_call
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
@@ -30,12 +32,19 @@ from fin_arbiter.agent.schema import (
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
 from fin_arbiter.core.execution import (
+    BudgetExhaustedError,
     ExecutionContext,
     ExecutionControlSignal,
     execution_context_scope,
     get_current_execution_context,
 )
 from fin_arbiter.core.llm import get_chat_model
+from fin_arbiter.core.token_budget import (
+    ContextBudget,
+    ContextWindowSnapshot,
+    estimate_messages_tokens,
+    estimate_text_tokens,
+)
 from fin_arbiter.records.advice import check_aggregate_cash_constraints
 from fin_arbiter.records.context import get_current_account_binding
 from fin_arbiter.records.schema import AccountPositionsSnapshot
@@ -347,17 +356,33 @@ def _record_tool_artifact(
     return None
 
 
+def _context_window(messages: list[Any], tools: list[Any]) -> ContextWindowSnapshot:
+    """按主控实际消息和工具定义估算输入，供调用前检查和回复后展示。"""
+    definitions = [convert_to_openai_tool(tool) for tool in tools]
+    tool_tokens = estimate_text_tokens(json.dumps(definitions, ensure_ascii=False)) if definitions else 0
+    return ContextWindowSnapshot(
+        estimated_input_tokens=estimate_messages_tokens(messages) + tool_tokens,
+        input_limit_tokens=ContextBudget().input_limit,
+    )
+
+
 @wrap_model_call
 async def _execution_control_guard(request: Any, handler: Any) -> Any:
-    """每次调度模型调用前预占预算，返回后统一记入 Token 用量账本。"""
+    """每次主控调用前核对输入窗口，再预占运行预算。"""
     ctx = get_current_execution_context()
+    req_messages = list(request.messages)
+    if request.system_message is not None:
+        req_messages.insert(0, request.system_message)
+    window = _context_window(req_messages, request.tools)
+    if window.estimated_input_tokens > window.input_limit_tokens:
+        raise BudgetExhaustedError(
+            f"主控上下文预计需要 {window.estimated_input_tokens} Token，"
+            f"可用输入上限为 {window.input_limit_tokens} Token。请精简输入或新建会话。"
+        )
     if ctx is not None:
         ctx.reserve_model_call(retrying=False)
     response = await handler(request)
     if ctx is not None:
-        req_messages = list(request.messages)
-        if request.system_message is not None:
-            req_messages.insert(0, request.system_message)
         result_msgs = getattr(response, "result", None)
         raw_msg = (
             result_msgs[-1]
@@ -628,6 +653,7 @@ class DispatcherAgent:
             if has_saved_thread
             else [*(history or []), {"role": "user", "content": user_query}]
         )
+        context_messages: list[Any] = list(messages)
         tool_records: list[ToolCallRecord] = []
         thinking_steps: list[ThinkingStep] = []
         artifacts = DispatchArtifacts()
@@ -654,6 +680,8 @@ class DispatcherAgent:
                         break
 
                 for node, update in chunk.items():
+                    if self.checkpointer is None and update and node in {"model", "tools"}:
+                        context_messages.extend(update.get("messages", []))
                     if node == "model":
                         active_ctx.check_active()
                         msgs = update.get("messages", [])
@@ -821,6 +849,13 @@ class DispatcherAgent:
         _apply_account_final_checks(artifacts)
         answer = self._finalize_answer(cleaned_text, artifacts, max_steps=max_steps)
 
+        if self.checkpointer is not None:
+            state = await self.agent.aget_state(run_config)
+            context_messages = list(state.values.get("messages", []))
+        context_window = _context_window(
+            [{"role": "system", "content": SYSTEM_PROMPT}, *context_messages], self.tools
+        )
+
         yield DispatchStreamEvent(
             event="complete",
             stage="评估总结",
@@ -833,5 +868,6 @@ class DispatcherAgent:
                 artifacts=artifacts,
                 total_elapsed=round(time.perf_counter() - t_start, 2),
                 token_usage=active_ctx.export_token_usage(),
+                context_window=context_window,
             ).model_dump(),
         )

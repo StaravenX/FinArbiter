@@ -215,6 +215,13 @@ def _accumulate_optional(current: int | None, delta: int | None) -> int | None:
     return (current or 0) + delta
 
 
+class ContextWindowSnapshot(BaseModel):
+    """回复结束后的会话输入窗口估算。"""
+
+    estimated_input_tokens: int = Field(ge=0)
+    input_limit_tokens: int = Field(gt=0)
+
+
 class StageTokenStats(BaseModel):
     """单个执行阶段的 Token 与调用统计。"""
 
@@ -225,6 +232,8 @@ class StageTokenStats(BaseModel):
     cached_tokens: int | None = None
     estimated_input_tokens: int = 0
     estimated_output_tokens: int = 0
+    effective_input_tokens: int = 0
+    effective_output_tokens: int = 0
     unknown_usage_calls: int = 0
 
 
@@ -240,6 +249,8 @@ class TokenUsageSummary(BaseModel):
     estimated_input_tokens: int = 0
     estimated_output_tokens: int = 0
     unknown_usage_calls: int = 0
+    effective_input_tokens: int = 0
+    effective_output_tokens: int = 0
     by_stage: dict[str, StageTokenStats] = Field(default_factory=dict)
 
 
@@ -273,6 +284,12 @@ class TokenUsageLedger:
             stats.cached_tokens = _accumulate_optional(stats.cached_tokens, cached_tokens)
             stats.estimated_input_tokens += max(0, estimated_input_tokens)
             stats.estimated_output_tokens += max(0, estimated_output_tokens)
+            stats.effective_input_tokens += (
+                input_tokens if input_tokens is not None else max(0, estimated_input_tokens)
+            )
+            stats.effective_output_tokens += (
+                output_tokens if output_tokens is not None else max(0, estimated_output_tokens)
+            )
             if input_tokens is None and output_tokens is None:
                 stats.unknown_usage_calls += 1
 
@@ -315,5 +332,7 @@ class TokenUsageLedger:
             estimated_input_tokens=est_in,
             estimated_output_tokens=est_out,
             unknown_usage_calls=unknown_calls,
+            effective_input_tokens=sum(s.effective_input_tokens for s in by_stage.values()),
+            effective_output_tokens=sum(s.effective_output_tokens for s in by_stage.values()),
             by_stage=by_stage,
         )

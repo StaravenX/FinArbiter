@@ -25,6 +25,7 @@ from fin_arbiter.core.database import (
     DatabaseUnconfiguredError,
     get_session_factory,
 )
+from fin_arbiter.core.execution import BudgetExhaustedError
 from fin_arbiter.memory.service import (
     MemoryContext,
     ensure_observations_for_decisions,
@@ -134,6 +135,8 @@ async def chat_endpoint(
                 history=req.history,
                 max_steps=req.max_steps,
             )
+    except BudgetExhaustedError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except Exception:
         logger.exception("交互异常")
         raise HTTPException(
@@ -207,6 +210,9 @@ async def stream_endpoint(
                     break
         except asyncio.CancelledError:
             raise
+        except BudgetExhaustedError as exc:
+            err_ev = DispatchStreamEvent(event="error", stage="预算检查", message=str(exc))
+            yield f"data: {err_ev.model_dump_json()}\n\n"
         except Exception:
             logger.exception("流式异常")
             err_ev = DispatchStreamEvent(

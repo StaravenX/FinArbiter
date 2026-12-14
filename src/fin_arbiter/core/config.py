@@ -89,7 +89,7 @@ class Settings:
     embedding_api_key: str = os.getenv("EMBEDDING_API_KEY", "")
 
     # 上下文窗口预算配置
-    context_window_tokens: int = max(4096, _env_int("CONTEXT_WINDOW_TOKENS", 64000))
+    context_window_tokens: int = max(4096, _env_int("CONTEXT_WINDOW_TOKENS", 128000))
 
 
 settings = Settings()
