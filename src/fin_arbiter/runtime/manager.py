@@ -128,7 +128,6 @@ async def run_task_pipeline(
     try:
         query = str(payload["query"])
         history = payload.get("history")
-        max_steps = int(payload.get("max_steps", 5))
         use_account = bool(payload.get("use_account", False))
         archive = bool(payload.get("archive", False))
         use_memory = bool(payload.get("use_memory", False))
@@ -157,7 +156,6 @@ async def run_task_pipeline(
             events_iter = active_dispatcher.stream_chat(
                 user_query=query,
                 history=history,
-                max_steps=max_steps,
                 thread_id=thread_id,
             )
             async for ev in events_iter:

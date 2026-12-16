@@ -37,7 +37,6 @@ def build_request_payload(req: TaskCreateRequest) -> dict[str, Any]:
         "query": req.query,
         "thread_id": req.thread_id,
         "history": req.history,
-        "max_steps": req.max_steps,
         "archive": req.archive,
         "use_account": req.use_account,
         "use_memory": req.use_memory,

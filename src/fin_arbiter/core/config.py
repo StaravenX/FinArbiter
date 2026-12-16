@@ -91,5 +91,8 @@ class Settings:
     # 上下文窗口预算配置
     context_window_tokens: int = max(4096, _env_int("CONTEXT_WINDOW_TOKENS", 128000))
 
+    # 主控调度步数上限配置
+    max_dispatch_steps: int = max(1, _env_int("MAX_DISPATCH_STEPS", 8))
+
 
 settings = Settings()

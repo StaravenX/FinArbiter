@@ -3,13 +3,18 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
 from fin_arbiter.agent.dispatcher import DispatcherAgent
 from fin_arbiter.agent.tools import DispatchToolExecutor
 from fin_arbiter.api.app import app
+from fin_arbiter.api.dto.dispatch import DispatchChatRequest
 from fin_arbiter.api.routes.dispatch import get_dispatcher
+from fin_arbiter.core.config import settings
+from fin_arbiter.runtime.schema import TaskCreateRequest
 from tests.agent.conftest import BindableFakeChatModel
 
 
@@ -42,7 +47,7 @@ def test_api_dispatch_chat_success():
         with TestClient(app) as client:
             resp = client.post(
                 "/api/v1/dispatch/chat",
-                json={"query": "查一下茅台代码", "max_steps": 3},
+                json={"query": "查一下茅台代码"},
             )
             assert resp.status_code == 200
             body = resp.json()
@@ -86,7 +91,7 @@ def test_api_dispatch_stream_success():
         with TestClient(app) as client:
             resp = client.post(
                 "/api/v1/dispatch/stream",
-                json={"query": "查宁德时代", "max_steps": 3},
+                json={"query": "查宁德时代"},
             )
             assert resp.status_code == 200
             assert "text/event-stream" in resp.headers["content-type"]
@@ -133,8 +138,14 @@ def test_api_dispatch_stream_error_handling():
         app.dependency_overrides.clear()
 
 
-def test_api_dispatch_budget_cap_via_http():
-    """验证通过 HTTP 触发 max_steps 上限后显式报告超限说明。"""
+def test_api_dispatch_budget_cap_via_http(monkeypatch):
+    """验证默认读取后端 max_dispatch_steps 上限，且对外 DTO 不再暴露 max_steps。"""
+    assert "max_steps" not in DispatchChatRequest.model_fields
+    assert "max_steps" not in TaskCreateRequest.model_fields
+    with pytest.raises(ValidationError):
+        TaskCreateRequest(query="查茅台", idempotency_key="k1", max_steps=3)
+
+    monkeypatch.setattr(settings, "max_dispatch_steps", 1)
     msg_1 = AIMessage(
         content="",
         tool_calls=[
@@ -158,10 +169,11 @@ def test_api_dispatch_budget_cap_via_http():
     app.dependency_overrides[get_dispatcher] = lambda: dispatcher
     try:
         with TestClient(app) as client:
-            resp = client.post("/api/v1/dispatch/chat", json={"query": "多次查询", "max_steps": 1})
+            resp = client.post("/api/v1/dispatch/chat", json={"query": "多次查询"})
             assert resp.status_code == 200
             body = resp.json()
             assert "【调度超限】" in body["data"]["answer"]
+            assert "max_steps=1" in body["data"]["answer"]
     finally:
         app.dependency_overrides.clear()
 

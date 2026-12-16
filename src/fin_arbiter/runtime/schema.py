@@ -29,12 +29,6 @@ class TaskCreateRequest(BaseModel):
         default=None,
         description="历史对话消息序列",
     )
-    max_steps: int = Field(
-        default=5,
-        ge=1,
-        le=10,
-        description="最大自主思考与工具调用步数限制",
-    )
     archive: bool = Field(
         default=False,
         description="是否持久化归档完整研究与裁决结果",

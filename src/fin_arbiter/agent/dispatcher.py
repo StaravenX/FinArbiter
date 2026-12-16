@@ -33,6 +33,7 @@ from fin_arbiter.agent.session_context import (
     assemble_session_messages,
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
+from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import (
     ExecutionContext,
     ExecutionControlSignal,
@@ -448,9 +449,10 @@ class DispatcherAgent:
         cls,
         answer: str,
         artifacts: DispatchArtifacts,
-        max_steps: int = 5,
+        max_steps: int | None = None,
     ) -> str:
         """将结构化工具产出渲染为权威终稿，覆盖模型自由发挥。"""
+        resolved_steps = settings.max_dispatch_steps if max_steps is None else max_steps
         if (
             not artifacts.arbitration_reports
             and not artifacts.failed_arbitrations
@@ -462,7 +464,7 @@ class DispatcherAgent:
             final_text = answer
             if artifacts.exhausted:
                 notice = (
-                    f"【调度超限】已达到最大工具调用步数限制（max_steps={max_steps}），执行已中止。"
+                    f"【调度超限】已达到最大工具调用步数限制（max_steps={resolved_steps}），执行已中止。"
                 )
                 if notice not in final_text:
                     final_text = f"{notice}\n\n{final_text}" if final_text else notice
@@ -545,7 +547,7 @@ class DispatcherAgent:
 
         if artifacts.exhausted:
             notice = (
-                f"【调度超限】已达到最大工具调用步数限制（max_steps={max_steps}），执行已中止。"
+                f"【调度超限】已达到最大工具调用步数限制（max_steps={resolved_steps}），执行已中止。"
             )
             if not any(notice in block for block in blocks):
                 blocks.append(notice)
@@ -600,7 +602,7 @@ class DispatcherAgent:
         self,
         user_query: str,
         history: list[dict[str, Any]] | None = None,
-        max_steps: int = 5,
+        max_steps: int | None = None,
         thread_id: str | None = None,
     ) -> DispatchResponse:
         """执行端到端自主决策流程并返回完整结构化响应。"""
@@ -622,10 +624,11 @@ class DispatcherAgent:
         self,
         user_query: str,
         history: list[dict[str, Any]] | None = None,
-        max_steps: int = 5,
+        max_steps: int | None = None,
         thread_id: str | None = None,
     ) -> AsyncGenerator[DispatchStreamEvent]:
         """流式执行研究服务并推送思考、工具执行与最终总结事件。"""
+        resolved_steps = settings.max_dispatch_steps if max_steps is None else max_steps
         t_start = time.perf_counter()
         existing_ctx = get_current_execution_context()
         active_ctx = existing_ctx or ExecutionContext(
@@ -646,7 +649,7 @@ class DispatcherAgent:
             message=f"正在分析问题: '{user_query}'...",
         )
 
-        run_config: dict[str, Any] = {"recursion_limit": max(2 * max_steps + 5, 10)}
+        run_config: dict[str, Any] = {"recursion_limit": max(2 * resolved_steps + 5, 10)}
         has_saved_thread = False
         if self.checkpointer is not None:
             effective_thread_id = thread_id or str(uuid.uuid4())
@@ -721,7 +724,7 @@ class DispatcherAgent:
                             final_answer_text = visible_text
                             continue
 
-                        if tool_rounds >= max_steps:
+                        if tool_rounds >= resolved_steps:
                             artifacts.exhausted = True
                             break
 
@@ -860,7 +863,7 @@ class DispatcherAgent:
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)
-        answer = self._finalize_answer(cleaned_text, artifacts, max_steps=max_steps)
+        answer = self._finalize_answer(cleaned_text, artifacts, max_steps=resolved_steps)
 
         if self.checkpointer is not None:
             state = await self.agent.aget_state(run_config)

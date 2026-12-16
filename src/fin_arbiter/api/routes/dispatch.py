@@ -133,7 +133,6 @@ async def chat_endpoint(
             res = await dispatcher.chat_async(
                 user_query=req.query,
                 history=req.history,
-                max_steps=req.max_steps,
             )
     except BudgetExhaustedError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
@@ -176,7 +175,6 @@ async def stream_endpoint(
         events = dispatcher.stream_chat(
             user_query=req.query,
             history=req.history,
-            max_steps=req.max_steps,
         )
 
     async def _sse_generator() -> AsyncGenerator[str]:

@@ -20,12 +20,6 @@ class DispatchChatRequest(BaseModel):
         default=None,
         description="历史对话消息序列",
     )
-    max_steps: int = Field(
-        default=5,
-        ge=1,
-        le=10,
-        description="最大自主思考与工具调用步数限制",
-    )
     use_account: bool = Field(
         default=False,
         description="是否绑定当前配置的持仓账本账户进行约束校验",
