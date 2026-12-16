@@ -10,6 +10,7 @@ from functools import lru_cache
 from typing import Any
 
 import tiktoken
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel, Field
 
 from fin_arbiter.core.config import settings
@@ -132,6 +133,16 @@ class ContextBudget(BaseModel):
         le=1.0,
         description="触发软警戒阈值的输入水位比例",
     )
+    recent_raw_target_tokens: int = Field(
+        default=32000,
+        ge=512,
+        description="回溯保留近期原文的目标 Token 数",
+    )
+    compaction_output_tokens: int = Field(
+        default=4096,
+        ge=256,
+        description="单次摘要输出预留上限",
+    )
 
     @property
     def input_limit(self) -> int:
@@ -143,6 +154,16 @@ class ContextBudget(BaseModel):
         """触发裁剪或压缩的软警戒水位。"""
         return max(1024, int(self.input_limit * self.safety_ratio))
 
+    @property
+    def effective_recent_target(self) -> int:
+        """按当前窗口可用空间自适应调整的近期原文保留目标。"""
+        return min(self.recent_raw_target_tokens, max(512, int(self.soft_limit * 0.4)))
+
+    @property
+    def effective_compaction_output_tokens(self) -> int:
+        """按当前窗口可用空间自适应调整的单次摘要输出上限。"""
+        return min(self.compaction_output_tokens, max(256, self.input_limit // 4))
+
     def remaining(self, used_tokens: int) -> int:
         """计算当前已用输入之外的剩余可用输入预算。"""
         return max(0, self.input_limit - max(0, used_tokens))
@@ -150,6 +171,53 @@ class ContextBudget(BaseModel):
     def exceeds_soft_limit(self, used_tokens: int) -> bool:
         """判断当前输入估算是否超过软警戒水位。"""
         return used_tokens > self.soft_limit
+
+
+def estimate_tool_definitions_tokens(tools: Sequence[Any]) -> int:
+    """将工具定义列表按 OpenAI schema 序列化并估算 Token 开销。"""
+    if not tools:
+        return 0
+    definitions = [tool if isinstance(tool, Mapping) else convert_to_openai_tool(tool) for tool in tools]
+    serialized = json.dumps(definitions, ensure_ascii=False)
+    return estimate_text_tokens(serialized) if serialized else 0
+
+
+class InputTokenEstimate(BaseModel):
+    """主控模型单次输入 Token 计量结果。"""
+
+    estimated_input_tokens: int = Field(ge=0)
+    input_limit_tokens: int = Field(gt=0)
+    soft_limit_tokens: int = Field(gt=0)
+    tool_tokens: int = Field(ge=0, default=0)
+    exceeds_soft_limit: bool = False
+    exceeds_hard_limit: bool = False
+
+
+def estimate_model_input_tokens(
+    *,
+    messages: Sequence[Any],
+    system_message: Any = None,
+    tools: Sequence[Any] = (),
+    tool_tokens: int | None = None,
+    budget: ContextBudget | None = None,
+) -> InputTokenEstimate:
+    """统一计量主控输入 Token（系统提示 + 对话消息 + 工具定义）。"""
+    active_budget = budget or ContextBudget()
+    full_messages: list[Any] = (
+        [system_message, *messages] if system_message is not None else list(messages)
+    )
+    resolved_tool_tokens = (
+        estimate_tool_definitions_tokens(tools) if tool_tokens is None else max(0, int(tool_tokens))
+    )
+    estimated = estimate_messages_tokens(full_messages) + resolved_tool_tokens
+    return InputTokenEstimate(
+        estimated_input_tokens=estimated,
+        input_limit_tokens=active_budget.input_limit,
+        soft_limit_tokens=active_budget.soft_limit,
+        tool_tokens=resolved_tool_tokens,
+        exceeds_soft_limit=estimated > active_budget.soft_limit,
+        exceeds_hard_limit=estimated > active_budget.input_limit,
+    )
 
 
 def _as_non_negative_int(value: Any) -> int | None:
@@ -251,6 +319,9 @@ class TokenUsageSummary(BaseModel):
     unknown_usage_calls: int = 0
     effective_input_tokens: int = 0
     effective_output_tokens: int = 0
+    folded_tool_groups: int = 0
+    compaction_count: int = 0
+    saved_input_tokens: int = 0
     by_stage: dict[str, StageTokenStats] = Field(default_factory=dict)
 
 
@@ -260,6 +331,9 @@ class TokenUsageLedger:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._by_stage: dict[str, StageTokenStats] = {}
+        self._folded_tool_groups = 0
+        self._compaction_count = 0
+        self._saved_input_tokens = 0
 
     def record_call(
         self,
@@ -293,10 +367,27 @@ class TokenUsageLedger:
             if input_tokens is None and output_tokens is None:
                 stats.unknown_usage_calls += 1
 
+    def record_context_governance(
+        self,
+        *,
+        folded_groups: int = 0,
+        compacted: bool = False,
+        saved_tokens: int = 0,
+    ) -> None:
+        """累计上下文治理统计（工具折叠数、历史压缩次数与节省的输入 Token）。"""
+        with self._lock:
+            self._folded_tool_groups += max(0, folded_groups)
+            if compacted:
+                self._compaction_count += 1
+            self._saved_input_tokens += max(0, saved_tokens)
+
     def export_summary(self) -> TokenUsageSummary:
         """导出账本当前聚合快照副本。"""
         with self._lock:
             by_stage = {k: v.model_copy() for k, v in self._by_stage.items()}
+            folded_groups = self._folded_tool_groups
+            compaction_count = self._compaction_count
+            saved_input_tokens = self._saved_input_tokens
 
         total_calls = 0
         total_retries = 0
@@ -334,5 +425,8 @@ class TokenUsageLedger:
             unknown_usage_calls=unknown_calls,
             effective_input_tokens=sum(s.effective_input_tokens for s in by_stage.values()),
             effective_output_tokens=sum(s.effective_output_tokens for s in by_stage.values()),
+            folded_tool_groups=folded_groups,
+            compaction_count=compaction_count,
+            saved_input_tokens=saved_input_tokens,
             by_stage=by_stage,
         )

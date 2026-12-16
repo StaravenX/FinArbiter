@@ -4,23 +4,21 @@
 """
 
 import asyncio
-import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_model_call
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
-from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
+from fin_arbiter.agent.compaction import build_context_middlewares
 from fin_arbiter.agent.schema import (
     CodeBlock,
     DispatchArtifacts,
@@ -30,9 +28,12 @@ from fin_arbiter.agent.schema import (
     ThinkingStep,
     ToolCallRecord,
 )
+from fin_arbiter.agent.session_context import (
+    DispatcherAgentState,
+    assemble_session_messages,
+)
 from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
 from fin_arbiter.core.execution import (
-    BudgetExhaustedError,
     ExecutionContext,
     ExecutionControlSignal,
     execution_context_scope,
@@ -42,8 +43,8 @@ from fin_arbiter.core.llm import get_chat_model
 from fin_arbiter.core.token_budget import (
     ContextBudget,
     ContextWindowSnapshot,
-    estimate_messages_tokens,
-    estimate_text_tokens,
+    estimate_model_input_tokens,
+    estimate_tool_definitions_tokens,
 )
 from fin_arbiter.records.advice import check_aggregate_cash_constraints
 from fin_arbiter.records.context import get_current_account_binding
@@ -356,45 +357,26 @@ def _record_tool_artifact(
     return None
 
 
-def _context_window(messages: list[Any], tools: list[Any]) -> ContextWindowSnapshot:
+def _context_window(
+    messages: Sequence[Any],
+    tools: Sequence[Any],
+    *,
+    system_message: Any = None,
+    budget: ContextBudget | None = None,
+    tool_tokens: int | None = None,
+) -> ContextWindowSnapshot:
     """按主控实际消息和工具定义估算输入，供调用前检查和回复后展示。"""
-    definitions = [convert_to_openai_tool(tool) for tool in tools]
-    tool_tokens = estimate_text_tokens(json.dumps(definitions, ensure_ascii=False)) if definitions else 0
-    return ContextWindowSnapshot(
-        estimated_input_tokens=estimate_messages_tokens(messages) + tool_tokens,
-        input_limit_tokens=ContextBudget().input_limit,
+    est = estimate_model_input_tokens(
+        messages=messages,
+        system_message=system_message,
+        tools=tools,
+        tool_tokens=tool_tokens,
+        budget=budget,
     )
-
-
-@wrap_model_call
-async def _execution_control_guard(request: Any, handler: Any) -> Any:
-    """每次主控调用前核对输入窗口，再预占运行预算。"""
-    ctx = get_current_execution_context()
-    req_messages = list(request.messages)
-    if request.system_message is not None:
-        req_messages.insert(0, request.system_message)
-    window = _context_window(req_messages, request.tools)
-    if window.estimated_input_tokens > window.input_limit_tokens:
-        raise BudgetExhaustedError(
-            f"主控上下文预计需要 {window.estimated_input_tokens} Token，"
-            f"可用输入上限为 {window.input_limit_tokens} Token。请精简输入或新建会话。"
-        )
-    if ctx is not None:
-        ctx.reserve_model_call(retrying=False)
-    response = await handler(request)
-    if ctx is not None:
-        result_msgs = getattr(response, "result", None)
-        raw_msg = (
-            result_msgs[-1]
-            if isinstance(result_msgs, list) and result_msgs
-            else response
-        )
-        ctx.record_model_usage(
-            messages=req_messages,
-            raw_response=raw_msg,
-            stage="dispatcher",
-        )
-    return response
+    return ContextWindowSnapshot(
+        estimated_input_tokens=est.estimated_input_tokens,
+        input_limit_tokens=est.input_limit_tokens,
+    )
 
 
 class DispatcherAgent:
@@ -407,10 +389,16 @@ class DispatcherAgent:
         tool_executor: DispatchToolExecutor | None = None,
         tools: list[BaseTool] | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
+        *,
+        enable_context_compaction: bool = True,
+        context_budget: ContextBudget | None = None,
+        summary_model: BaseChatModel | str | None = None,
     ) -> None:
         self.executor = tool_executor or DispatchToolExecutor()
         self.tools = tools or self.executor.create_tools()
         self.checkpointer = checkpointer
+        self.enable_context_compaction = enable_context_compaction
+        self._context_budget = context_budget
 
         if isinstance(model, BaseChatModel):
             self.model: BaseChatModel = model
@@ -418,11 +406,31 @@ class DispatcherAgent:
             name = (model if isinstance(model, str) else None) or model_name
             self.model = get_chat_model(model_name=name, max_tokens=4096)
 
+        if isinstance(summary_model, str):
+            self._summary_model: BaseChatModel | None = get_chat_model(
+                model_name=summary_model,
+                temperature=0.1,
+                max_tokens=(context_budget or ContextBudget()).effective_compaction_output_tokens,
+            )
+        else:
+            self._summary_model = summary_model
+
+        self._tool_ids = tuple(id(t) for t in self.tools)
+        self._tool_tokens = estimate_tool_definitions_tokens(self.tools)
+        middleware = build_context_middlewares(
+            default_tool_ids=self._tool_ids,
+            default_tool_tokens=self._tool_tokens,
+            context_budget=self._context_budget,
+            summary_model=self._summary_model,
+            enable_context_compaction=self.enable_context_compaction,
+        )
+
         self.agent = create_agent(
             model=self.model,
             tools=self.tools,
             system_prompt=SYSTEM_PROMPT,
-            middleware=[_execution_control_guard],
+            state_schema=DispatcherAgentState,
+            middleware=middleware,
             checkpointer=self.checkpointer,
         )
 
@@ -653,7 +661,7 @@ class DispatcherAgent:
             if has_saved_thread
             else [*(history or []), {"role": "user", "content": user_query}]
         )
-        context_messages: list[Any] = list(messages)
+        latest_values_state: dict[str, Any] = {}
         tool_records: list[ToolCallRecord] = []
         thinking_steps: list[ThinkingStep] = []
         artifacts = DispatchArtifacts()
@@ -668,20 +676,25 @@ class DispatcherAgent:
             with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
                 agent_stream = self.agent.astream(
                     {"messages": messages},
-                    stream_mode="updates",
+                    stream_mode=["updates", "values"],
                     config=run_config,
                 )
                 aiter_chunks = aiter(agent_stream)
             while True:
                 with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
                     try:
-                        chunk = await anext(aiter_chunks)
+                        mode, chunk = await anext(aiter_chunks)
                     except StopAsyncIteration:
                         break
 
+                if mode == "values":
+                    if isinstance(chunk, Mapping):
+                        latest_values_state = dict(chunk)
+                    continue
+                if not isinstance(chunk, Mapping):
+                    continue
+
                 for node, update in chunk.items():
-                    if self.checkpointer is None and update and node in {"model", "tools"}:
-                        context_messages.extend(update.get("messages", []))
                     if node == "model":
                         active_ctx.check_active()
                         msgs = update.get("messages", [])
@@ -851,9 +864,27 @@ class DispatcherAgent:
 
         if self.checkpointer is not None:
             state = await self.agent.aget_state(run_config)
-            context_messages = list(state.values.get("messages", []))
+            state_values = dict(state.values or {}) or latest_values_state
+        else:
+            state_values = latest_values_state
+        context_messages = list(state_values.get("messages") or [])
+        if self.enable_context_compaction:
+            assembled_msgs, _ = assemble_session_messages(
+                messages=context_messages,
+                compaction_summary=state_values.get("compaction_summary"),
+                folded_tool_groups=state_values.get("folded_tool_groups"),
+                session_facts=state_values.get("session_facts"),
+                binding=get_current_account_binding(),
+            )
+        else:
+            assembled_msgs = context_messages
+
         context_window = _context_window(
-            [{"role": "system", "content": SYSTEM_PROMPT}, *context_messages], self.tools
+            assembled_msgs,
+            self.tools,
+            system_message=SystemMessage(content=SYSTEM_PROMPT),
+            budget=self._context_budget,
+            tool_tokens=self._tool_tokens,
         )
 
         yield DispatchStreamEvent(

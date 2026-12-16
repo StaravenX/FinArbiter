@@ -4,7 +4,9 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import StructuredTool
+from pydantic import Field
 
 from fin_arbiter.agent.dispatcher import DispatcherAgent
 from fin_arbiter.agent.schema import ScreenerFailureResult
@@ -16,6 +18,7 @@ from fin_arbiter.core.execution import (
     execution_context_scope,
 )
 from fin_arbiter.core.schema import AnalystReportsBundle, StockHoldingContext
+from fin_arbiter.core.token_budget import ContextBudget
 from fin_arbiter.research.analysts.team import AnalystTeam
 from fin_arbiter.research.data.web_search import ExtractedWebFact, WebSearchResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult, SandboxChartArtifact
@@ -748,3 +751,200 @@ async def test_tool_executor_run_analysts_exposes_news_and_global_snapshot(mock_
     assert "外盘基准: 纳斯达克: 23826.04 (-1.49%)" in summary
     assert "宏观与传导: 海外算力链短期受纳指回调情绪传导" in summary
     assert "偏空风险: 北美需求预期扰动" in summary
+
+
+class _OverflowThenRecoverModel(BindableFakeChatModel):
+    seen_inputs: list[list[object]] = Field(default_factory=list)
+    fail_first_with: str = ""
+    attempts: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.attempts += 1
+        self.seen_inputs.append(list(messages))
+        if self.attempts == 1 and self.fail_first_with:
+            raise RuntimeError(self.fail_first_with)
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_no_checkpointer_compacts_in_run_and_recovers_overflow(mock_analyst_bundle):
+    # 1. 无检查点模式下在同一次运行的多轮工具间自动折叠旧工具并完成
+    long_bundle = mock_analyst_bundle.model_copy(deep=True)
+    long_bundle.stock_code = "300724"
+    long_bundle.technical_fact.stock_code = "300724"
+    long_bundle.fundamental_fact.stock_code = "300724"
+    long_bundle.news_report.summary = "详尽催化事件跟踪。" * 450
+
+    team = MagicMock()
+    team.run_async = AsyncMock(return_value=long_bundle)
+    executor = DispatchToolExecutor(analyst_team=team)
+
+    model = _OverflowThenRecoverModel(
+        seen_inputs=[],
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "run_analysts", "args": {"stock_code": "300724"}, "id": "nc_1", "type": "tool_call"}
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "run_analysts", "args": {"stock_code": "300724"}, "id": "nc_2", "type": "tool_call"}
+                    ],
+                ),
+                AIMessage(content="无检查点长对话完成。"),
+            ]
+        ),
+    )
+    # 小预算促使第 2/3 次调用时自动折叠第 1 次大工具正文
+    budget = ContextBudget(window_tokens=16000, output_reserve_tokens=4096, safety_ratio=0.85)
+    dispatcher = DispatcherAgent(
+        model=model,
+        tool_executor=executor,
+        checkpointer=None,
+        context_budget=budget,
+    )
+    res = await dispatcher.chat_async("连续两次深度追踪 300724", max_steps=4)
+    assert "无检查点长对话完成" in res.answer
+    # 确认早先工具被折叠而未把完整超长重复文本直接塞进最后一次模型输入
+    last_tool_msgs = [m for m in model.seen_inputs[-1] if isinstance(m, ToolMessage)]
+    assert any("[已折叠工具:run_analysts" in str(m.content) for m in last_tool_msgs)
+    assert res.context_window.estimated_input_tokens <= res.context_window.input_limit_tokens
+    assert res.token_usage.folded_tool_groups >= 1
+    assert res.token_usage.saved_input_tokens > 0
+
+    # 2. 服务商返回上下文超限时单次缩容重试成功，并保留执行预算计数
+    recover_model = _OverflowThenRecoverModel(
+        seen_inputs=[],
+        fail_first_with="Error code: 400 - context_length_exceeded: maximum context length",
+        messages=iter([AIMessage(content="缩容重试后恢复完成。")]),
+    )
+    ctx = ExecutionContext(task_id="overflow-retry")
+    disp_recover = DispatcherAgent(
+        model=recover_model,
+        tool_executor=executor,
+        context_budget=ContextBudget(window_tokens=16000, output_reserve_tokens=4096),
+    )
+    with execution_context_scope(ctx):
+        res_rec = await disp_recover.chat_async(
+            "恢复测试",
+            history=[
+                {"role": "user", "content": "早期长背景" * 300},
+                {"role": "assistant", "content": "早期分析" * 300},
+            ],
+        )
+    assert "缩容重试后恢复完成" in res_rec.answer
+    assert recover_model.attempts == 2
+    assert ctx.usage.model_calls == 2
+    assert ctx.usage.retries == 1
+
+    # 3. 普通非上下文过长故障不触发缩容重试
+    net_model = _OverflowThenRecoverModel(
+        seen_inputs=[],
+        fail_first_with="502 Bad Gateway",
+        messages=iter([AIMessage(content="unused")]),
+    )
+    disp_net = DispatcherAgent(model=net_model, tool_executor=executor)
+    with pytest.raises(RuntimeError, match="502 Bad Gateway"):
+        await disp_net.chat_async("网络故障测试")
+    assert net_model.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_compaction_disable_fallback():
+    # 关闭压缩开关时保留原始消息并沿用硬上限拦截
+    tiny_budget = ContextBudget(window_tokens=6000, output_reserve_tokens=2000)
+    disp_disabled = DispatcherAgent(
+        model=BindableFakeChatModel(messages=iter([AIMessage(content="ok")])),
+        enable_context_compaction=False,
+        context_budget=tiny_budget,
+    )
+    with pytest.raises(BudgetExhaustedError):
+        await disp_disabled.chat_async("分析" * 3000)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_same_count_tool_change_and_overflow_retry_budget():
+    async def _t1(x: str) -> tuple[str, None]:
+        return x, None
+
+    async def _t2_short(x: str) -> tuple[str, None]:
+        return x, None
+
+    async def _t2_long(x: str) -> tuple[str, None]:
+        return x, None
+
+    base_tools = [
+        StructuredTool.from_function(coroutine=_t1, name="t1", description="短工具1", response_format="content_and_artifact"),
+        StructuredTool.from_function(coroutine=_t2_short, name="t2", description="短工具2", response_format="content_and_artifact"),
+    ]
+    changed_tools = [
+        StructuredTool.from_function(coroutine=_t1, name="t1", description="短工具1", response_format="content_and_artifact"),
+        StructuredTool.from_function(
+            coroutine=_t2_long,
+            name="t2",
+            description="大幅扩展后的工具描述" * 400,
+            response_format="content_and_artifact",
+        ),
+    ]
+    agent = DispatcherAgent(
+        model=BindableFakeChatModel(messages=iter([AIMessage(content="ok")])),
+        tools=base_tools,
+    )
+
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from fin_arbiter.agent.compaction import build_execution_control_guard
+
+    mw = build_execution_control_guard(
+        default_tool_ids=agent._tool_ids,
+        default_tool_tokens=agent._tool_tokens,
+        context_budget=ContextBudget(window_tokens=6000, output_reserve_tokens=2000),
+        summary_model=None,
+        enable_context_compaction=True,
+    )
+    req = ModelRequest(
+        model=agent.model,
+        messages=[HumanMessage(content="你好" * 800, id="u1")],
+        system_message=SystemMessage(content="sys"),
+        tools=changed_tools,
+        state={},
+        runtime=MagicMock(),
+    )
+
+    async def _fake_handler(_req):
+        return AIMessage(content="ok")
+
+    # changed_tools 描述大幅膨胀且无法折叠，应重算 t_tokens 并触发 BudgetExhaustedError
+    with pytest.raises(BudgetExhaustedError):
+        await mw.awrap_model_call(req, _fake_handler)
+
+    # 溢出恢复在 max_retries=0 时立即因重试预算耗尽中止，不额外消耗摘要模型调用
+    sum_calls = 0
+
+    class _CountingSummaryModel(BindableFakeChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            nonlocal sum_calls
+            sum_calls += 1
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    overflow_model = _OverflowThenRecoverModel(
+        seen_inputs=[],
+        fail_first_with="context_length_exceeded",
+        messages=iter([AIMessage(content="unused")]),
+    )
+    disp_no_retry = DispatcherAgent(
+        model=overflow_model,
+        summary_model=_CountingSummaryModel(messages=iter([AIMessage(content="{}")])),
+    )
+    ctx_no_retry = ExecutionContext(
+        task_id="no-retry",
+        budget=ExecutionBudget(max_model_calls=4, max_retries=0),
+    )
+    with execution_context_scope(ctx_no_retry), pytest.raises(BudgetExhaustedError, match="重试次数达到上限"):
+        await disp_no_retry.chat_async("触发溢出")
+    assert sum_calls == 0

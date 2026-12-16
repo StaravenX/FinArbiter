@@ -59,6 +59,7 @@ async def _run_rounds(
     query: str = "请分析",
 ) -> DispatchResponse:
     tool_queues: dict[str, list[tuple[str, Any]]] = {}
+    tool_by_code: dict[tuple[str, str], list[tuple[str, Any]]] = {}
     ai_messages: list[AIMessage] = []
     for round_idx, steps in enumerate(rounds):
         tool_calls = []
@@ -72,11 +73,17 @@ async def _run_rounds(
                     "type": "tool_call",
                 }
             )
-            tool_queues.setdefault(name, []).append((summary, data))
+            if code is not None:
+                tool_by_code.setdefault((name, code), []).append((summary, data))
+            else:
+                tool_queues.setdefault(name, []).append((summary, data))
         ai_messages.append(AIMessage(content="", tool_calls=tool_calls))
     ai_messages.append(AIMessage(content=prose))
 
     async def _mock_execute(name: str, arguments: dict[str, Any]):
+        code_arg = arguments.get("stock_code") or arguments.get("keyword")
+        if code_arg and (name, str(code_arg)) in tool_by_code and tool_by_code[(name, str(code_arg))]:
+            return tool_by_code[(name, str(code_arg))].pop(0)
         q = tool_queues.get(name, [])
         if q:
             return q.pop(0)
@@ -388,11 +395,11 @@ async def test_repeated_stock_shows_latest_success_without_conflicting_failure(
     watch.bundle.technical_fact.trade_date = "2026-10-21"
     watch.bundle.sentiment_fact.trade_date = "2026-10-21"
     watch.bundle.news_fact.as_of_date = "2026-10-21"
-    response = await _run_scenario(
+    response = await _run_rounds(
         [
-            ("arbitrate_stock", "600519", "首次评估结果", mock_arbitration_result),
-            ("arbitrate_stock", "600519", "重新评估结果", watch),
-            ("arbitrate_stock", "sh600519", "另一次尝试失败", None),
+            [("arbitrate_stock", "600519", "首次评估结果", mock_arbitration_result)],
+            [("arbitrate_stock", "600519", "重新评估结果", watch)],
+            [("arbitrate_stock", "sh600519", "另一次尝试失败", None)],
         ]
     )
     assert "裁定 BUY 评级" not in response.answer

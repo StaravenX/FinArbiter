@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from decimal import Decimal
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -15,7 +15,8 @@ from pydantic import Field
 
 from fin_arbiter.agent.dispatcher import DispatcherAgent
 from fin_arbiter.agent.tools import DispatchToolExecutor
-from fin_arbiter.records.schema import AccountPositionsSnapshot
+from fin_arbiter.records.context import AccountBinding, bound_account_context
+from fin_arbiter.records.schema import AccountPositionsSnapshot, AccountValuationPosition
 from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver, get_thread_messages
 from fin_arbiter.runtime.manager import TaskManager, get_task_manager
 from fin_arbiter.runtime.models import TaskStatus
@@ -25,7 +26,7 @@ from fin_arbiter.runtime.service import (
     get_research_task,
     request_task_cancellation,
 )
-from tests.agent.conftest import BindableFakeChatModel
+from tests.agent.conftest import BindableFakeChatModel, mock_analyst_bundle
 
 
 class _RecordingFakeChatModel(BindableFakeChatModel):
@@ -300,3 +301,127 @@ def test_tasks_api_thread_filter_messages_and_delete(portfolio_client, sqlite_se
         assert after_del.json()["context_window"] is None
     finally:
         manager.configure(session_factory=None, dispatcher=None)
+
+
+@pytest.mark.asyncio
+async def test_multi_stock_follow_up_and_reopen(
+    sqlite_session_factory,
+):
+    """验证 300724/000338 多轮追问、行情与账户版本更新及重启恢复。"""
+    base_bundle = mock_analyst_bundle.__wrapped__()
+    saver1 = SqlAlchemyCheckpointSaver(session_factory=sqlite_session_factory)
+    acc_1 = uuid.uuid4()
+    state = {"price_300724": 100.0, "trade_date": "2026-10-15"}
+
+    def _make_bundle(code: str, price: float, trade_date: str):
+        b = base_bundle.model_copy(deep=True)
+        b.stock_code = code
+        b.technical_fact.stock_code = code
+        b.technical_fact.trade_date = trade_date
+        b.technical_fact.current_price = price
+        b.fundamental_fact.stock_code = code
+        b.sentiment_fact.stock_code = code
+        b.sentiment_fact.trade_date = trade_date
+        b.news_fact.stock_code = code
+        b.news_fact.as_of_date = trade_date
+        return b
+
+    team = MagicMock()
+    team.run_async = AsyncMock(
+        side_effect=lambda stock_code, **_kw: _make_bundle(
+            stock_code,
+            state["price_300724"] if stock_code == "300724" else 18.5,
+            state["trade_date"] if stock_code == "300724" else "2026-10-15",
+        )
+    )
+    executor = DispatchToolExecutor(analyst_team=team)
+
+    def _binding(acc_id: uuid.UUID, name: str, ver: int, price: float) -> AccountBinding:
+        snap = AccountPositionsSnapshot(
+            account_id=acc_id,
+            account_name=name,
+            mode="SIMULATION",
+            account_version=ver,
+            cash=Decimal(100000),
+            positions=[
+                AccountValuationPosition(
+                    stock_code="300724",
+                    quantity=200,
+                    average_cost=Decimal(95),
+                    remaining_total_cost=Decimal(19000),
+                    current_price=Decimal(str(price)),
+                    sellable_shares=200,
+                    trade_date=state["trade_date"],
+                    quote_source="mock",
+                )
+            ],
+            total_market_value=Decimal(str(price * 200)),
+            total_equity=Decimal(100000) + Decimal(str(price * 200)),
+            valuation_complete=True,
+        )
+        return AccountBinding(
+            account_id=acc_id,
+            account_name=name,
+            account_mode="SIMULATION",
+            version=ver,
+            cash=Decimal(100000),
+            snapshot=snap,
+        )
+
+    m1 = _RecordingFakeChatModel(
+        recorded_inputs=[],
+        messages=iter(
+            [
+                AIMessage(
+                    content="先查账户和 300724",
+                    tool_calls=[
+                        {"name": "get_account_positions", "args": {}, "id": "t_acc1", "type": "tool_call"},
+                        {"name": "run_analysts", "args": {"stock_code": "300724"}, "id": "t_300724_1", "type": "tool_call"},
+                    ],
+                ),
+                AIMessage(content="300724 基准价 100.0 元。"),
+                AIMessage(
+                    content="再查 000338",
+                    tool_calls=[
+                        {"name": "run_analysts", "args": {"stock_code": "000338"}, "id": "t_000338_1", "type": "tool_call"},
+                    ],
+                ),
+                AIMessage(content="000338 现价 18.5 元。"),
+                AIMessage(content="300724(100.0元) 与 000338(18.5元) 对比完成。"),
+                AIMessage(
+                    content="更新账户版本与 300724 新行情",
+                    tool_calls=[
+                        {"name": "get_account_positions", "args": {}, "id": "t_acc2", "type": "tool_call"},
+                        {"name": "run_analysts", "args": {"stock_code": "300724"}, "id": "t_300724_2", "type": "tool_call"},
+                    ],
+                ),
+                AIMessage(content="300724 已更新至 108.0 元，账户版本 v2。"),
+            ]
+        ),
+    )
+    disp1 = DispatcherAgent(model=m1, tool_executor=executor, checkpointer=saver1)
+    tid = "multi-stock-session"
+
+    with bound_account_context(_binding(acc_1, "主账户A", 1, 100.0)):
+        await disp1.chat_async("研究 300724", thread_id=tid)
+        await disp1.chat_async("再研究 000338", thread_id=tid)
+        await disp1.chat_async("比较两只股票", thread_id=tid)
+
+    state["price_300724"] = 108.0
+    state["trade_date"] = "2026-10-16"
+    with bound_account_context(_binding(acc_1, "主账户A", 2, 108.0)):
+        await disp1.chat_async("第一只行情和账户更新了，重新核对", thread_id=tid)
+
+    assert len(m1.recorded_inputs[2]) > len(m1.recorded_inputs[1])
+    assert [getattr(x, "content", None) for x in m1.recorded_inputs[2][: len(m1.recorded_inputs[1])]] == [
+        getattr(x, "content", None) for x in m1.recorded_inputs[1]
+    ]
+
+    saver2 = SqlAlchemyCheckpointSaver(session_factory=sqlite_session_factory)
+    cp = saver2.get_tuple({"configurable": {"thread_id": tid}})
+    assert cp is not None
+    ch = cp.checkpoint["channel_values"]
+    assert ch["session_facts"]["stocks"]["300724"]["latest"]["current_price"] == 108.0
+    assert ch["session_facts"]["stocks"]["300724"]["by_date"]["2026-10-15"]["current_price"] == 100.0
+    assert ch["session_facts"]["account"]["account_version"] == 2
+    assert len(get_thread_messages(tid, session_factory=sqlite_session_factory)) == len(ch["messages"])

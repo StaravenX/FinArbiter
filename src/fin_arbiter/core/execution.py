@@ -182,6 +182,20 @@ class ExecutionContext:
             retrying=retrying,
         )
 
+    def record_context_governance(
+        self,
+        *,
+        folded_groups: int = 0,
+        compacted: bool = False,
+        saved_tokens: int = 0,
+    ) -> None:
+        """向当前上下文账本记录折叠工具组数、压缩次数与节省的输入 Token。"""
+        self._token_ledger.record_context_governance(
+            folded_groups=folded_groups,
+            compacted=compacted,
+            saved_tokens=saved_tokens,
+        )
+
     def export_token_usage(self) -> TokenUsageSummary:
         """导出当前上下文累计 Token 用量快照。"""
         return self._token_ledger.export_summary()

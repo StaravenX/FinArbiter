@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from sqlalchemy.orm import Session
 
 from fin_arbiter.agent.dispatcher import SYSTEM_PROMPT, DispatcherAgent, _context_window
@@ -28,7 +28,9 @@ from fin_arbiter.core.token_budget import (
     TokenUsageLedger,
     TokenUsageSummary,
     estimate_messages_tokens,
+    estimate_model_input_tokens,
     estimate_text_tokens,
+    estimate_tool_definitions_tokens,
     extract_usage_from_message,
 )
 from fin_arbiter.records.archives import get_research, save_research_archive
@@ -361,3 +363,65 @@ def test_archive_persists_token_usage_in_model_info(db_session: Session):
     detail_plain = get_research(db_session, saved_plain.archive.research_id)
     assert detail_plain is not None
     assert detail_plain.model_info == {"quick_model": "q", "deep_model": "d"}
+
+
+def test_context_budget_estimation_and_governance_ledger():
+    default_budget = ContextBudget()
+    assert default_budget.input_limit == 123904
+    assert default_budget.soft_limit == 105318
+    assert default_budget.effective_recent_target == 32000
+    assert default_budget.effective_compaction_output_tokens == 4096
+
+    small_budget = ContextBudget(window_tokens=16000, output_reserve_tokens=4096, safety_ratio=0.85)
+    assert small_budget.effective_recent_target < 32000
+    assert small_budget.effective_compaction_output_tokens < 4096
+
+    t_tokens = estimate_tool_definitions_tokens(
+        [
+            {"type": "function", "function": {"name": "tool_a", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "tool_b", "parameters": {"type": "object"}}},
+        ]
+    )
+    assert t_tokens > 0
+
+    sys_msg = SystemMessage(content="sys")
+    m1 = HumanMessage(content="查 300724" * 400, id="u1")
+    m2 = AIMessage(content="好的，正在分析 300724。", id="a1")
+    est = estimate_model_input_tokens(
+        messages=[m1, m2],
+        system_message=sys_msg,
+        tool_tokens=t_tokens,
+        budget=default_budget,
+    )
+    assert est.tool_tokens == t_tokens
+    assert est.estimated_input_tokens > t_tokens
+
+    exact_budget = ContextBudget(
+        window_tokens=est.estimated_input_tokens + 4096,
+        output_reserve_tokens=4096,
+    )
+    assert estimate_model_input_tokens(
+        messages=[m1, m2],
+        system_message=sys_msg,
+        tool_tokens=t_tokens,
+        budget=exact_budget,
+    ).exceeds_hard_limit is False
+
+    over_budget = ContextBudget(
+        window_tokens=est.estimated_input_tokens + 4096 - 1,
+        output_reserve_tokens=4096,
+    )
+    assert estimate_model_input_tokens(
+        messages=[m1, m2],
+        system_message=sys_msg,
+        tool_tokens=t_tokens,
+        budget=over_budget,
+    ).exceeds_hard_limit is True
+
+    ledger = TokenUsageLedger()
+    ledger.record_context_governance(folded_groups=2, compacted=True, saved_tokens=1800)
+    ledger.record_context_governance(folded_groups=1, compacted=False, saved_tokens=400)
+    summary = ledger.export_summary()
+    assert summary.folded_tool_groups == 3
+    assert summary.compaction_count == 1
+    assert summary.saved_input_tokens == 2200
