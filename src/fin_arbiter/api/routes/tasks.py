@@ -62,7 +62,7 @@ def _to_summary(task: ResearchTask) -> TaskSummaryResponse:
 
 
 def _build_task_detail_response(db: Session, task: ResearchTask) -> TaskDetailResponse:
-    events = get_task_events(db, task.id, limit=50)
+    events = get_task_events(db, task.id, limit=200)
     summary = _to_summary(task)
     return TaskDetailResponse(
         **summary.model_dump(),

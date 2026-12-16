@@ -209,6 +209,22 @@ _current_execution_stage: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+@dataclass(frozen=True)
+class ToolCallScope:
+    """当前正在执行的工具调用标识上下文。"""
+
+    tool_call_id: str
+    tool_name: str
+
+
+_current_tool_call: contextvars.ContextVar[ToolCallScope | None] = (
+    contextvars.ContextVar("current_tool_call", default=None)
+)
+_current_progress_emitter: contextvars.ContextVar[
+    Callable[[dict[str, Any]], None] | None
+] = contextvars.ContextVar("current_progress_emitter", default=None)
+
+
 def get_current_execution_context() -> ExecutionContext | None:
     """获取当前协程或线程中的执行控制上下文。"""
     return _current_execution_context.get()
@@ -219,6 +235,11 @@ def get_current_execution_stage() -> str:
     return _current_execution_stage.get()
 
 
+def get_current_tool_call() -> ToolCallScope | None:
+    """获取当前正在执行的父工具调用作用域。"""
+    return _current_tool_call.get()
+
+
 @contextmanager
 def execution_stage_scope(stage: str) -> Generator[str]:
     """绑定执行阶段标签到当前上下文变量。"""
@@ -227,6 +248,56 @@ def execution_stage_scope(stage: str) -> Generator[str]:
         yield stage
     finally:
         _current_execution_stage.reset(token)
+
+
+@contextmanager
+def tool_call_scope(tool_call_id: str, tool_name: str) -> Generator[ToolCallScope]:
+    """绑定父工具调用标识到当前上下文，供嵌套子图或并发池透传归属。"""
+    scope = ToolCallScope(tool_call_id=tool_call_id, tool_name=tool_name)
+    token = _current_tool_call.set(scope)
+    try:
+        yield scope
+    finally:
+        _current_tool_call.reset(token)
+
+
+@contextmanager
+def progress_emitter_scope(
+    emitter: Callable[[dict[str, Any]], None] | None,
+) -> Generator[None]:
+    """绑定工具内部实时进度回调函数到当前上下文。"""
+    token = _current_progress_emitter.set(emitter)
+    try:
+        yield None
+    finally:
+        _current_progress_emitter.reset(token)
+
+
+def emit_tool_progress(
+    *,
+    sub_stage: str,
+    stage: str,
+    message: str,
+    data: dict[str, Any] | None = None,
+) -> None:
+    """向当前监听的任务流发射一条工具子进度事件，无监听时静默忽略。"""
+    emitter = _current_progress_emitter.get()
+    if emitter is None:
+        return
+    scope = _current_tool_call.get()
+    payload: dict[str, Any] = dict(data) if data is not None else {}
+    payload.setdefault("sub_stage", sub_stage)
+    if scope is not None:
+        payload.setdefault("parent_tool_call_id", scope.tool_call_id)
+        payload.setdefault("tool_name", scope.tool_name)
+    with contextlib.suppress(Exception):
+        emitter(
+            {
+                "stage": stage,
+                "message": message,
+                "data": payload,
+            }
+        )
 
 
 def check_execution_active() -> None:

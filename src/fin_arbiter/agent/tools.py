@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from fin_arbiter.agent.formatters import (
+    format_account_positions,
+    format_bundle_data_dates,
+)
 from fin_arbiter.agent.schema import ScreenerFailureResult
 from fin_arbiter.core.database import get_db_session
 from fin_arbiter.core.execution import (
@@ -51,27 +55,6 @@ if TYPE_CHECKING:
     from fin_arbiter.research.workflow import FinArbiter
 
 logger = logging.getLogger(__name__)
-
-
-def format_bundle_data_dates(bundle: AnalystReportsBundle | None) -> str:
-    """提取四维分析师事实的数据日期，缺失字段标注为未获取。"""
-    if bundle is None:
-        return ""
-    sources = (
-        ("技术面行情截至", bundle.technical_fact, "trade_date"),
-        ("资金面数据截至", bundle.sentiment_fact, "trade_date"),
-        ("资讯统计基准日", bundle.news_fact, "as_of_date"),
-        ("基本面财报期", bundle.fundamental_fact, "report_period"),
-    )
-    lines = []
-    for label, fact, field in sources:
-        if fact is not None:
-            value = getattr(fact, field, None)
-            text = value.strip() if isinstance(value, str) and value.strip() else "未获取"
-            lines.append(f"{label}: {text}")
-    if not lines:
-        return ""
-    return f"【数据日期 ({bundle.stock_code})】\n" + "\n".join(lines)
 
 
 class _ToolArguments(BaseModel):
@@ -415,45 +398,11 @@ class DispatchToolExecutor:
         if binding is None:
             return "【账户不可用】当前会话未绑定可信投资组合账户，无法读取持仓与资金事实。", None
 
-        snap = binding.snapshot
-        lines = [
-            f"【可信投资组合账户: {binding.account_name}】",
-            f"账户模式: {binding.account_mode}，账本版本: {snap.account_version}，可用现金: {snap.cash} 元",
-        ]
-        if snap.total_equity is not None:
-            lines.append(
-                f"账户总权益: {snap.total_equity} 元，持仓总市值: {snap.total_market_value or 0} 元"
-            )
-        else:
-            lines.append("账户总权益: 未知（部分持仓标的缺失行情或有效日期，无法完整估值）")
-
-        if snap.positions:
-            lines.append("当前持仓明细:")
-            for p in snap.positions:
-                items = [f"- {p.stock_code}: 持仓 {p.quantity} 股，加权成本 {p.average_cost} 元"]
-                items.append(
-                    f"现价 {p.current_price} 元，市值 {p.market_value} 元"
-                    if p.current_price is not None
-                    else "现价与市值未知"
-                )
-                items.append(
-                    f"浮动盈亏 {p.unrealized_pnl_pct}%"
-                    if p.unrealized_pnl_pct is not None
-                    else "浮动盈亏未知"
-                )
-                items.append(
-                    f"仓位占比 {p.position_pct}%"
-                    if p.position_pct is not None
-                    else "仓位占比未知"
-                )
-                items.append(
-                    f"保守可卖 {p.sellable_shares} 股，行情日期: {p.trade_date or '未知'}，"
-                    f"来源: {p.quote_source or '未知'}"
-                )
-                lines.append("，".join(items))
-        else:
-            lines.append("当前无存量股票持仓（零持仓）")
-        return "\n".join(lines), snap
+        return format_account_positions(
+            binding.snapshot,
+            title_prefix="可信投资组合账户",
+            include_market_value=True,
+        ), binding.snapshot
 
     async def arbitrate_stock(self, **kwargs: Any) -> tuple[str, Any]:
         """对单只 A 股执行四维分析、多空辩论与综合风险评估。"""

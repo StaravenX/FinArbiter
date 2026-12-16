@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import wrap_tool_call
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -19,6 +20,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
 from fin_arbiter.agent.compaction import build_context_middlewares
+from fin_arbiter.agent.formatters import render_final_answer
 from fin_arbiter.agent.schema import (
     CodeBlock,
     DispatchArtifacts,
@@ -32,13 +34,15 @@ from fin_arbiter.agent.session_context import (
     DispatcherAgentState,
     assemble_session_messages,
 )
-from fin_arbiter.agent.tools import DispatchToolExecutor, format_bundle_data_dates
+from fin_arbiter.agent.tools import DispatchToolExecutor
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import (
     ExecutionContext,
     ExecutionControlSignal,
     execution_context_scope,
     get_current_execution_context,
+    progress_emitter_scope,
+    tool_call_scope,
 )
 from fin_arbiter.core.llm import get_chat_model
 from fin_arbiter.core.token_budget import (
@@ -51,7 +55,6 @@ from fin_arbiter.records.advice import check_aggregate_cash_constraints
 from fin_arbiter.records.context import get_current_account_binding
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
-from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.fact_store import (
     SessionFactStore,
@@ -61,7 +64,7 @@ from fin_arbiter.research.fact_store import (
 )
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult
-from fin_arbiter.research.screener.schema import ScreeningCandidate, ScreeningResult
+from fin_arbiter.research.screener.schema import ScreeningResult
 
 logger = logging.getLogger(__name__)
 
@@ -140,175 +143,6 @@ def _build_python_code_blocks(tool_calls: list[dict[str, Any]]) -> list[CodeBloc
     return blocks
 
 
-def _format_value(number: float | None) -> str:
-    return str(number) if number is not None else "未提供"
-
-
-def _format_interval(low: float | None, high: float | None) -> str:
-    if low is None and high is None:
-        return "未提供"
-    return f"[{_format_value(low)}, {_format_value(high)}] 元"
-
-
-def _format_arbitration_report(
-    report: ArbitrationResult,
-    candidate: ScreeningCandidate | None = None,
-) -> str:
-    """格式化单只标的的权威综合评估结论。"""
-    decision = report.decision
-    rating = decision.rating.value
-    lines = [
-        f"【{report.stock_code} 评估结论】",
-        f"评估评级: {rating}",
-        f"当前基准价格: {decision.current_price} 元",
-    ]
-    if rating == "HOLD":
-        pos_label = (
-            f"维持现有仓位 ({decision.recommended_position_pct}%)"
-            if decision.recommended_position_pct is not None
-            else "维持现有持仓"
-        )
-        lines.extend(
-            [
-                f"建议仓位: {pos_label}",
-                f"建议持仓周期: {decision.holding_horizon}",
-            ]
-        )
-    elif rating not in {"WATCH", "HIGH_RISK_AVOID"}:
-        lines.extend(
-            [
-                f"建议仓位: {decision.recommended_position_pct}%",
-                f"建议持仓周期: {decision.holding_horizon}",
-            ]
-        )
-    lines.extend(
-        [
-            f"多空倾向: {report.debate_record.memo.dominant_side}",
-            f"评估摘要: {decision.executive_summary}",
-        ]
-    )
-
-    if rating in {"BUY", "STRONG_BUY"}:
-        lines.extend(
-            [
-                f"建仓区间: {_format_interval(decision.entry_price_low, decision.entry_price_high)}",
-                (
-                    f"建仓参考价: {_format_value(decision.entry_reference_price)}"
-                    f"（{decision.entry_reference_basis or '未知'}）"
-                ),
-                (
-                    f"止损参考价: {_format_value(decision.stop_loss_price)}；"
-                    f"目标价: {_format_value(decision.target_profit_price)}"
-                ),
-                f"预期盈亏比: {_format_value(decision.risk_reward_ratio)}",
-            ]
-        )
-    elif rating == "REDUCE":
-        lines.extend(
-            [
-                f"减仓区间: {_format_interval(decision.exit_price_low, decision.exit_price_high)}",
-                (
-                    f"止损参考价: {_format_value(decision.stop_loss_price)}；"
-                    f"目标价: {_format_value(decision.target_profit_price)}"
-                ),
-            ]
-        )
-    elif rating == "HOLD":
-        lines.append(
-            f"止损参考价: {_format_value(decision.stop_loss_price)}；"
-            f"目标价: {_format_value(decision.target_profit_price)}"
-        )
-        if decision.review_conditions:
-            lines.append("重新评估条件: " + "；".join(decision.review_conditions))
-    elif decision.review_conditions:
-        lines.append("重新评估条件: " + "；".join(decision.review_conditions))
-
-    if report.execution_check is not None:
-        chk = report.execution_check
-        detail_parts = [f"执行约束校验: {chk.status}"]
-        if chk.account_version_at_check is not None:
-            detail_parts.append(f"账户版本 {chk.account_version_at_check}")
-        if chk.reasons:
-            detail_parts.append("; ".join(chk.reasons))
-        lines.append(" | ".join(detail_parts))
-
-    if candidate is not None:
-        metadata = candidate.matched_factors
-        fact = report.bundle.fundamental_fact
-        cand_pe = candidate.pe_ttm if candidate.pe_ttm is not None else "未获取"
-        fact_pe = fact.pe_ttm if fact is not None and fact.pe_ttm is not None else "未获取"
-        pe_src = fact.pe_ttm_source if fact is not None and fact.pe_ttm_source else "未知"
-        pe_dt = fact.pe_ttm_date if fact is not None and fact.pe_ttm_date else "未知"
-        lines.append(
-            f"估值口径: 初筛市盈率 {cand_pe}"
-            f"（{metadata.get('pe_basis') or '口径未知'}，"
-            f"来源 {metadata.get('source') or '未知'}，日期 {metadata.get('snapshot_trade_date') or '未知'}）；"
-            f"PE(TTM) {fact_pe}"
-            f"（来源 {pe_src}，日期 {pe_dt}）。"
-        )
-    return "\n".join(lines)
-
-
-def _format_failed_arbitration(
-    record: ToolCallRecord,
-    succeeded_reports: dict[str, ArbitrationResult],
-) -> str:
-    """格式化未成功的综合评估记录。"""
-    code = record.arguments.get("stock_code") or "未知标的"
-    try:
-        clean_code = normalize_stock_code(str(code))
-    except ValueError:
-        clean_code = str(code)
-    detail = (
-        "该标的另一次综合评估未形成有效评估结果，已完成的评估结果见上文。"
-        if clean_code in succeeded_reports
-        else f"未形成有效评估结论。原因: {record.output_summary or '研究失败'}"
-    )
-    return f"【{code} 综合评估失败】{detail}"
-
-
-def _format_analyst_bundle(bundle: AnalystReportsBundle) -> str:
-    """格式化四维分析师客观解读摘要。"""
-    lines = [f"【{bundle.stock_code} 分析师解读】"]
-    for label, report in (
-        ("技术面", bundle.technical_report),
-        ("基本面", bundle.fundamental_report),
-        ("资金情绪", bundle.sentiment_report),
-        ("消息舆情", bundle.news_report),
-    ):
-        if report is not None:
-            lines.append(f"{label}: {report.summary}")
-    return "\n".join(lines)
-
-
-def _format_account_positions(ap: AccountPositionsSnapshot) -> str:
-    """格式化绑定账户的可信资金与持仓估值快照。"""
-    lines = [
-        f"【可信投资组合账户事实: {ap.account_name}】",
-        f"账户模式: {ap.mode}，账本版本: {ap.account_version}，可用现金: {ap.cash} 元",
-    ]
-    if ap.total_equity is not None:
-        lines.append(f"账户总权益: {ap.total_equity} 元，持仓总市值: {ap.total_market_value or 0} 元")
-    else:
-        lines.append("账户总权益: 未知（部分持仓标的缺失行情或有效日期，无法完整估值）")
-
-    if ap.positions:
-        lines.append("持仓明细:")
-        for p in ap.positions:
-            items = [
-                f"- {p.stock_code}: 持仓 {p.quantity} 股，成本 {p.average_cost} 元",
-                f"现价 {p.current_price} 元" if p.current_price is not None else "现价 未知",
-                f"浮动盈亏 {p.unrealized_pnl_pct}%" if p.unrealized_pnl_pct is not None else "浮动盈亏 未知",
-                f"仓位占比 {p.position_pct}%" if p.position_pct is not None else "仓位占比 未知",
-                f"保守可卖 {p.sellable_shares} 股",
-                f"行情日期: {p.trade_date or '未知'}，来源: {p.quote_source or '未知'}",
-            ]
-            lines.append("，".join(items))
-    else:
-        lines.append("当前无存量持仓（零持仓）")
-    return "\n".join(lines)
-
-
 def _apply_account_final_checks(artifacts: DispatchArtifacts) -> None:
     """在生成终稿前补齐账户快照并对多标的增配执行合并现金校验。"""
     binding = get_current_account_binding()
@@ -356,6 +190,117 @@ def _record_tool_artifact(
         else:
             artifacts.failed_arbitrations.append(record)
     return None
+
+
+def _build_analyst_card_rows(bundle: AnalystReportsBundle) -> list[dict[str, Any]]:
+    dims = (
+        ("technical", "技术面分析", bundle.technical_report),
+        ("fundamental", "基本面分析", bundle.fundamental_report),
+        ("sentiment", "资金与情绪面", bundle.sentiment_report),
+        ("news", "消息面分析", bundle.news_report),
+    )
+    rows: list[dict[str, Any]] = []
+    for dim, label, report in dims:
+        if report is None:
+            continue
+        elapsed = (bundle.elapsed_times or {}).get(dim)
+        rows.append(
+            {
+                "dimension": dim,
+                "label": label,
+                "elapsed": elapsed,
+                "summary": str(getattr(report, "summary", "") or "")[:320],
+            }
+        )
+    return rows
+
+
+def _build_tool_done_card(
+    tc_name: str,
+    artifact_obj: Any,
+    fargs: dict[str, Any],
+) -> dict[str, Any] | None:
+    if tc_name == "web_search" and isinstance(artifact_obj, WebSearchResult):
+        return {
+            "type": "web_search_facts",
+            "query": artifact_obj.query,
+            "provider": artifact_obj.provider,
+            "start_date": artifact_obj.start_date,
+            "end_date": artifact_obj.end_date,
+            "facts": [f.model_dump(mode="json") for f in artifact_obj.facts],
+            "limitations": list(artifact_obj.limitations),
+        }
+    if tc_name == "run_python_analysis" and isinstance(artifact_obj, PythonAnalysisResult):
+        return {
+            "type": "python_analysis",
+            "title": artifact_obj.title,
+            "code": artifact_obj.code or str(fargs.get("code") or ""),
+            "status": artifact_obj.status,
+            "stdout": artifact_obj.stdout,
+            "structured_output": artifact_obj.structured_output,
+            "charts": [c.model_dump(mode="json") for c in artifact_obj.charts],
+            "staged_files": list(artifact_obj.staged_files),
+            "warnings": list(artifact_obj.warnings),
+        }
+    if tc_name == "arbitrate_stock" and isinstance(artifact_obj, ArbitrationResult):
+        dec = artifact_obj.decision
+        memo = artifact_obj.debate_record.memo
+        chk = artifact_obj.execution_check
+        return {
+            "type": "arbitration_summary",
+            "stock_code": artifact_obj.stock_code,
+            "rating": dec.rating.value,
+            "confidence_score": dec.confidence_score,
+            "current_price": dec.current_price,
+            "dominant_side": memo.dominant_side,
+            "debate_verdict": memo.debate_verdict,
+            "bullish_arguments": list(memo.bullish_arguments),
+            "bearish_arguments": list(memo.bearish_arguments),
+            "stage_elapsed": dict(artifact_obj.stage_elapsed),
+            "total_elapsed": artifact_obj.total_elapsed,
+            "executive_summary": dec.executive_summary,
+            "execution_check": (
+                {"status": chk.status.value, "reasons": list(chk.reasons)}
+                if chk is not None
+                else None
+            ),
+            "analysts": _build_analyst_card_rows(artifact_obj.bundle),
+        }
+    if tc_name == "run_analysts" and isinstance(artifact_obj, AnalystReportsBundle):
+        return {
+            "type": "analysts_summary",
+            "stock_code": artifact_obj.stock_code,
+            "elapsed_times": dict(artifact_obj.elapsed_times),
+            "total_elapsed": artifact_obj.total_elapsed,
+            "analysts": _build_analyst_card_rows(artifact_obj),
+        }
+    if tc_name == "filter_stocks" and isinstance(artifact_obj, ScreeningResult):
+        return {
+            "type": "screener_summary",
+            "candidate_count": len(artifact_obj.candidates),
+            "summary": artifact_obj.summary,
+            "candidates": [
+                {
+                    "stock_code": c.stock_code,
+                    "stock_name": c.stock_name,
+                    "current_price": c.current_price,
+                    "pct_change_1d": c.pct_change_1d,
+                    "pe_ttm": c.pe_ttm,
+                }
+                for c in artifact_obj.candidates[:10]
+            ],
+        }
+    return None
+
+
+def _build_tool_call_scope_middleware() -> Any:
+    @wrap_tool_call(state_schema=DispatcherAgentState)
+    async def _bind_tool_call_scope(request: Any, handler: Any) -> Any:
+        tc = getattr(request, "tool_call", None) or {}
+        with tool_call_scope(str(tc.get("id") or ""), str(tc.get("name") or "")):
+            return await handler(request)
+
+    return _bind_tool_call_scope
 
 
 def _context_window(
@@ -431,129 +376,9 @@ class DispatcherAgent:
             tools=self.tools,
             system_prompt=SYSTEM_PROMPT,
             state_schema=DispatcherAgentState,
-            middleware=middleware,
+            middleware=[*middleware, _build_tool_call_scope_middleware()],
             checkpointer=self.checkpointer,
         )
-
-    @staticmethod
-    def _with_data_dates(answer: str, artifacts: DispatchArtifacts) -> str:
-        """从结构化底稿提取去重日期信息置于回答顶部。"""
-        bundles = [*artifacts.analyst_bundles, *(r.bundle for r in artifacts.arbitration_reports)]
-        blocks = dict.fromkeys(
-            block for bundle in bundles if (block := format_bundle_data_dates(bundle))
-        )
-        return "\n\n".join([*blocks, answer]) if blocks else answer
-
-    @classmethod
-    def _finalize_answer(
-        cls,
-        answer: str,
-        artifacts: DispatchArtifacts,
-        max_steps: int | None = None,
-    ) -> str:
-        """将结构化工具产出渲染为权威终稿，覆盖模型自由发挥。"""
-        resolved_steps = settings.max_dispatch_steps if max_steps is None else max_steps
-        if (
-            not artifacts.arbitration_reports
-            and not artifacts.failed_arbitrations
-            and artifacts.screener_failure is None
-            and not artifacts.screening_summaries
-            and not artifacts.screening_candidates
-            and artifacts.account_positions is None
-        ):
-            final_text = answer
-            if artifacts.exhausted:
-                notice = (
-                    f"【调度超限】已达到最大工具调用步数限制（max_steps={resolved_steps}），执行已中止。"
-                )
-                if notice not in final_text:
-                    final_text = f"{notice}\n\n{final_text}" if final_text else notice
-            return cls._with_data_dates(final_text, artifacts)
-
-        reports = {r.stock_code: r for r in artifacts.arbitration_reports}
-        candidate_map = {c.stock_code: c for c in artifacts.screening_candidates}
-        candidate_order = {c.stock_code: idx for idx, c in enumerate(artifacts.screening_candidates)}
-
-        def _report_sort_key(report: ArbitrationResult) -> tuple[int, int]:
-            rating = report.decision.rating.value
-            group = 0 if rating in {"BUY", "STRONG_BUY"} else 1 if rating == "WATCH" else 2
-            return group, candidate_order.get(report.stock_code, len(candidate_order))
-
-        blocks: list[str] = []
-        if artifacts.account_positions is not None:
-            blocks.append(_format_account_positions(artifacts.account_positions))
-
-        if artifacts.screening_candidates:
-            blocks.append(
-                f"最终候选 {len(artifacts.screening_candidates)} 只，已完成 {len(reports)} 只。"
-            )
-            if reports and not any(
-                r.decision.rating.value in {"BUY", "STRONG_BUY"} for r in reports.values()
-            ):
-                blocks.append("已完成评估的候选中没有获得买入评级的标的。")
-
-        for report in sorted(reports.values(), key=_report_sort_key):
-            blocks.append(_format_arbitration_report(report, candidate_map.get(report.stock_code)))
-
-        for record in artifacts.failed_arbitrations:
-            blocks.append(_format_failed_arbitration(record, reports))
-
-        if not artifacts.screening_candidates or not reports:
-            blocks.extend(dict.fromkeys(artifacts.screening_summaries))
-
-        if artifacts.screening_candidates:
-            rendered_summaries = "".join(artifacts.screening_summaries)
-            missing_in_summary = not all(
-                c.stock_code in rendered_summaries for c in artifacts.screening_candidates
-            )
-            if missing_in_summary:
-                blocks.append(
-                    "【初筛候选】\n"
-                    + "\n".join(
-                        f"{c.stock_name}({c.stock_code}) 现价: {c.current_price} 元"
-                        for c in artifacts.screening_candidates
-                    )
-                )
-
-        if artifacts.screener_failure is not None:
-            blocks.append(artifacts.screener_failure.summary)
-
-        for bundle in artifacts.analyst_bundles:
-            blocks.append(_format_analyst_bundle(bundle))
-
-        fact_lines = [
-            f"- [{item.event_date}][{item.category}] {item.fact}（来源: {item.source}）"
-            for ws in artifacts.web_search_results
-            for item in ws.facts
-        ]
-        if fact_lines:
-            blocks.append("【联网补充事实】\n" + "\n".join(dict.fromkeys(fact_lines)))
-
-        if artifacts.analysis_results:
-            analysis_lines = []
-            for item in artifacts.analysis_results:
-                chart_desc = (
-                    "；图表: " + ", ".join(c.path for c in item.charts) if item.charts else ""
-                )
-                output_snippet = ""
-                if item.structured_output is not None:
-                    output_snippet = f"；结果: {item.structured_output}"
-                elif item.stdout.strip():
-                    output_snippet = f"；输出: {item.stdout.strip().splitlines()[0][:120]}"
-                analysis_lines.append(
-                    f"- [{item.status}] {item.title}{output_snippet}{chart_desc}"
-                )
-            blocks.append("【量化计算与图表】\n" + "\n".join(analysis_lines))
-
-        if artifacts.exhausted:
-            notice = (
-                f"【调度超限】已达到最大工具调用步数限制（max_steps={resolved_steps}），执行已中止。"
-            )
-            if not any(notice in block for block in blocks):
-                blocks.append(notice)
-
-        displayed = artifacts.model_copy(update={"arbitration_reports": list(reports.values())})
-        return cls._with_data_dates("\n\n".join(blocks), displayed)
 
     async def _repair_dangling_tool_calls(self, config: dict[str, Any]) -> list[Any]:
         """检查会话最新快照中是否存在因中断遗留的未闭合 tool_calls，并自动补全 ToolMessage。"""
@@ -674,27 +499,94 @@ class DispatcherAgent:
         screener_failed = False
         final_answer_text = ""
         agent_stream = None
+        loop = asyncio.get_running_loop()
+        progress_queue: asyncio.Queue[DispatchStreamEvent] = asyncio.Queue()
+
+        def _enqueue_progress(item: dict[str, Any]) -> None:
+            raw_data = item.get("data")
+            ev = DispatchStreamEvent(
+                event="tool_progress",
+                stage=str(item.get("stage") or "子阶段执行"),
+                message=str(item.get("message") or ""),
+                data=dict(raw_data) if isinstance(raw_data, dict) else None,
+            )
+            loop.call_soon_threadsafe(progress_queue.put_nowait, ev)
+
+        stream_end = object()
+        chunk_task: asyncio.Task[Any] | None = None
+        queue_task: asyncio.Task[DispatchStreamEvent] | None = None
 
         try:
-            with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
-                agent_stream = self.agent.astream(
-                    {"messages": messages},
-                    stream_mode=["updates", "values"],
-                    config=run_config,
-                )
+            with (
+                execution_context_scope(active_ctx),
+                fact_reuse_scope(active_fact_store),
+                progress_emitter_scope(_enqueue_progress),
+            ):
+                stream_kwargs: dict[str, Any] = {
+                    "stream_mode": ["updates", "values"],
+                    "config": run_config,
+                }
+                if self.checkpointer is not None:
+                    stream_kwargs["durability"] = "sync"
+                agent_stream = self.agent.astream({"messages": messages}, **stream_kwargs)
                 aiter_chunks = aiter(agent_stream)
-            while True:
-                with execution_context_scope(active_ctx), fact_reuse_scope(active_fact_store):
-                    try:
-                        mode, chunk = await anext(aiter_chunks)
-                    except StopAsyncIteration:
-                        break
 
+            async def _next_chunk() -> Any:
+                with (
+                    execution_context_scope(active_ctx),
+                    fact_reuse_scope(active_fact_store),
+                    progress_emitter_scope(_enqueue_progress),
+                ):
+                    try:
+                        return await anext(aiter_chunks)
+                    except StopAsyncIteration:
+                        return stream_end
+
+            chunk_task = asyncio.create_task(_next_chunk())
+            while True:
+                if queue_task is None:
+                    queue_task = asyncio.create_task(progress_queue.get())
+
+                done, _ = await asyncio.wait(
+                    {chunk_task, queue_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if queue_task in done:
+                    progress_ev = queue_task.result()
+                    queue_task = None
+                    yield progress_ev
+                    while not progress_queue.empty():
+                        yield progress_queue.get_nowait()
+
+                if chunk_task not in done:
+                    continue
+
+                item = chunk_task.result()
+                chunk_task = None
+
+                # 处理节点更新（含 tool_done）前先排空已入队的子进度
+                if queue_task is not None:
+                    queue_task.cancel()
+                    try:
+                        await queue_task
+                    except asyncio.CancelledError:
+                        pass
+                    queue_task = None
+                while not progress_queue.empty():
+                    yield progress_queue.get_nowait()
+
+                if item is stream_end:
+                    break
+
+                mode, chunk = item
                 if mode == "values":
                     if isinstance(chunk, Mapping):
                         latest_values_state = dict(chunk)
+                    chunk_task = asyncio.create_task(_next_chunk())
                     continue
                 if not isinstance(chunk, Mapping):
+                    chunk_task = asyncio.create_task(_next_chunk())
                     continue
 
                 for node, update in chunk.items():
@@ -763,6 +655,7 @@ class DispatcherAgent:
                             tc_args = tc.get("args") or {}
                             tool_call_meta[tc_id] = (time.perf_counter(), tc_name, tc_args)
                             tool_start_data: dict[str, Any] = {
+                                "tool_call_id": tc_id,
                                 "tool_name": tc_name,
                                 "arguments": tc_args,
                             }
@@ -812,35 +705,14 @@ class DispatcherAgent:
                                 screener_failed = True
 
                             tool_done_data: dict[str, Any] = {
+                                "tool_call_id": tc_id,
                                 "tool_name": tc_name,
+                                "elapsed": elapsed,
                                 "summary": text_summary,
                             }
-                            if tc_name == "web_search" and isinstance(artifact_obj, WebSearchResult):
-                                tool_done_data["card"] = {
-                                    "type": "web_search_facts",
-                                    "query": artifact_obj.query,
-                                    "provider": artifact_obj.provider,
-                                    "start_date": artifact_obj.start_date,
-                                    "end_date": artifact_obj.end_date,
-                                    "facts": [f.model_dump(mode="json") for f in artifact_obj.facts],
-                                    "limitations": list(artifact_obj.limitations),
-                                }
-                            elif tc_name == "run_python_analysis" and isinstance(
-                                artifact_obj, PythonAnalysisResult
-                            ):
-                                tool_done_data["card"] = {
-                                    "type": "python_analysis",
-                                    "title": artifact_obj.title,
-                                    "code": artifact_obj.code or str(fargs.get("code") or ""),
-                                    "status": artifact_obj.status,
-                                    "stdout": artifact_obj.stdout,
-                                    "structured_output": artifact_obj.structured_output,
-                                    "charts": [
-                                        c.model_dump(mode="json") for c in artifact_obj.charts
-                                    ],
-                                    "staged_files": list(artifact_obj.staged_files),
-                                    "warnings": list(artifact_obj.warnings),
-                                }
+                            card = _build_tool_done_card(tc_name, artifact_obj, fargs)
+                            if card is not None:
+                                tool_done_data["card"] = card
 
                             yield DispatchStreamEvent(
                                 event="tool_done",
@@ -851,19 +723,29 @@ class DispatcherAgent:
 
                 if artifacts.exhausted or screener_failed:
                     break
+                chunk_task = asyncio.create_task(_next_chunk())
 
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except GraphRecursionError:
             artifacts.exhausted = True
         finally:
+            for pending_task in (queue_task, chunk_task):
+                if pending_task is not None and not pending_task.done():
+                    pending_task.cancel()
+                    try:
+                        await pending_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:
+                        logger.debug("清理后台流式等待任务异常: %s", exc)
             if agent_stream is not None and hasattr(agent_stream, "aclose"):
                 with execution_context_scope(active_ctx):
                     await agent_stream.aclose()
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)
-        answer = self._finalize_answer(cleaned_text, artifacts, max_steps=resolved_steps)
+        answer = render_final_answer(cleaned_text, artifacts, max_steps=resolved_steps)
 
         if self.checkpointer is not None:
             state = await self.agent.aget_state(run_config)

@@ -948,3 +948,107 @@ async def test_dispatcher_same_count_tool_change_and_overflow_retry_budget():
     with execution_context_scope(ctx_no_retry), pytest.raises(BudgetExhaustedError, match="重试次数达到上限"):
         await disp_no_retry.chat_async("触发溢出")
     assert sum_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_streams_tool_progress_events_live():
+    from fin_arbiter.core.execution import emit_tool_progress
+
+    progress_seen_before_done: list[str] = []
+
+    async def _slow_arbitrate(stock_code: str) -> tuple[str, None]:
+        emit_tool_progress(
+            sub_stage="analysts_start",
+            stage="四维分析",
+            message=f"正在分析 {stock_code}",
+            data={"stock_code": stock_code},
+        )
+        await asyncio.sleep(0.02)
+        await asyncio.to_thread(
+            emit_tool_progress,
+            sub_stage="analyst_done",
+            stage="四维分析",
+            message="技术面分析完成",
+            data={"dimension": "technical", "elapsed": 0.1},
+        )
+        return f"{stock_code} 评估完成", None
+
+    tools = [
+        StructuredTool.from_function(
+            coroutine=_slow_arbitrate,
+            name="arbitrate_stock",
+            description="模拟评估工具",
+            response_format="content_and_artifact",
+        )
+    ]
+    model = BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="开始评估",
+                    tool_calls=[
+                        {"id": "tc_live_1", "name": "arbitrate_stock", "args": {"stock_code": "600519"}}
+                    ],
+                ),
+                AIMessage(content="最终结论"),
+            ]
+        )
+    )
+    agent = DispatcherAgent(model=model, tools=tools)
+
+    events = []
+    async for ev in agent.stream_chat("评估 600519"):
+        events.append(ev)
+        if ev.event == "tool_progress":
+            progress_seen_before_done.append(str((ev.data or {}).get("sub_stage")))
+
+    names = [ev.event for ev in events]
+    assert "tool_progress" in names
+    assert progress_seen_before_done == ["analysts_start", "analyst_done"]
+    idx_start = names.index("tool_start")
+    idx_done = names.index("tool_done")
+    progress_indices = [i for i, n in enumerate(names) if n == "tool_progress"]
+    assert all(idx_start < idx < idx_done for idx in progress_indices)
+
+    for idx in progress_indices:
+        payload = events[idx].data or {}
+        assert payload.get("parent_tool_call_id") == "tc_live_1"
+        assert payload.get("tool_name") == "arbitrate_stock"
+
+    done_payload = events[idx_done].data or {}
+    assert done_payload.get("tool_call_id") == "tc_live_1"
+    assert isinstance(done_payload.get("elapsed"), float)
+
+
+def test_web_search_nested_progress_emission():
+    from fin_arbiter.core.execution import progress_emitter_scope, tool_call_scope
+    from fin_arbiter.research.data.web_search import RawSearchHit, run_web_fact_search
+
+    class _FakeProvider:
+        provider_name = "fake"
+
+        def search(self, query: str, *, start_date=None, end_date=None, max_results: int = 8):
+            return [
+                RawSearchHit(
+                    title="订单落地公告",
+                    url="https://example.com/1",
+                    snippet="某公司签订大额算力设备供货合同。",
+                    published_date="2026-12-15",
+                    source="证券时报",
+                )
+            ]
+
+    emitted: list[dict] = []
+    with progress_emitter_scope(emitted.append):
+        with tool_call_scope("tc_arb", "arbitrate_stock"):
+            run_web_fact_search("算力订单", provider=_FakeProvider())
+        with tool_call_scope("tc_ws", "web_search"):
+            run_web_fact_search("独立搜索", provider=_FakeProvider())
+
+    assert len(emitted) == 1
+    data = emitted[0]["data"]
+    assert data["parent_tool_call_id"] == "tc_arb"
+    assert data["sub_stage"] == "web_search_done"
+    assert data["card"]["type"] == "web_search_facts"
+    assert data["card"]["query"] == "算力订单"
+    assert len(data["card"]["facts"]) == 1

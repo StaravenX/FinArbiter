@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.context_assembler import ContextSlot, assemble_context
+from fin_arbiter.core.execution import emit_tool_progress
 from fin_arbiter.core.llm import (
     chat_completion,
     generate_structured_output,
@@ -487,6 +488,12 @@ class DebateArena:
             bull_statement=round1_bull,
             bear_statement=round1_bear,
         )
+        emit_tool_progress(
+            sub_stage="debate_round",
+            stage="多空分析",
+            message="第 1 轮多空立论与质询完成",
+            data={"stock_code": stock_code, "round": 1},
+        )
 
         # 第二轮分析：多头答辩与空头施压
         round2_bull = self.bull_researcher.rebut_and_defend(
@@ -512,6 +519,12 @@ class DebateArena:
             round_num=2,
             bull_statement=round2_bull,
             bear_statement=round2_bear,
+        )
+        emit_tool_progress(
+            sub_stage="debate_round",
+            stage="多空分析",
+            message="第 2 轮多空答辩完成，正在提炼多空备忘录...",
+            data={"stock_code": stock_code, "round": 2},
         )
 
         # 提炼结构化多空博弈备忘录

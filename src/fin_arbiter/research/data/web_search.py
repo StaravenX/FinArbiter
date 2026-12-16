@@ -14,7 +14,12 @@ import requests
 from pydantic import BaseModel, Field
 
 from fin_arbiter.core.config import settings
-from fin_arbiter.core.execution import ExecutionControlSignal, check_execution_active
+from fin_arbiter.core.execution import (
+    ExecutionControlSignal,
+    check_execution_active,
+    emit_tool_progress,
+    get_current_tool_call,
+)
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _WEB_SEARCH_TIMEOUT = 15.0
@@ -542,7 +547,7 @@ def run_web_fact_search(
         if facts
         else "未检索到符合时间条件的联网资讯。"
     )
-    return WebSearchResult(
+    result = WebSearchResult(
         query=clean_query,
         provider=active_provider.provider_name,
         start_date=start_date.isoformat() if start_date else None,
@@ -553,3 +558,22 @@ def run_web_fact_search(
         summary=summary,
         limitations=[],
     )
+    scope = get_current_tool_call()
+    if scope is not None and scope.tool_name != "web_search":
+        emit_tool_progress(
+            sub_stage="web_search_done",
+            stage="联网检索",
+            message=f"联网检索「{result.query}」命中 {len(result.facts)} 条事实",
+            data={
+                "card": {
+                    "type": "web_search_facts",
+                    "query": result.query,
+                    "provider": result.provider,
+                    "start_date": result.start_date,
+                    "end_date": result.end_date,
+                    "facts": [f.model_dump(mode="json") for f in result.facts],
+                    "limitations": list(result.limitations),
+                }
+            },
+        )
+    return result

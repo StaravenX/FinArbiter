@@ -19,7 +19,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from fin_arbiter.core.config import settings
-from fin_arbiter.core.execution import check_execution_active, execution_stage_scope
+from fin_arbiter.core.execution import (
+    check_execution_active,
+    emit_tool_progress,
+    execution_stage_scope,
+)
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
 from fin_arbiter.memory.service import fetch_memory_evidence_for_judge
 from fin_arbiter.records.advice import check_execution_constraints
@@ -155,14 +159,32 @@ class FinArbiter:
         async def _node_analysts(state: _ArbitrationGraphState) -> dict[str, Any]:
             check_execution_active()
             t0 = time.perf_counter()
+            stock_code = state["stock_code"]
+            emit_tool_progress(
+                sub_stage="analysts_start",
+                stage="四维分析",
+                message=f"正在并发获取 {stock_code} 四维分析数据...",
+                data={"stock_code": stock_code},
+            )
             tech_kwargs = {"generate_chart": True} if state.get("include_chart") else None
             with execution_stage_scope("analysts"):
                 bundle: AnalystReportsBundle = await self.analyst_team.run_async(
-                    stock_code=state["stock_code"],
+                    stock_code=stock_code,
                     technical_kwargs=tech_kwargs,
                 )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
-            stage_elapsed["analysts"] = round(time.perf_counter() - t0, 2)
+            analysts_sec = round(time.perf_counter() - t0, 2)
+            stage_elapsed["analysts"] = analysts_sec
+            emit_tool_progress(
+                sub_stage="analysts_done",
+                stage="四维分析完成",
+                message=f"四维分析汇总完成 ({analysts_sec:.1f}s)",
+                data={
+                    "stock_code": stock_code,
+                    "elapsed": analysts_sec,
+                    "elapsed_times": dict(bundle.elapsed_times),
+                },
+            )
             holding_ctx = state["holding_context"].model_copy(deep=True)
             if bundle.technical_fact is not None:
                 self._refresh_hypothetical_pnl(holding_ctx, bundle.technical_fact.current_price)
@@ -175,13 +197,20 @@ class FinArbiter:
         async def _node_debate(state: _ArbitrationGraphState) -> dict[str, Any]:
             check_execution_active()
             t1 = time.perf_counter()
+            stock_code = state["stock_code"]
+            emit_tool_progress(
+                sub_stage="debate_start",
+                stage="多空分析",
+                message="正在检索历史案例并启动多空分析...",
+                data={"stock_code": stock_code},
+            )
             loop = asyncio.get_running_loop()
             industry, query_text = self._build_memory_query_context(state["bundle"])
             mem_ev = await loop.run_in_executor(
                 None,
                 copy_context().run,
                 lambda: fetch_memory_evidence_for_judge(
-                    state["stock_code"],
+                    stock_code,
                     industry=industry,
                     query_text=query_text,
                 ),
@@ -200,14 +229,26 @@ class FinArbiter:
                     None,
                     debate_ctx.run,
                     lambda: self.debate_arena.conduct_debate(
-                        stock_code=state["stock_code"],
+                        stock_code=stock_code,
                         bundle=state["bundle"],
                         holding_context=state["holding_context"],
                         **extra_kwargs,
                     ),
                 )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
-            stage_elapsed["debate"] = round(time.perf_counter() - t1, 2)
+            debate_sec = round(time.perf_counter() - t1, 2)
+            stage_elapsed["debate"] = debate_sec
+            emit_tool_progress(
+                sub_stage="debate_done",
+                stage="多空分析完成",
+                message=f"多空分析完成（{debate_record.memo.dominant_side} · {debate_sec:.1f}s）",
+                data={
+                    "stock_code": stock_code,
+                    "elapsed": debate_sec,
+                    "dominant_side": debate_record.memo.dominant_side,
+                    "debate_verdict": debate_record.memo.debate_verdict,
+                },
+            )
             return {
                 "debate_record": debate_record,
                 "playbook_text": mem_ev.playbook_text,
@@ -219,6 +260,13 @@ class FinArbiter:
         async def _node_judgement(state: _ArbitrationGraphState) -> dict[str, Any]:
             check_execution_active()
             t2 = time.perf_counter()
+            stock_code = state["stock_code"]
+            emit_tool_progress(
+                sub_stage="judgement_start",
+                stage="风险评估",
+                message="正在综合四维底稿与多空结论，测算评级与关键价位...",
+                data={"stock_code": stock_code},
+            )
             loop = asyncio.get_running_loop()
             if "memory_provenance" in state:
                 playbook_text = state.get("playbook_text")
@@ -230,7 +278,7 @@ class FinArbiter:
                     None,
                     copy_context().run,
                     lambda: fetch_memory_evidence_for_judge(
-                        state["stock_code"],
+                        stock_code,
                         industry=industry,
                         query_text=query_text,
                     ),
@@ -250,7 +298,7 @@ class FinArbiter:
                     None,
                     judge_ctx.run,
                     lambda: self.judge.judge(
-                        stock_code=state["stock_code"],
+                        stock_code=stock_code,
                         bundle=state["bundle"],
                         debate_record=state["debate_record"],
                         holding_context=state["holding_context"],
@@ -260,7 +308,19 @@ class FinArbiter:
                     ),
                 )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
-            stage_elapsed["judgement"] = round(time.perf_counter() - t2, 2)
+            judge_sec = round(time.perf_counter() - t2, 2)
+            stage_elapsed["judgement"] = judge_sec
+            emit_tool_progress(
+                sub_stage="judgement_done",
+                stage="风险评估完成",
+                message=f"风险评估完成：{decision.rating.value} · 置信度 {decision.confidence_score} ({judge_sec:.1f}s)",
+                data={
+                    "stock_code": stock_code,
+                    "elapsed": judge_sec,
+                    "rating": decision.rating.value,
+                    "confidence_score": decision.confidence_score,
+                },
+            )
             return {
                 "playbook_text": playbook_text,
                 "rag_evidence_text": rag_text,
@@ -276,6 +336,16 @@ class FinArbiter:
                 state["decision"],
                 state["holding_context"],
                 binding,
+            )
+            emit_tool_progress(
+                sub_stage="execution_check_done",
+                stage="执行约束校验",
+                message=f"执行约束校验：{exec_check.status.value}",
+                data={
+                    "stock_code": state["stock_code"],
+                    "status": exec_check.status.value,
+                    "reasons": list(exec_check.reasons),
+                },
             )
             return {
                 "execution_check": exec_check,

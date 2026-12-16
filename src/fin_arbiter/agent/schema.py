@@ -153,7 +153,7 @@ class DispatchStreamEvent(BaseModel):
     """研究服务流式事件帧。"""
 
     event: str = Field(
-        description="事件类型: think | tool_start | tool_done | complete | error"
+        description="事件类型: think | tool_start | tool_progress | tool_done | complete | error"
     )
     stage: str = Field(default="研究服务", description="当前阶段说明")
     message: str = Field(default="", description="用户可见状态描述")

@@ -7,13 +7,13 @@ import asyncio
 import contextvars
 import time
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
-from fin_arbiter.core.execution import get_current_execution_context
+from fin_arbiter.core.execution import emit_tool_progress, get_current_execution_context
 from fin_arbiter.research.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.research.analysts.news import NewsAnalystAgent
 from fin_arbiter.research.analysts.schema import (
@@ -24,6 +24,13 @@ from fin_arbiter.research.analysts.schema import (
 from fin_arbiter.research.analysts.sentiment import SentimentAnalystAgent
 from fin_arbiter.research.analysts.technical import TechnicalAnalystAgent
 from fin_arbiter.research.fact_store import get_current_fact_store
+
+_DIM_LABELS: dict[AnalystDimension, str] = {
+    "technical": "技术面分析",
+    "fundamental": "基本面分析",
+    "sentiment": "资金与情绪面",
+    "news": "消息面分析",
+}
 
 
 class AnalystTeam:
@@ -111,27 +118,55 @@ class AnalystTeam:
                     bundle_kwargs[f"{dim}_fact"] = fact
                     bundle_kwargs[f"{dim}_report"] = report
                     elapsed_times[dim] = 0.0
+                    label = _DIM_LABELS.get(dim, str(dim))
+                    emit_tool_progress(
+                        sub_stage="analyst_cached",
+                        stage="四维分析",
+                        message=f"{label}（命中会话缓存）",
+                        data={
+                            "stock_code": stock_code,
+                            "dimension": dim,
+                            "label": label,
+                            "elapsed": 0.0,
+                            "cached": True,
+                            "summary": str(getattr(report, "summary", "") or "")[:240],
+                        },
+                    )
                     continue
                 cacheable_missing.append(dim)
             missing_dims.append(dim)
 
         if missing_dims:
             with ThreadPoolExecutor(max_workers=len(missing_dims)) as executor:
-                futures = {
-                    dim: executor.submit(
+                future_to_dim = {
+                    executor.submit(
                         contextvars.copy_context().run,
                         self._run_agent,
                         dim_specs[dim][0],
                         stock_code,
                         dim_specs[dim][1],
-                    )
+                    ): dim
                     for dim in missing_dims
                 }
-                for dim, future in futures.items():
+                for future in as_completed(future_to_dim):
+                    dim = future_to_dim[future]
                     fact, report, elapsed = future.result()
                     bundle_kwargs[f"{dim}_fact"] = fact
                     bundle_kwargs[f"{dim}_report"] = report
                     elapsed_times[dim] = elapsed
+                    label = _DIM_LABELS.get(dim, str(dim))
+                    emit_tool_progress(
+                        sub_stage="analyst_done",
+                        stage="四维分析",
+                        message=f"{label}完成 ({elapsed:.1f}s)",
+                        data={
+                            "stock_code": stock_code,
+                            "dimension": dim,
+                            "label": label,
+                            "elapsed": elapsed,
+                            "summary": str(getattr(report, "summary", "") or "")[:240],
+                        },
+                    )
 
         bundle = AnalystReportsBundle(
             stock_code=stock_code,
