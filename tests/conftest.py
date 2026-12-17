@@ -12,6 +12,7 @@ from fin_arbiter.api.app import create_app
 from fin_arbiter.api.routes.portfolio import get_portfolio_db
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.database import Base
+from fin_arbiter.core.observability import reset_langfuse_client
 
 # 测试默认环境变量配置
 os.environ.setdefault("OPENAI_API_KEY", "mock-test-key")
@@ -20,9 +21,17 @@ os.environ.setdefault("DEEP_MODEL_NAME", "mock-deep-model")
 
 
 @pytest.fixture(autouse=True)
-def _isolate_default_database_url(monkeypatch: pytest.MonkeyPatch):
-    """默认隔离开发者本地 .env 数据库配置，避免非数据库用例在 TestClient 启动时误连库。"""
+def _isolate_default_external_configs(monkeypatch: pytest.MonkeyPatch):
+    """默认隔离开发者本地 .env 的数据库与 Langfuse 配置，避免单测误连外部服务。"""
+    reset_langfuse_client()
     monkeypatch.setattr(settings, "database_url", None)
+    monkeypatch.setattr(settings, "langfuse_public_key", "")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "")
+    monkeypatch.setattr(settings, "langfuse_host", "")
+    try:
+        yield
+    finally:
+        reset_langfuse_client()
 
 
 @pytest.fixture

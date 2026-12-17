@@ -94,5 +94,13 @@ class Settings:
     # 主控调度步数上限配置
     max_dispatch_steps: int = max(1, _env_int("MAX_DISPATCH_STEPS", 8))
 
+    # Langfuse 可选 LLM 链路可观测性配置（留空时不启用）
+    langfuse_public_key: str = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
+    langfuse_secret_key: str = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
+    langfuse_host: str = (
+        os.getenv("LANGFUSE_HOST", "").strip()
+        or os.getenv("LANGFUSE_BASE_URL", "").strip()
+    )
+
 
 settings = Settings()

@@ -47,6 +47,7 @@ from fin_arbiter.core.execution import (
     get_current_execution_context,
 )
 from fin_arbiter.core.llm import _validate_structured_result, get_chat_model
+from fin_arbiter.core.observability import build_langchain_config
 from fin_arbiter.core.token_budget import (
     ContextBudget,
     estimate_messages_tokens,
@@ -330,15 +331,20 @@ async def _invoke_structured_summary(
     with execution_stage_scope("dispatcher_compaction"):
         if ctx is not None:
             ctx.reserve_model_call(retrying=False)
+        config = build_langchain_config(stage="dispatcher_compaction")
         try:
             structured_llm = mdl.with_structured_output(
                 StructuredCompactionOutput,
                 method="function_calling",
                 include_raw=True,
             )
-            raw_res = await structured_llm.ainvoke(messages)
+            raw_res = (
+                await structured_llm.ainvoke(messages, config=config)
+                if config
+                else await structured_llm.ainvoke(messages)
+            )
         except (NotImplementedError, AttributeError):
-            raw_res = await mdl.ainvoke(messages)
+            raw_res = await mdl.ainvoke(messages, config=config) if config else await mdl.ainvoke(messages)
 
     raw_msg = raw_res.get("raw") if isinstance(raw_res, Mapping) else raw_res
     if ctx is not None:

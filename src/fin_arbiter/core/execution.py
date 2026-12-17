@@ -64,8 +64,11 @@ class ExecutionContext:
         is_cancelled_callback: Callable[[], bool] | None = None,
         on_budget_consume: Callable[[int, int], None] | None = None,
         enforce_budget: bool = True,
+        session_id: str | None = None,
+        callbacks: Sequence[Any] | None = None,
     ) -> None:
         self.task_id = task_id
+        self.session_id = session_id
         if deadline is not None:
             deadline = (
                 deadline.replace(tzinfo=UTC)
@@ -81,6 +84,13 @@ class ExecutionContext:
         self._lock = threading.Lock()
         self._cancelled = False
         self._token_ledger = TokenUsageLedger()
+        if callbacks is not None:
+            self.callbacks: tuple[Any, ...] = tuple(cb for cb in callbacks if cb is not None)
+        else:
+            from fin_arbiter.core.observability import create_langfuse_callback
+
+            cb = create_langfuse_callback()
+            self.callbacks = (cb,) if cb is not None else ()
 
     def mark_cancelled(self) -> None:
         """在内存中标记取消意图。"""

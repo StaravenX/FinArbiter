@@ -45,6 +45,7 @@ from fin_arbiter.core.execution import (
     tool_call_scope,
 )
 from fin_arbiter.core.llm import get_chat_model
+from fin_arbiter.core.observability import build_langchain_config, flush_langfuse_async
 from fin_arbiter.core.token_budget import (
     ContextBudget,
     ContextWindowSnapshot,
@@ -458,6 +459,7 @@ class DispatcherAgent:
         existing_ctx = get_current_execution_context()
         active_ctx = existing_ctx or ExecutionContext(
             task_id=f"dispatch-{uuid.uuid4().hex[:8]}",
+            session_id=thread_id,
             enforce_budget=False,
         )
         active_ctx.check_active()
@@ -522,6 +524,7 @@ class DispatcherAgent:
                 fact_reuse_scope(active_fact_store),
                 progress_emitter_scope(_enqueue_progress),
             ):
+                run_config = build_langchain_config(run_config, stage="dispatcher")
                 stream_kwargs: dict[str, Any] = {
                     "stream_mode": ["updates", "values"],
                     "config": run_config,
@@ -742,6 +745,8 @@ class DispatcherAgent:
             if agent_stream is not None and hasattr(agent_stream, "aclose"):
                 with execution_context_scope(active_ctx):
                     await agent_stream.aclose()
+            if existing_ctx is None:
+                flush_langfuse_async()
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)

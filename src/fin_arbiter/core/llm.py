@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
+from fin_arbiter.core.observability import build_langchain_config
 
 DEFAULT_LLM_TIMEOUT = 300.0
 
@@ -210,13 +211,18 @@ def generate_structured_output[T: BaseModel](
 
     last_error: Exception | None = None
     ctx = get_current_execution_context()
+    config = build_langchain_config()
     for attempt in range(2):
         raw_args: dict[str, Any] | None = None
         try:
             if ctx is not None:
                 ctx.remaining_timeout()
                 ctx.reserve_model_call(retrying=(attempt > 0))
-            result = structured_llm.invoke(messages)
+            result = (
+                structured_llm.invoke(messages, config=config)
+                if config
+                else structured_llm.invoke(messages)
+            )
             raw_msg = result.get("raw") if isinstance(result, dict) else result
             if ctx is not None:
                 ctx.record_model_usage(
@@ -297,10 +303,11 @@ def chat_completion(
         HumanMessage(content=user_prompt),
     ]
     ctx = get_current_execution_context()
+    config = build_langchain_config()
     if ctx is not None:
         ctx.remaining_timeout()
         ctx.reserve_model_call(retrying=False)
-    response = llm.invoke(messages)
+    response = llm.invoke(messages, config=config) if config else llm.invoke(messages)
     if ctx is not None:
         ctx.record_model_usage(messages=messages, raw_response=response, retrying=False)
     content = _extract_message_text(response)
@@ -308,7 +315,7 @@ def chat_completion(
         if ctx is not None:
             ctx.remaining_timeout()
             ctx.reserve_model_call(retrying=True)
-        response = llm.invoke(messages)
+        response = llm.invoke(messages, config=config) if config else llm.invoke(messages)
         if ctx is not None:
             ctx.record_model_usage(messages=messages, raw_response=response, retrying=True)
         content = _extract_message_text(response)

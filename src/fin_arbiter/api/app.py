@@ -17,6 +17,7 @@ from fin_arbiter.api.routes.portfolio import router as portfolio_router
 from fin_arbiter.api.routes.screener import router as screener_router
 from fin_arbiter.api.routes.tasks import router as tasks_router
 from fin_arbiter.core.database import dispose_engine
+from fin_arbiter.core.observability import shutdown_langfuse
 from fin_arbiter.runtime.manager import get_task_manager
 
 
@@ -29,6 +30,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         yield
     finally:
         await manager.shutdown()
+        shutdown_langfuse()
         dispose_engine()
 
 

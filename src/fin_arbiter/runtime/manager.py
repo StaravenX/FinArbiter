@@ -27,6 +27,7 @@ from fin_arbiter.core.execution import (
     TaskCancelledError,
     execution_context_scope,
 )
+from fin_arbiter.core.observability import flush_langfuse_async
 from fin_arbiter.memory.service import (
     MemoryContext,
     ensure_observations_for_decisions,
@@ -116,6 +117,7 @@ async def run_task_pipeline(
         ),
         is_cancelled_callback=_is_cancelled,
         on_budget_consume=_on_budget_consume,
+        session_id=thread_id,
     )
     if context_ref is not None:
         context_ref["ctx"] = exec_ctx
@@ -299,6 +301,7 @@ async def run_task_pipeline(
                     await events_iter.aclose()
             except Exception as exc:
                 logger.warning("关闭事件生成器资源异常: task_id=%s, err=%s", task_id, exc)
+        flush_langfuse_async()
 
 
 class TaskManager:

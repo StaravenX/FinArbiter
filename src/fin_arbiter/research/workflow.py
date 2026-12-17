@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from contextvars import copy_context
 from typing import Any, TypedDict
 
@@ -20,9 +22,17 @@ from langgraph.graph import END, START, StateGraph
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import (
+    ExecutionContext,
     check_execution_active,
     emit_tool_progress,
+    execution_context_scope,
     execution_stage_scope,
+    get_current_execution_context,
+)
+from fin_arbiter.core.observability import (
+    build_langchain_config,
+    flush_langfuse_async,
+    is_langfuse_enabled,
 )
 from fin_arbiter.core.schema import ArbitrateStreamEvent, StockHoldingContext
 from fin_arbiter.memory.service import fetch_memory_evidence_for_judge
@@ -388,8 +398,37 @@ class FinArbiter:
                 "start_all": time.perf_counter(),
                 "stage_elapsed": {},
             }
-        config = {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
+        config = build_langchain_config(
+            {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}},
+            stock_code=stock_code,
+            stage="arbitration",
+        )
         return graph_input, config
+
+    @staticmethod
+    @contextmanager
+    def _trace_scope(thread_id: str | None) -> Iterator[None]:
+        """在独立调用且启用 Langfuse 时挂载临时执行上下文并在结束时异步刷新追踪。"""
+        temp_ctx = (
+            ExecutionContext(
+                task_id=f"arbitrate-{uuid.uuid4().hex[:8]}",
+                session_id=thread_id,
+                enforce_budget=False,
+            )
+            if get_current_execution_context() is None and is_langfuse_enabled()
+            else None
+        )
+        scope = (
+            execution_context_scope(temp_ctx)
+            if temp_ctx is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with scope:
+                yield
+        finally:
+            if temp_ctx is not None:
+                flush_langfuse_async()
 
     async def arbitrate_async(
         self,
@@ -402,15 +441,16 @@ class FinArbiter:
         resume: bool = False,
     ) -> ArbitrationResult:
         """执行异步综合评估流水线。"""
-        graph_input, config = self._build_graph_invocation(
-            stock_code=stock_code,
-            holding_context=holding_context,
-            include_chart=include_chart,
-            supplementary_facts=supplementary_facts,
-            thread_id=thread_id,
-            resume=resume,
-        )
-        final_state = await self._arbitration_graph.ainvoke(graph_input, config=config)
+        with self._trace_scope(thread_id):
+            graph_input, config = self._build_graph_invocation(
+                stock_code=stock_code,
+                holding_context=holding_context,
+                include_chart=include_chart,
+                supplementary_facts=supplementary_facts,
+                thread_id=thread_id,
+                resume=resume,
+            )
+            final_state = await self._arbitration_graph.ainvoke(graph_input, config=config)
         return ArbitrationResult(
             stock_code=stock_code,
             bundle=final_state["bundle"],
@@ -434,99 +474,100 @@ class FinArbiter:
         resume: bool = False,
     ) -> AsyncGenerator[ArbitrateStreamEvent]:
         """执行流式综合评估推演生成器，按阶段发射事件帧。"""
-        graph_input, config = self._build_graph_invocation(
-            stock_code=stock_code,
-            holding_context=holding_context,
-            include_chart=include_chart,
-            supplementary_facts=supplementary_facts,
-            thread_id=thread_id,
-            resume=resume,
-        )
+        with self._trace_scope(thread_id):
+            graph_input, config = self._build_graph_invocation(
+                stock_code=stock_code,
+                holding_context=holding_context,
+                include_chart=include_chart,
+                supplementary_facts=supplementary_facts,
+                thread_id=thread_id,
+                resume=resume,
+            )
 
-        yield ArbitrateStreamEvent(
-            event="stage_start",
-            stage="四维分析",
-            message=f"正在分析 {stock_code} 的基本面、技术面、资金面和消息面...",
-        )
+            yield ArbitrateStreamEvent(
+                event="stage_start",
+                stage="四维分析",
+                message=f"正在分析 {stock_code} 的基本面、技术面、资金面和消息面...",
+            )
 
-        collected: dict[str, Any] = {}
-        async for chunk in self._arbitration_graph.astream(
-            graph_input,
-            config=config,
-            stream_mode="updates",
-        ):
-            for node_name, update in chunk.items():
-                collected.update(update)
-                if node_name == "analysts":
-                    bundle: AnalystReportsBundle = collected["bundle"]
-                    stage_elapsed = collected["stage_elapsed"]
-                    yield ArbitrateStreamEvent(
-                        event="analyst_ready",
-                        stage="四维分析完成",
-                        message=f"四席分析师客观事实采掘完成，并发总耗时 {stage_elapsed['analysts']} 秒",
-                        data={
-                            "current_price": bundle.technical_fact.current_price,
-                            "ma_trend": bundle.technical_fact.ma_trend,
-                            "market_sentiment": bundle.sentiment_fact.market_sentiment,
-                            "pe_ttm": bundle.fundamental_fact.pe_ttm,
-                            "elapsed_times": bundle.elapsed_times,
-                        },
-                    )
-                    yield ArbitrateStreamEvent(
-                        event="debate_update",
-                        stage="多空分析",
-                        message="正在分析支持因素与风险...",
-                    )
-                elif node_name == "debate":
-                    debate_record: FullDebateRecord = collected["debate_record"]
-                    yield ArbitrateStreamEvent(
-                        event="debate_update",
-                        stage="多空观点汇总",
-                        message=f"多空观点汇总完成，当前多空倾向为: {debate_record.memo.dominant_side}",
-                        data={
-                            "dominant_side": debate_record.memo.dominant_side,
-                            "consensus_strengths": debate_record.memo.consensus_strengths,
-                            "consensus_risk_factors": debate_record.memo.consensus_risk_factors,
-                            "debate_verdict": debate_record.memo.debate_verdict,
-                        },
-                    )
-                    yield ArbitrateStreamEvent(
-                        event="judgement_ready",
-                        stage="风险评估",
-                        message="综合评估人员审阅全案底稿，执行风控校验与量化价格测算...",
-                    )
-                elif node_name == "execution_check":
-                    if "decision" not in collected:
-                        snapshot = await self._arbitration_graph.aget_state(config)
-                        collected = {**snapshot.values, **collected}
-                    decision: FinalArbitrationDecision = collected["decision"]
-                    exec_check = collected["execution_check"]
-                    mem_prov = collected.get("memory_provenance")
-                    total_elapsed = collected["total_elapsed"]
-                    pos_text = (
-                        "维持现有持仓"
-                        if decision.rating.value == "HOLD" and decision.recommended_position_pct is None
-                        else f"建议仓位 {decision.recommended_position_pct}%"
-                    )
-                    yield ArbitrateStreamEvent(
-                        event="complete",
-                        stage="评估完成",
-                        message=(
-                            f"评估完成：评级为 {decision.rating.value}，"
-                            f"{pos_text}，总耗时 {total_elapsed} 秒"
-                        ),
-                        data={
-                            "rating": decision.rating.value,
-                            "recommended_position_pct": decision.recommended_position_pct,
-                            "entry_price_low": decision.entry_price_low,
-                            "entry_price_high": decision.entry_price_high,
-                            "target_profit_price": decision.target_profit_price,
-                            "stop_loss_price": decision.stop_loss_price,
-                            "risk_reward_ratio": decision.risk_reward_ratio,
-                            "review_conditions": decision.review_conditions,
-                            "executive_summary": decision.executive_summary,
-                            "execution_check": exec_check.model_dump(mode="json"),
-                            "memory_provenance": mem_prov,
-                            "total_elapsed": total_elapsed,
-                        },
-                    )
+            collected: dict[str, Any] = {}
+            async for chunk in self._arbitration_graph.astream(
+                graph_input,
+                config=config,
+                stream_mode="updates",
+            ):
+                for node_name, update in chunk.items():
+                    collected.update(update)
+                    if node_name == "analysts":
+                        bundle: AnalystReportsBundle = collected["bundle"]
+                        stage_elapsed = collected["stage_elapsed"]
+                        yield ArbitrateStreamEvent(
+                            event="analyst_ready",
+                            stage="四维分析完成",
+                            message=f"四席分析师客观事实采掘完成，并发总耗时 {stage_elapsed['analysts']} 秒",
+                            data={
+                                "current_price": bundle.technical_fact.current_price,
+                                "ma_trend": bundle.technical_fact.ma_trend,
+                                "market_sentiment": bundle.sentiment_fact.market_sentiment,
+                                "pe_ttm": bundle.fundamental_fact.pe_ttm,
+                                "elapsed_times": bundle.elapsed_times,
+                            },
+                        )
+                        yield ArbitrateStreamEvent(
+                            event="debate_update",
+                            stage="多空分析",
+                            message="正在分析支持因素与风险...",
+                        )
+                    elif node_name == "debate":
+                        debate_record: FullDebateRecord = collected["debate_record"]
+                        yield ArbitrateStreamEvent(
+                            event="debate_update",
+                            stage="多空观点汇总",
+                            message=f"多空观点汇总完成，当前多空倾向为: {debate_record.memo.dominant_side}",
+                            data={
+                                "dominant_side": debate_record.memo.dominant_side,
+                                "consensus_strengths": debate_record.memo.consensus_strengths,
+                                "consensus_risk_factors": debate_record.memo.consensus_risk_factors,
+                                "debate_verdict": debate_record.memo.debate_verdict,
+                            },
+                        )
+                        yield ArbitrateStreamEvent(
+                            event="judgement_ready",
+                            stage="风险评估",
+                            message="综合评估人员审阅全案底稿，执行风控校验与量化价格测算...",
+                        )
+                    elif node_name == "execution_check":
+                        if "decision" not in collected:
+                            snapshot = await self._arbitration_graph.aget_state(config)
+                            collected = {**snapshot.values, **collected}
+                        decision: FinalArbitrationDecision = collected["decision"]
+                        exec_check = collected["execution_check"]
+                        mem_prov = collected.get("memory_provenance")
+                        total_elapsed = collected["total_elapsed"]
+                        pos_text = (
+                            "维持现有持仓"
+                            if decision.rating.value == "HOLD" and decision.recommended_position_pct is None
+                            else f"建议仓位 {decision.recommended_position_pct}%"
+                        )
+                        yield ArbitrateStreamEvent(
+                            event="complete",
+                            stage="评估完成",
+                            message=(
+                                f"评估完成：评级为 {decision.rating.value}，"
+                                f"{pos_text}，总耗时 {total_elapsed} 秒"
+                            ),
+                            data={
+                                "rating": decision.rating.value,
+                                "recommended_position_pct": decision.recommended_position_pct,
+                                "entry_price_low": decision.entry_price_low,
+                                "entry_price_high": decision.entry_price_high,
+                                "target_profit_price": decision.target_profit_price,
+                                "stop_loss_price": decision.stop_loss_price,
+                                "risk_reward_ratio": decision.risk_reward_ratio,
+                                "review_conditions": decision.review_conditions,
+                                "executive_summary": decision.executive_summary,
+                                "execution_check": exec_check.model_dump(mode="json"),
+                                "memory_provenance": mem_prov,
+                                "total_elapsed": total_elapsed,
+                            },
+                        )
