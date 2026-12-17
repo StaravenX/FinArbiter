@@ -54,61 +54,79 @@ def _extract_content_text(content: Any) -> str:
     return str(content)
 
 
-def estimate_messages_tokens(messages: Sequence[Any], *, safety_margin: float = 1.0) -> int:
-    """估算对话消息列表的总 Token 数（兼容 LangChain BaseMessage 与字典结构）。"""
-    if not messages:
-        return 0
-
+def estimate_message_token_parts(msg: Any) -> tuple[int, int]:
+    """估算单条消息的总 Token 与其中思考/推理内容所占 Token，返回 (total, reasoning)。"""
     enc = _get_encoding()
 
     def _count(text: str) -> int:
         return len(enc.encode(text, disallowed_special=())) if text else 0
 
-    total = 0
-    for msg in messages:
-        total += 4
-        is_map = isinstance(msg, Mapping)
-        content = msg.get("content") if is_map else getattr(msg, "content", None)
-        additional_kwargs = (
-            msg.get("additional_kwargs") if is_map else getattr(msg, "additional_kwargs", None)
-        )
-        tool_calls = msg.get("tool_calls") if is_map else getattr(msg, "tool_calls", None)
-        name = msg.get("name") if is_map else getattr(msg, "name", None)
-        tool_call_id = msg.get("tool_call_id") if is_map else getattr(msg, "tool_call_id", None)
+    total = 4
+    reasoning_tokens = 0
+    is_map = isinstance(msg, Mapping)
+    content = msg.get("content") if is_map else getattr(msg, "content", None)
+    additional_kwargs = (
+        msg.get("additional_kwargs") if is_map else getattr(msg, "additional_kwargs", None)
+    )
+    tool_calls = msg.get("tool_calls") if is_map else getattr(msg, "tool_calls", None)
+    name = msg.get("name") if is_map else getattr(msg, "name", None)
+    tool_call_id = msg.get("tool_call_id") if is_map else getattr(msg, "tool_call_id", None)
 
+    if isinstance(content, Sequence) and not isinstance(content, str | bytes | bytearray):
+        for item in content:
+            if isinstance(item, str):
+                total += _count(item)
+            elif isinstance(item, Mapping):
+                for key in ("text", "thinking", "reasoning"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val:
+                        tok = _count(val)
+                        total += tok
+                        if key in ("thinking", "reasoning"):
+                            reasoning_tokens += tok
+                        break
+    else:
         total += _count(_extract_content_text(content))
 
-        if isinstance(additional_kwargs, Mapping):
-            for key in ("reasoning_content", "reasoning"):
-                val = additional_kwargs.get(key)
-                if isinstance(val, str) and val:
-                    total += _count(val)
+    if isinstance(additional_kwargs, Mapping):
+        for key in ("reasoning_content", "reasoning"):
+            val = additional_kwargs.get(key)
+            if isinstance(val, str) and val:
+                tok = _count(val)
+                total += tok
+                reasoning_tokens += tok
 
-        if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, str | bytes | bytearray):
-            for tc in tool_calls:
-                if isinstance(tc, Mapping):
-                    tc_name = tc.get("name")
-                    tc_args = (
-                        tc.get("args") if tc.get("args") is not None else tc.get("arguments")
-                    )
-                else:
-                    tc_name = getattr(tc, "name", None)
-                    tc_args = getattr(tc, "args", None)
-                if tc_name:
-                    total += _count(str(tc_name))
-                if tc_args is not None:
-                    args_str = (
-                        tc_args
-                        if isinstance(tc_args, str)
-                        else json.dumps(tc_args, ensure_ascii=False, default=str)
-                    )
-                    total += _count(args_str)
+    if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, str | bytes | bytearray):
+        for tc in tool_calls:
+            if isinstance(tc, Mapping):
+                tc_name = tc.get("name")
+                tc_args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
+            else:
+                tc_name = getattr(tc, "name", None)
+                tc_args = getattr(tc, "args", None)
+            if tc_name:
+                total += _count(str(tc_name))
+            if tc_args is not None:
+                args_str = (
+                    tc_args
+                    if isinstance(tc_args, str)
+                    else json.dumps(tc_args, ensure_ascii=False, default=str)
+                )
+                total += _count(args_str)
 
-        for meta_val in (name, tool_call_id):
-            if isinstance(meta_val, str) and meta_val:
-                total += _count(meta_val)
+    for meta_val in (name, tool_call_id):
+        if isinstance(meta_val, str) and meta_val:
+            total += _count(meta_val)
 
-    total += 3
+    return total, reasoning_tokens
+
+
+def estimate_messages_tokens(messages: Sequence[Any], *, safety_margin: float = 1.0) -> int:
+    """估算对话消息列表的总 Token 数（兼容 LangChain BaseMessage 与字典结构）。"""
+    if not messages:
+        return 0
+
+    total = sum(estimate_message_token_parts(msg)[0] for msg in messages) + 3
     if safety_margin > 1.0:
         return math.ceil(total * safety_margin)
     return total
@@ -283,11 +301,30 @@ def _accumulate_optional(current: int | None, delta: int | None) -> int | None:
     return (current or 0) + delta
 
 
+class ContextBreakdownItem(BaseModel):
+    """上下文单个分类的 Token 构成条目。"""
+
+    key: str
+    label: str
+    tokens: int = Field(ge=0)
+    count: int = Field(default=0, ge=0)
+
+
 class ContextWindowSnapshot(BaseModel):
-    """回复结束后的会话输入窗口估算。"""
+    """回复结束后的会话输入窗口估算及构成明细。"""
 
     estimated_input_tokens: int = Field(ge=0)
     input_limit_tokens: int = Field(gt=0)
+    soft_limit_tokens: int | None = Field(default=None, ge=0)
+    model_name: str | None = None
+    turn_count: int = Field(default=0, ge=0)
+    tool_call_count: int = Field(default=0, ge=0)
+    folded_tool_groups: int = Field(default=0, ge=0)
+    compaction_count: int = Field(default=0, ge=0)
+    saved_input_tokens: int = Field(default=0, ge=0)
+    cache_hit_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    total_model_calls: int = Field(default=0, ge=0)
+    by_category: list[ContextBreakdownItem] = Field(default_factory=list)
 
 
 class StageTokenStats(BaseModel):

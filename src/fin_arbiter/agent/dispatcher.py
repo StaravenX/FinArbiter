@@ -33,6 +33,8 @@ from fin_arbiter.agent.schema import (
 from fin_arbiter.agent.session_context import (
     DispatcherAgentState,
     assemble_session_messages,
+    is_real_user_msg,
+    msg_role,
 )
 from fin_arbiter.agent.tools import DispatchToolExecutor
 from fin_arbiter.core.config import settings
@@ -47,8 +49,11 @@ from fin_arbiter.core.execution import (
 from fin_arbiter.core.llm import get_chat_model
 from fin_arbiter.core.observability import build_langchain_config, flush_langfuse_async
 from fin_arbiter.core.token_budget import (
+    ContextBreakdownItem,
     ContextBudget,
     ContextWindowSnapshot,
+    TokenUsageSummary,
+    estimate_message_token_parts,
     estimate_model_input_tokens,
     estimate_tool_definitions_tokens,
 )
@@ -304,6 +309,17 @@ def _build_tool_call_scope_middleware() -> Any:
     return _bind_tool_call_scope
 
 
+_CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
+    ("tool_results", "工具结果"),
+    ("system_prompt", "系统提示"),
+    ("tool_definitions", "工具定义"),
+    ("anchors_and_summary", "锚点与摘要"),
+    ("assistant_reply", "助手回复"),
+    ("user_messages", "用户消息"),
+    ("assistant_thinking", "助手思考"),
+)
+
+
 def _context_window(
     messages: Sequence[Any],
     tools: Sequence[Any],
@@ -311,8 +327,13 @@ def _context_window(
     system_message: Any = None,
     budget: ContextBudget | None = None,
     tool_tokens: int | None = None,
+    model_name: str | None = None,
+    token_usage: TokenUsageSummary | None = None,
+    raw_messages: Sequence[Any] | None = None,
+    folded_tool_groups_count: int = 0,
+    compaction_count: int = 0,
 ) -> ContextWindowSnapshot:
-    """按主控实际消息和工具定义估算输入，供调用前检查和回复后展示。"""
+    """按主控实际消息和工具定义估算输入并生成分类明细，供调用前检查和回复后展示。"""
     est = estimate_model_input_tokens(
         messages=messages,
         system_message=system_message,
@@ -320,9 +341,93 @@ def _context_window(
         tool_tokens=tool_tokens,
         budget=budget,
     )
+
+    cat_tokens: dict[str, int] = {}
+    cat_counts: dict[str, int] = {}
+
+    def _add_cat(key: str, tok: int, cnt: int = 0) -> None:
+        if tok > 0 or cnt > 0:
+            cat_tokens[key] = cat_tokens.get(key, 0) + tok
+            cat_counts[key] = cat_counts.get(key, 0) + cnt
+
+    if system_message is not None:
+        _add_cat("system_prompt", estimate_message_token_parts(system_message)[0], 1)
+    if est.tool_tokens > 0 or tools:
+        _add_cat("tool_definitions", est.tool_tokens, len(tools))
+
+    for m in messages:
+        tok, reason_tok = estimate_message_token_parts(m)
+        role = msg_role(m)
+        if role == "system":
+            _add_cat("system_prompt", tok, 1)
+        elif role == "user":
+            key = "user_messages" if is_real_user_msg(m) else "anchors_and_summary"
+            _add_cat(key, tok, 1)
+        elif role == "tool":
+            _add_cat("tool_results", tok, 1)
+        elif role == "assistant":
+            if reason_tok > 0:
+                reply_tok = max(0, tok - reason_tok)
+                _add_cat("assistant_thinking", reason_tok, 1)
+                if reply_tok > 0:
+                    _add_cat("assistant_reply", reply_tok, 1)
+            else:
+                _add_cat("assistant_reply", tok, 1)
+        else:
+            _add_cat("assistant_reply", tok, 1)
+
+    delta = est.estimated_input_tokens - sum(cat_tokens.values())
+    if delta > 0:
+        if cat_tokens.get("system_prompt", 0) > 0:
+            cat_tokens["system_prompt"] += delta
+        else:
+            for key, _ in _CATEGORY_LABELS:
+                if cat_tokens.get(key, 0) > 0:
+                    cat_tokens[key] += delta
+                    break
+
+    by_category = [
+        ContextBreakdownItem(
+            key=key,
+            label=label,
+            tokens=cat_tokens[key],
+            count=cat_counts.get(key, 0),
+        )
+        for key, label in _CATEGORY_LABELS
+        if cat_tokens.get(key, 0) > 0
+    ]
+
+    source_msgs = raw_messages if raw_messages is not None else messages
+    turn_count = sum(1 for m in source_msgs if is_real_user_msg(m))
+    tool_call_count = sum(1 for m in source_msgs if msg_role(m) == "tool")
+
+    effective_folded = max(folded_tool_groups_count, token_usage.folded_tool_groups if token_usage else 0)
+    effective_compactions = max(compaction_count, token_usage.compaction_count if token_usage else 0)
+    saved_input_tokens = token_usage.saved_input_tokens if token_usage else 0
+    total_model_calls = token_usage.total_calls if token_usage else 0
+
+    cache_hit_rate: float | None = None
+    if (
+        token_usage is not None
+        and token_usage.input_tokens
+        and token_usage.input_tokens > 0
+        and token_usage.cached_tokens is not None
+    ):
+        cache_hit_rate = round(min(1.0, token_usage.cached_tokens / token_usage.input_tokens), 4)
+
     return ContextWindowSnapshot(
         estimated_input_tokens=est.estimated_input_tokens,
         input_limit_tokens=est.input_limit_tokens,
+        soft_limit_tokens=est.soft_limit_tokens,
+        model_name=model_name,
+        turn_count=turn_count,
+        tool_call_count=tool_call_count,
+        folded_tool_groups=effective_folded,
+        compaction_count=effective_compactions,
+        saved_input_tokens=saved_input_tokens,
+        cache_hit_rate=cache_hit_rate,
+        total_model_calls=total_model_calls,
+        by_category=by_category,
     )
 
 
@@ -769,12 +874,28 @@ class DispatcherAgent:
         else:
             assembled_msgs = context_messages
 
+        token_usage = active_ctx.export_token_usage()
+        raw_model_name = getattr(self.model, "model_name", None) or getattr(self.model, "model", None)
+        resolved_model_name = (
+            raw_model_name.strip()
+            if isinstance(raw_model_name, str) and raw_model_name.strip()
+            else (settings.quick_model or None)
+        )
+        state_folded = state_values.get("folded_tool_groups")
+        state_summary = state_values.get("compaction_summary")
         context_window = _context_window(
             assembled_msgs,
             self.tools,
             system_message=SystemMessage(content=SYSTEM_PROMPT),
             budget=self._context_budget,
             tool_tokens=self._tool_tokens,
+            model_name=resolved_model_name,
+            token_usage=token_usage,
+            raw_messages=context_messages,
+            folded_tool_groups_count=len(state_folded) if isinstance(state_folded, Mapping) else 0,
+            compaction_count=int(state_summary.get("version") or 0)
+            if isinstance(state_summary, Mapping)
+            else 0,
         )
 
         yield DispatchStreamEvent(
@@ -788,7 +909,7 @@ class DispatcherAgent:
                 tool_records=tool_records,
                 artifacts=artifacts,
                 total_elapsed=round(time.perf_counter() - t_start, 2),
-                token_usage=active_ctx.export_token_usage(),
+                token_usage=token_usage,
                 context_window=context_window,
             ).model_dump(),
         )

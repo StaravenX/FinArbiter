@@ -25,6 +25,7 @@ from fin_arbiter.core.execution import (
 from fin_arbiter.core.llm import chat_completion, generate_structured_output
 from fin_arbiter.core.token_budget import (
     ContextBudget,
+    ContextWindowSnapshot,
     TokenUsageLedger,
     TokenUsageSummary,
     estimate_messages_tokens,
@@ -425,3 +426,84 @@ def test_context_budget_estimation_and_governance_ledger():
     assert summary.folded_tool_groups == 3
     assert summary.compaction_count == 1
     assert summary.saved_input_tokens == 2200
+
+
+def test_context_window_breakdown_alignment_and_legacy_compat():
+    """校验上下文内容分类 Token 总和严格对齐，并兼容旧版最小快照。"""
+    from langchain_core.tools import StructuredTool
+
+    def _dummy_tool(code: str) -> str:
+        return code
+
+    tools = [
+        StructuredTool.from_function(func=_dummy_tool, name="resolve_stock_code", description="查代码"),
+        StructuredTool.from_function(func=_dummy_tool, name="web_search", description="搜索资讯"),
+    ]
+    raw_messages = [
+        HumanMessage(content="看看茅台", id="u-old"),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc-1", "name": "resolve_stock_code", "args": {"code": "600519"}}],
+            id="ai-1",
+        ),
+        ToolMessage(content="贵州茅台 600519 现价 1680 元", tool_call_id="tc-1", name="resolve_stock_code", id="t-1"),
+        HumanMessage(content="再查最新资讯", id="u-new"),
+        AIMessage(
+            content="结论已给出。",
+            additional_kwargs={"reasoning_content": "先核对价格再查资讯"},
+            id="ai-2",
+        ),
+    ]
+    assembled = [
+        HumanMessage(content="P0 锚点事实：600519=1680", name="session_p0_facts", id="p0-1"),
+        *raw_messages,
+    ]
+    ledger = TokenUsageLedger()
+    ledger.record_call(
+        stage="dispatcher",
+        input_tokens=1000,
+        output_tokens=120,
+        cached_tokens=800,
+        estimated_input_tokens=1000,
+        estimated_output_tokens=120,
+    )
+    ledger.record_context_governance(folded_groups=1, compacted=True, saved_tokens=640)
+
+    snap = _context_window(
+        assembled,
+        tools,
+        system_message=SystemMessage(content=SYSTEM_PROMPT),
+        model_name="deepseek-chat",
+        token_usage=ledger.export_summary(),
+        raw_messages=raw_messages,
+        folded_tool_groups_count=2,
+        compaction_count=1,
+    )
+    assert snap.model_name == "deepseek-chat"
+    assert snap.turn_count == 2
+    assert snap.tool_call_count == 1
+    assert snap.folded_tool_groups == 2
+    assert snap.compaction_count == 1
+    assert snap.saved_input_tokens == 640
+    assert snap.cache_hit_rate == 0.8
+    assert snap.total_model_calls == 1
+    assert snap.soft_limit_tokens is not None
+
+    assert sum(item.tokens for item in snap.by_category) == snap.estimated_input_tokens
+    cat_keys = {item.key for item in snap.by_category}
+    assert {
+        "system_prompt",
+        "tool_definitions",
+        "anchors_and_summary",
+        "user_messages",
+        "tool_results",
+        "assistant_thinking",
+        "assistant_reply",
+    } <= cat_keys
+
+    # 向下兼容仅含旧两字段的历史快照 JSON
+    legacy = ContextWindowSnapshot.model_validate(
+        {"estimated_input_tokens": 1200, "input_limit_tokens": 123904}
+    )
+    assert legacy.by_category == []
+    assert legacy.turn_count == 0
