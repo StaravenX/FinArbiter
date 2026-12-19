@@ -87,6 +87,7 @@ class TaskSummaryResponse(BaseModel):
     id: uuid.UUID
     idempotency_key: str
     thread_id: str | None = None
+    query: str | None = None
     status: str
     stop_reason: str | None = None
     budget_limits: dict[str, Any]

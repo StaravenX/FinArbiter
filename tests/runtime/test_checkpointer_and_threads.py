@@ -274,6 +274,7 @@ def test_tasks_api_thread_filter_messages_and_delete(portfolio_client, sqlite_se
         assert filtered.status_code == 200
         assert filtered.json()["total"] == 1
         assert filtered.json()["items"][0]["thread_id"] == "ui-session-1"
+        assert filtered.json()["items"][0]["query"] == "聊聊茅台"
 
         empty_filtered = portfolio_client.get("/api/v1/tasks?thread_id=other-session")
         assert empty_filtered.status_code == 200
@@ -299,6 +300,10 @@ def test_tasks_api_thread_filter_messages_and_delete(portfolio_client, sqlite_se
         assert after_del.status_code == 200
         assert after_del.json()["messages"] == []
         assert after_del.json()["context_window"] is None
+
+        after_del_tasks = portfolio_client.get("/api/v1/tasks?thread_id=ui-session-1")
+        assert after_del_tasks.status_code == 200
+        assert after_del_tasks.json()["total"] == 0
     finally:
         manager.configure(session_factory=None, dispatcher=None)
 

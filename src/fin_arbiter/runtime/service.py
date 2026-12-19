@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -422,3 +422,43 @@ def reap_stale_running_tasks(session: Session) -> list[uuid.UUID]:
         reaped_ids.append(task.id)
     session.commit()
     return reaped_ids
+
+
+def _thread_task_condition(thread_id: str) -> Any:
+    try:
+        parsed_uuid = uuid.UUID(thread_id)
+    except ValueError:
+        return ResearchTask.thread_id == thread_id
+    return or_(
+        ResearchTask.thread_id == thread_id,
+        and_(ResearchTask.id == parsed_uuid, ResearchTask.thread_id.is_(None)),
+    )
+
+
+def list_active_task_ids_for_thread(session: Session, thread_id: str) -> list[uuid.UUID]:
+    """查询指定会话下仍处于未完结状态的任务 ID 列表。"""
+    cond = _thread_task_condition(thread_id)
+    active_statuses = (
+        TaskStatus.PENDING.value,
+        TaskStatus.RUNNING.value,
+        TaskStatus.CANCELLING.value,
+    )
+    return list(
+        session.scalars(
+            select(ResearchTask.id).where(cond, ResearchTask.status.in_(active_statuses))
+        ).all()
+    )
+
+
+def delete_thread_tasks(session: Session, thread_id: str) -> int:
+    """删除指定会话关联的任务事件与任务记录，保留独立投研档案。"""
+    cond = _thread_task_condition(thread_id)
+    task_ids = list(session.scalars(select(ResearchTask.id).where(cond)).all())
+    if not task_ids:
+        return 0
+    session.execute(
+        delete(ResearchTaskEvent).where(ResearchTaskEvent.task_id.in_(task_ids))
+    )
+    res = session.execute(delete(ResearchTask).where(ResearchTask.id.in_(task_ids)))
+    session.commit()
+    return int(res.rowcount or 0)

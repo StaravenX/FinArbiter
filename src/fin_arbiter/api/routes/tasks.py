@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, sessionmaker
 
 from fin_arbiter.api.routes.portfolio import _map_portfolio_errors, get_portfolio_db
+from fin_arbiter.research.fact_store import clear_thread_fact_store
 from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver, get_thread_messages
 from fin_arbiter.runtime.events import resolve_event_cursor, task_events_stream_generator
 from fin_arbiter.runtime.manager import get_task_manager
@@ -29,10 +30,12 @@ from fin_arbiter.runtime.schema import (
 from fin_arbiter.runtime.service import (
     TaskPayloadConflictError,
     create_research_task,
+    delete_thread_tasks,
     extract_budget_limits,
     get_research_task,
     get_task_events,
     get_task_max_seq,
+    list_active_task_ids_for_thread,
     list_research_tasks,
     request_task_cancellation,
 )
@@ -43,10 +46,13 @@ router = APIRouter(prefix="/tasks", tags=["投研任务运行时"])
 
 
 def _to_summary(task: ResearchTask) -> TaskSummaryResponse:
+    raw_query = (task.request_payload or {}).get("query")
+    query_preview = str(raw_query).strip()[:120] if isinstance(raw_query, str) and raw_query.strip() else None
     return TaskSummaryResponse(
         id=task.id,
         idempotency_key=task.idempotency_key,
         thread_id=task.thread_id,
+        query=query_preview,
         status=task.status,
         stop_reason=task.stop_reason,
         budget_limits=extract_budget_limits(task.request_payload),
@@ -179,16 +185,28 @@ def get_thread_messages_endpoint(
 @router.delete(
     "/threads/{thread_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="清空指定会话线程的检查点上下文",
+    summary="删除指定对话会话及其关联任务历史",
 )
-def delete_thread_endpoint(
+async def delete_thread_endpoint(
     thread_id: str,
     db: Annotated[Session, Depends(get_portfolio_db)],
 ) -> Response:
-    """删除指定 thread_id 的全部持久化检查点，下次对话将从空白上下文开始。"""
+    """终止会话在途任务并删除检查点与任务历史，不影响已归档的投研档案。"""
+    with _map_portfolio_errors():
+        active_ids = list_active_task_ids_for_thread(db, thread_id)
+        for tid in active_ids:
+            request_task_cancellation(db, tid)
+
+    manager = get_task_manager()
+    for tid in active_ids:
+        await manager.cancel_task(tid)
+
     with _map_portfolio_errors():
         session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
         SqlAlchemyCheckpointSaver(session_factory=session_factory).delete_thread(thread_id)
+        delete_thread_tasks(db, thread_id)
+
+    clear_thread_fact_store(thread_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

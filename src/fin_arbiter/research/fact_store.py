@@ -307,6 +307,10 @@ class ThreadFactStoreRegistry:
         with self._lock:
             self._stores.clear()
 
+    def remove(self, thread_id: str) -> None:
+        with self._lock:
+            self._stores.pop(thread_id, None)
+
 
 _thread_registry = ThreadFactStoreRegistry()
 _current_fact_store: contextvars.ContextVar[SessionFactStore | None] = contextvars.ContextVar(
@@ -322,6 +326,11 @@ def get_thread_fact_store(thread_id: str) -> SessionFactStore:
 def clear_thread_fact_stores() -> None:
     """清空全局会话级事实复用注册表。"""
     _thread_registry.clear()
+
+
+def clear_thread_fact_store(thread_id: str) -> None:
+    """清理指定会话的事实复用缓存。"""
+    _thread_registry.remove(thread_id)
 
 
 def get_current_fact_store() -> SessionFactStore | None:
