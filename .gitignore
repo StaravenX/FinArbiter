@@ -225,6 +225,8 @@ __marimo__/
 # Generated charts
 charts/
 cache/
+eval_runs/
+eval/
 .env
 
 # Documentation (local design and manual docs)

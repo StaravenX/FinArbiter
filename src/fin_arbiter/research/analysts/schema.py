@@ -121,7 +121,7 @@ class TechnicalInterpretation(BaseModel):
     bullish_signals: list[str] = Field(description="客观偏多特征列表(供多方辩论参考)")
     bearish_signals: list[str] = Field(description="客观偏空特征列表(供空方辩论参考)")
     key_supports: list[float] = Field(default_factory=list, description="关键客观支撑价位列表")
-    key_resistances: list[float] = Field(default_factory=list, description="关键客观阻力价位列表")
+    key_resistances: list[float] = Field(default_factory=list, description="关键客观历史阻力价位列表（上方无历史阻力参考时留空）")
     breakdown_level: float | None = Field(default=None, description="形态破位关键警戒线")
     summary: str = Field(default="", description="技术面形态与量化特征专业解读详述")
 

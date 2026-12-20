@@ -503,10 +503,9 @@ def test_judge_pullback_limit_buy_and_target_beyond_20d_high(mock_bundle):
     invoked_messages = mock_model.with_structured_output.return_value.invoke.call_args.args[0]
     sys_prompt = invoked_messages[0].content
     user_prompt = invoked_messages[1].content
-    assert "回踩限价买入原则" in sys_prompt
-    assert "recent_20d_high" in sys_prompt
-    assert "回踩限价 BUY" in user_prompt
-    assert "近 20 日高点" in user_prompt
+    assert "建仓区间由标的当前位置与风险收益比独立决定" in sys_prompt
+    assert "回踩限价" not in sys_prompt
+    assert "回踩限价" not in user_prompt
 
 
 def test_decision_buy_plan_derives_bounds_and_reports_missing_fields():
@@ -587,4 +586,12 @@ def test_decision_json_schema_groups_core_prices_before_tranches_and_exits():
     assert target_idx < tranches_idx < exit_idx
     assert "risk_reward_ratio" not in props
     assert "entry_reference_price" not in props
+
+
+def test_judge_prompt_avoids_leading_words():
+    from fin_arbiter.research.judgement.judge import JUDGEMENT_JUDGE_SYSTEM
+
+    forbidden = ("避免", "防止", "建议", "警惕", "勿")
+    hits = [w for w in forbidden if w in JUDGEMENT_JUDGE_SYSTEM]
+    assert not hits, f"JUDGEMENT_JUDGE_SYSTEM contains leading words: {hits}"
 

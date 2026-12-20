@@ -203,10 +203,29 @@ def test_debate_prompts_distinguish_tactical_valuation_from_structural_breakdown
 
     final_pushback_messages = mock_model.invoke.call_args_list[3].args[0]
     pushback_user_text = final_pushback_messages[1].content
-    assert "底层逻辑受损" in pushback_user_text
-    assert "短期节奏与买点偏贵" in pushback_user_text
+    assert "基本面/趋势实质受损" in pushback_user_text
+    assert "短期波动分歧" in pushback_user_text
+    assert "证伪或出清" in pushback_user_text
 
     synth_messages = structured.invoke.call_args.args[0]
     synth_system_text = synth_messages[0].content
-    assert "战术买点与节奏分歧" in synth_system_text
-    assert "底层逻辑破产" in synth_system_text
+    assert "不因发言先后顺序对末尾一方额外加权" in synth_system_text
+    assert "双方核心论点力量相当" in synth_system_text
+    assert "实质动摇核心看多逻辑" in synth_system_text
+
+
+def test_debate_prompts_avoid_leading_words() -> None:
+    from fin_arbiter.research.debate.arena import (
+        BEAR_RESEARCHER_SYSTEM,
+        BULL_RESEARCHER_SYSTEM,
+        DEBATE_SYNTHESIS_SYSTEM,
+    )
+
+    forbidden = ("避免", "防止", "建议", "警惕", "勿")
+    for name, prompt in (
+        ("BULL_RESEARCHER_SYSTEM", BULL_RESEARCHER_SYSTEM),
+        ("BEAR_RESEARCHER_SYSTEM", BEAR_RESEARCHER_SYSTEM),
+        ("DEBATE_SYNTHESIS_SYSTEM", DEBATE_SYNTHESIS_SYSTEM),
+    ):
+        hits = [w for w in forbidden if w in prompt]
+        assert not hits, f"{name} contains leading words: {hits}"

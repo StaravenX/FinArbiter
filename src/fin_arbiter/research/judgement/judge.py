@@ -29,18 +29,18 @@ from fin_arbiter.research.debate.schema import DebateMemo, FullDebateRecord
 from fin_arbiter.research.judgement.schema import FinalArbitrationDecision
 
 JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究与风险评估人员。
-你的职责是全面审视四大分析师客观研报底稿、多空博弈备忘录以及账户持仓上下文，在踏空机会成本与可控下行风险之间做出均衡权衡，输出可执行的结构化投资决议（FinalArbitrationDecision）。
+你的职责是全面审视四大分析师客观研报底稿、多空博弈备忘录以及账户持仓上下文，在潜在上行空间、踏空机会成本与可控下行风险之间做出独立权衡，输出可执行的结构化投资决议（FinalArbitrationDecision）。
 
 【评估与决策原则】
-1. 双向权衡与风险分级：
-   - 同时评估买入风险与因等待“完美确认”导致的踏空代价；
-   - 区分可管理波动分歧与底层逻辑证伪：对于可通过仓位管理与明确止损控制回撤的可管理分歧，不必退回观望，应自主匹配合理仓位与止损边界；仅当盈亏比不佳或逻辑/趋势存疑时保持观望，存在重大毁灭性风险时予以规避。
-2. 动作边界与回踩限价：
-   - 区分空仓与存量持仓动作（空仓仅买入/观望/规避，持仓可持有/减仓/增配/避险清仓）；
-   - 回踩限价买入原则：基本面与中期趋势健康但现价追高盈亏比偏紧时，可评估低于现价的回踩限价买入方案；
-   - 目标价须匹配持仓周期、波动率与估值空间，勿机械受限于 recent_20d_high。
-3. 交易计划约束：
-   - 依据输入事实与持仓上下文推进，不编造缺失指标，用简明平实的中文陈述理由；
+1. 风险与机会权衡：
+   - 同步衡量标的潜在上行空间、等待确认的踏空机会成本以及下行回撤风险；
+   - 区分可由仓位与止损边界管理的波动分歧，与底层基本面或趋势逻辑破坏。
+2. 动作边界定义：
+   - 空仓状态仅适用 BUY / STRONG_BUY（综合评估看多且风险可由仓位与止损管理）、WATCH（多空分歧待进一步确认或当前风险收益比未达建仓标准）、HIGH_RISK_AVOID（存在重大底层风险）；
+   - 持仓状态适用 HOLD（原有看多逻辑与趋势结构延续，维持持仓并更新止损与目标价）、REDUCE（风险上升、逻辑弱化或仓位需主动收缩）、BUY / STRONG_BUY（满足加仓条件）、HIGH_RISK_AVOID（底层逻辑破坏或触发清仓风控）。
+3. 定价与风控契约：
+   - 依据输入事实与持仓上下文推进，不编造缺失指标；数据源未披露的常规字段仅作信息边界标注，不作为负面风险扣分项；用简明平实的中文陈述理由；
+   - 建仓区间由标的当前位置与风险收益比独立决定；目标价结合持仓周期、基本面空间与趋势延续性客观设定（现价处统计窗口新高且上方无历史阻力参考时，不以单倍 ATR 限制目标价）；
    - 交易价格与仓位须满足风控几何顺序及波动率止损缓冲（买入止损距离须足够覆盖日常噪音），具体字段契约遵循输出 Schema。
 """
 
@@ -57,7 +57,7 @@ class JudgementJudge:
         self.model = model or get_chat_model(
             model_name=model_name or settings.deep_model,
             temperature=0.1,
-            max_tokens=4096,
+            max_tokens=6144,
         )
         self.budget = budget
 
@@ -111,10 +111,15 @@ class JudgementJudge:
         if tech_fact is not None:
             if tech_fact.ma60 is not None:
                 risk_anchor_lines.append(f"中期均线 MA60: {tech_fact.ma60} 元")
+            range_parts: list[str] = []
+            if tech_fact.recent_20d_low is not None and tech_fact.recent_20d_high is not None:
+                range_parts.append(f"近20日区间 [{tech_fact.recent_20d_low}, {tech_fact.recent_20d_high}] 元")
             if tech_fact.period_high is not None and tech_fact.drawdown_from_high_pct is not None:
-                risk_anchor_lines.append(
-                    f"统计窗口高点: {tech_fact.period_high} 元（现价回撤 {tech_fact.drawdown_from_high_pct:+.2f}%）"
+                range_parts.append(
+                    f"统计窗口高点 {tech_fact.period_high} 元（距高点 {tech_fact.drawdown_from_high_pct:+.2f}%）"
                 )
+            if range_parts:
+                risk_anchor_lines.append("价格区间参考: " + "，".join(range_parts))
             if tech_fact.atr_14_pct is not None and tech_fact.atr_14_pct > 0:
                 ref_price = current_price or tech_fact.current_price
                 atr_yuan = (
@@ -151,8 +156,8 @@ class JudgementJudge:
                 content=(
                     "【评估决议任务】:\n"
                     "请依据客观事实研报底稿、多空博弈备忘录，并参考历史复盘经验与全局 Playbook 准则（严禁覆盖程序硬风控），做出最终投资决议：\n"
-                    "1. 结合持仓上下文与双向机会/风险代价判定评级和持仓周期（基本面与趋势健康但现价略高时，优先评估回踩限价 BUY 方案）；\n"
-                    "2. 结合支撑阻力、ATR 波动率与持仓周期制定完整交易价格与止损缓冲（目标价勿机械受限于近 20 日高点）；\n"
+                    "1. 结合持仓上下文与双向机会/风险代价独立判定评级和持仓周期；\n"
+                    "2. 结合当前价格位置、支撑阻力、ATR 波动率与持仓周期制定合理的建仓/减仓区间、止损缓冲与目标价；\n"
                     "3. 确定目标仓位百分比并简明阐明配置理由，各字段严格遵守 Schema 契约。"
                 ),
             ),

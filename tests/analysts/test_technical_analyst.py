@@ -69,3 +69,56 @@ def test_technical_analyst_live(sample_stock_code, tmp_path):
     assert fact.chart_path is not None
     assert Path(fact.chart_path).exists()
     assert "价格区间" in fact.summary
+
+
+def test_technical_indicators_weekly_multiframe_features():
+    import pytest
+
+    from fin_arbiter.research.data.indicators import calculate_technical_indicators
+
+    df = _make_mock_kline(30)
+    df["turnover_rate"] = [1.0 + i * 0.1 for i in range(len(df))]
+    fact = calculate_technical_indicators(df, stock_code="600519")
+
+    # 原有日频字段完整保留
+    assert fact.pct_change_1d is not None
+    assert fact.turnover_rate == pytest.approx(3.9, abs=1e-4)
+    assert fact.vol_ratio_5d is not None
+    # 新增周频聚合字段正确输出且不包含绝对日期
+    assert fact.turnover_rate_5d_avg == pytest.approx(3.7, abs=1e-4)
+    assert fact.weekly_volume_ratio is not None and fact.weekly_volume_ratio > 0
+    assert fact.weekly_kline_summary is not None
+    assert "近5日聚合周K" in fact.weekly_kline_summary
+    assert "2026-" not in fact.weekly_kline_summary
+
+
+def test_technical_indicators_objective_labels():
+    from fin_arbiter.research.data.indicators import (
+        _evaluate_bollinger_status,
+        _evaluate_ma_trend,
+        _evaluate_volume_price_pattern,
+    )
+
+    assert _evaluate_ma_trend(105.0, 100.0, 95.0, 90.0, 80.0) == "全多头排列(价在MA5上方)"
+    assert _evaluate_ma_trend(98.0, 100.0, 95.0, 90.0, 80.0) == "全多头排列(价在MA5下方)"
+    assert _evaluate_ma_trend(75.0, 80.0, 85.0, 90.0, 100.0) == "全空头排列(价在MA5下方)"
+    assert _evaluate_ma_trend(82.0, 80.0, 85.0, 90.0, 100.0) == "全空头排列(价在MA5上方)"
+    assert _evaluate_volume_price_pattern(3.5, 0.5) == "大涨缩量"
+
+    up_series = pd.Series([100.0] * 19 + [120.0])
+    down_series = pd.Series([100.0] * 19 + [80.0])
+    assert _evaluate_bollinger_status(up_series, float(up_series.mean())) == "位于上轨上方"
+    assert _evaluate_bollinger_status(down_series, float(down_series.mean())) == "位于下轨下方"
+
+
+def test_analyst_prompts_avoid_leading_words():
+    from fin_arbiter.research.analysts.fundamental import FUNDAMENTAL_ANALYST_SYSTEM_PROMPT
+    from fin_arbiter.research.analysts.technical import TECHNICAL_ANALYST_SYSTEM_PROMPT
+
+    forbidden = ("避免", "防止", "建议", "警惕", "勿")
+    for name, prompt in (
+        ("TECHNICAL_ANALYST_SYSTEM_PROMPT", TECHNICAL_ANALYST_SYSTEM_PROMPT),
+        ("FUNDAMENTAL_ANALYST_SYSTEM_PROMPT", FUNDAMENTAL_ANALYST_SYSTEM_PROMPT),
+    ):
+        hits = [w for w in forbidden if w in prompt]
+        assert not hits, f"{name} contains leading words: {hits}"

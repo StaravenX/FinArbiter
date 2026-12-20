@@ -28,7 +28,7 @@ PLANNER_SYSTEM_PROMPT = """你是一名资深买方量化策略配置总监与�
 1. pct_change_1d: 当日涨跌幅(%)
 2. amount: 当日成交额(元)
 3. turnover_rate: 当日换手率(%)
-4. pe_ttm: 静态市盈率(倍，新浪快照口径)
+4. pe_ttm: 动态市盈率 PE(TTM)(倍)
 5. pb: 市净率(倍)
 6. current_price: 最新股价(元)
 7. market_cap_bn: 总市值(亿元)

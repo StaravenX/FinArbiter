@@ -158,9 +158,9 @@ def _evaluate_ma_trend(
 ) -> str:
     if ma60 is not None:
         if ma10 is not None and ma5 > ma10 > ma20 > ma60:
-            return "全多头排列(强攻)" if price >= ma5 else "全多头排列(回踩蓄势)"
+            return "全多头排列(价在MA5上方)" if price >= ma5 else "全多头排列(价在MA5下方)"
         if ma10 is not None and ma5 < ma10 < ma20 < ma60:
-            return "全空头排列(主跌)" if price <= ma5 else "全空头排列(弱势)"
+            return "全空头排列(价在MA5下方)" if price <= ma5 else "全空头排列(价在MA5上方)"
 
         # 价格受制于中期 MA60 之下
         if price < ma60:
@@ -191,7 +191,7 @@ def _evaluate_volume_price_pattern(pct_change: float, vol_ratio: float | None) -
     if pct_change > 0 and vol_ratio >= 1.1:
         return "放量上涨"
     if pct_change >= 2.0 and vol_ratio < 0.7:
-        return "大涨缩量(需警惕量价背离)"
+        return "大涨缩量"
     if pct_change > 0 and vol_ratio < 0.8:
         return "缩量温和收阳"
     if pct_change <= -2.0 and vol_ratio >= 1.3:
@@ -248,9 +248,9 @@ def _evaluate_bollinger_status(close: pd.Series, ma20: float) -> str:
     squeeze_tag = "(布林带紧绷收口)" if bandwidth < 8.0 else ""
 
     if cur_price >= upper:
-        return f"突破上轨(超买){squeeze_tag}"
+        return f"位于上轨上方{squeeze_tag}"
     if cur_price <= lower:
-        return f"跌破下轨(超卖){squeeze_tag}"
+        return f"位于下轨下方{squeeze_tag}"
     if cur_price >= ma20:
         return f"中轨与上轨间运行{squeeze_tag}"
     return f"中轨与下轨间运行{squeeze_tag}"
