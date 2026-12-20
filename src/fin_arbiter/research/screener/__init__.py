@@ -8,8 +8,8 @@ from fin_arbiter.research.screener.engine import (
     QuantScreenerEngine,
 )
 from fin_arbiter.research.screener.industry import (
-    EastmoneyIndustryProvider,
     IndustryLookupError,
+    match_industry_mask,
 )
 from fin_arbiter.research.screener.pipeline import AdaptiveScreenerPipeline
 from fin_arbiter.research.screener.planner import ScreenerPlannerAgent
@@ -25,7 +25,6 @@ from fin_arbiter.research.screener.schema import (
 
 __all__ = [
     "AdaptiveScreenerPipeline",
-    "EastmoneyIndustryProvider",
     "FactorOperator",
     "FactorPriority",
     "FeedbackIteration",
@@ -37,4 +36,5 @@ __all__ = [
     "ScreenerStrategy",
     "ScreeningCandidate",
     "ScreeningResult",
+    "match_industry_mask",
 ]

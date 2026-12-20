@@ -2,14 +2,13 @@
 
 import logging
 import re
-import threading
 from typing import Any
 
-import akshare as ak
 import pandas as pd
 import requests
 
-_DAILY_KLINE_LOCK = threading.Lock()
+from fin_arbiter.research.data.ftshare import ftshare_client
+
 _TENCENT_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 _TENCENT_TIMEOUT = (5.0, 10.0)
 _TARGET_COLUMNS = [
@@ -58,7 +57,7 @@ def _parse_optional_float(value: Any) -> float | None:
 
 
 def _fetch_tencent_daily_kline(symbol: str, days: int, adjust: str) -> pd.DataFrame:
-    """从腾讯财经纯 JSON 接口获取日K线数据（线程安全，无需 JS 运行时）。"""
+    """从腾讯财经纯 JSON 接口获取日 K 线（未配置 FtShare Key 时的零配置兜底）。"""
     param_adjust = adjust if adjust in {"qfq", "hfq"} else ""
     count = max(int(days) + 1, 2)
     resp = requests.get(
@@ -108,45 +107,36 @@ def _fetch_tencent_daily_kline(symbol: str, days: int, adjust: str) -> pd.DataFr
     return pd.DataFrame(records)
 
 
-def _fetch_akshare_daily_kline(symbol: str, adjust: str) -> pd.DataFrame:
-    """使用 akshare（新浪源）抓取日K线作为降级兜底，并串行保护 V8 运行时。"""
-    with _DAILY_KLINE_LOCK:
-        raw_df = ak.stock_zh_a_daily(symbol=symbol, adjust=adjust)
-    if raw_df is None or raw_df.empty:
-        return pd.DataFrame()
-    df = raw_df.copy()
-    if "turnover" in df.columns:
-        df["turnover_rate"] = df["turnover"] * 100
-    elif "turnover_rate" not in df.columns:
-        df["turnover_rate"] = None
-    return df
-
-
 def fetch_daily_kline(
     stock_code: str,
     days: int = 180,
     adjust: str = "qfq",
+    as_of_date: str | None = None,
 ) -> pd.DataFrame:
-    """获取标的历史日K线数据并清洗标准化。
+    """获取标的历史日 K 线数据并清洗标准化。
 
-    优先请求腾讯纯 JSON 日K接口（支持多线程并发）；异常或空数据时降级至新浪源。
+    已配置 FTSHARE_API_KEY 时优先走 FtShare 接口（支持严格 as_of_date 截断）；
+    未配置或异常时降级至腾讯纯 JSON 日 K 接口。
     """
     clean_code = normalize_stock_code(stock_code)
     symbol = to_market_symbol(clean_code)
 
     df = pd.DataFrame()
-    primary_exc: Exception | None = None
-    try:
-        df = _fetch_tencent_daily_kline(symbol=symbol, days=days, adjust=adjust)
-    except Exception as exc:
-        primary_exc = exc
-        logger.warning("腾讯日K线接口获取 %s 失败，降级至新浪接口: %s", clean_code, exc)
+    if ftshare_client.is_enabled:
+        try:
+            df = ftshare_client.fetch_daily_kline(
+                clean_code,
+                days=days,
+                adjust=adjust,
+                as_of_date=as_of_date,
+            )
+        except Exception as exc:
+            logger.warning("FtShare 日K线获取 %s 失败，降级至腾讯接口: %s", clean_code, exc)
 
     if df.empty:
-        if primary_exc is None:
-            logger.warning("腾讯日K线接口返回空数据 (%s)，降级至新浪接口", clean_code)
         try:
-            df = _fetch_akshare_daily_kline(symbol=symbol, adjust=adjust)
+            fetch_days = days if not as_of_date else max(days, 360)
+            df = _fetch_tencent_daily_kline(symbol=symbol, days=fetch_days, adjust=adjust)
         except Exception as exc:
             raise RuntimeError(f"获取股票 {clean_code} 行情数据失败: {exc}") from exc
 
@@ -155,9 +145,14 @@ def fetch_daily_kline(
 
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-    df = df.sort_values("date").reset_index(drop=True)
+    if as_of_date:
+        cutoff = pd.to_datetime(as_of_date).strftime("%Y-%m-%d")
+        df = df[df["date"] <= cutoff]
+    if df.empty:
+        raise ValueError(f"未检索到股票 {clean_code} 截至 {as_of_date} 的行情数据")
 
-    # 在切片前计算涨跌幅，确保切片后首行数值不为 NaN
+    df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+    # 切片前计算涨跌幅，避免首行缺失
     df["pct_change"] = (df["close"].pct_change() * 100).round(2)
     df["turnover_rate"] = pd.to_numeric(df["turnover_rate"], errors="coerce").round(4)
 
@@ -165,7 +160,7 @@ def fetch_daily_kline(
 
 
 def fetch_index_daily_kline(symbol: str = "sh000300", days: int = 180) -> pd.DataFrame:
-    """获取宽基指数日K线数据；网络异常或无数据时返回空表以便上游降级。"""
+    """获取宽基指数日 K 线数据；网络异常或无数据时返回空表以便上游降级。"""
     try:
         df = _fetch_tencent_daily_kline(symbol=symbol, days=days, adjust="")
     except Exception as exc:

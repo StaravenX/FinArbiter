@@ -42,14 +42,8 @@ FactCategory = Literal[
 ]
 
 _DEFAULT_URLS: dict[str, str] = {
-    "eastmoney": "https://mkapi2.dfcfs.com/finskillshub/api/claw/news-search",
     "baidu": "https://qianfan.baidubce.com/v2/ai_search/web_search",
     "bocha": "https://api.bochaai.com/v1/web-search",
-}
-
-_EASTMONEY_TYPE_MAP: dict[str, FactCategory] = {
-    "REPORT": "REPORT",
-    "ANNOUNCEMENT": "ANNOUNCEMENT",
 }
 
 
@@ -229,7 +223,7 @@ def _baidu_recency_filter(start_date: date | None) -> str | None:
 
 
 class HttpSearchProvider:
-    """统一 HTTP 中文联网搜索适配器（支持 Eastmoney / Baidu / Bocha）。"""
+    """统一 HTTP 中文联网搜索适配器（支持 Baidu / Bocha）。"""
 
     def __init__(self, provider_name: str, api_key: str, base_url: str = "") -> None:
         key = provider_name.strip().lower()
@@ -251,11 +245,6 @@ class HttpSearchProvider:
         end_date: date | None,
         max_results: int,
     ) -> tuple[dict[str, str], dict[str, Any]]:
-        if self.provider_name == "eastmoney":
-            return (
-                {"Content-Type": "application/json", "apikey": self.api_key},
-                {"query": query},
-            )
         if self.provider_name == "baidu":
             body: dict[str, Any] = {
                 "messages": [{"role": "user", "content": query}],
@@ -284,16 +273,7 @@ class HttpSearchProvider:
         )
 
     def _parse_response(self, data: dict[str, Any], *, max_results: int) -> list[RawSearchHit]:
-        if self.provider_name == "eastmoney":
-            status = data.get("status")
-            if status not in (0, None):
-                msg = data.get("message") or f"status={status}"
-                raise WebSearchUnavailableError(f"Eastmoney 检索返回异常: {msg}")
-            d1 = data.get("data") if isinstance(data.get("data"), dict) else {}
-            d2 = d1.get("data") if isinstance(d1.get("data"), dict) else {}
-            llm_resp = d2.get("llmSearchResponse") if isinstance(d2.get("llmSearchResponse"), dict) else {}
-            raw_items = llm_resp.get("data")
-        elif self.provider_name == "baidu":
+        if self.provider_name == "baidu":
             if data.get("code") and "references" not in data:
                 msg = data.get("message") or f"code={data.get('code')}"
                 raise WebSearchUnavailableError(f"Baidu 检索返回异常: {msg}")
@@ -308,15 +288,7 @@ class HttpSearchProvider:
         for item in items[:max_results]:
             if not isinstance(item, dict):
                 continue
-            if self.provider_name == "eastmoney":
-                url = str(item.get("jumpUrl") or item.get("url") or "").strip()
-                title = _normalize_whitespace(str(item.get("title") or ""))
-                snippet = _normalize_whitespace(str(item.get("content") or item.get("trunk") or ""))
-                source = str(item.get("insName") or item.get("source") or _extract_host(url)).strip()
-                pub = parse_published_date(item.get("date")) or _extract_date_from_url(url)
-                info_type = str(item.get("informationType") or "").strip().upper()
-                category: FactCategory = _EASTMONEY_TYPE_MAP.get(info_type, "NEWS")
-            elif self.provider_name == "baidu":
+            if self.provider_name == "baidu":
                 url = str(item.get("url") or "").strip()
                 title = _normalize_whitespace(str(item.get("title") or ""))
                 snippet = _normalize_whitespace(str(item.get("content") or item.get("snippet") or ""))
@@ -388,7 +360,7 @@ def is_web_search_configured() -> bool:
     api_key = settings.web_search_api_key.strip()
     if not api_key:
         return False
-    provider = settings.web_search_provider.strip().lower() or "eastmoney"
+    provider = settings.web_search_provider.strip().lower()
     return provider in _DEFAULT_URLS
 
 
@@ -398,12 +370,10 @@ def build_default_search_provider() -> SearchProvider:
     api_key = settings.web_search_api_key.strip()
     base_url = settings.web_search_base_url.strip()
 
-    if not provider:
-        if not api_key:
-            raise WebSearchUnavailableError(
-                "未配置联网检索后端（请设置 WEB_SEARCH_PROVIDER 与 WEB_SEARCH_API_KEY）"
-            )
-        provider = "eastmoney"
+    if not provider or not api_key:
+        raise WebSearchUnavailableError(
+            "未配置联网检索后端（请设置 WEB_SEARCH_PROVIDER 为 baidu/bocha 与 WEB_SEARCH_API_KEY）"
+        )
 
     return HttpSearchProvider(provider_name=provider, api_key=api_key, base_url=base_url)
 

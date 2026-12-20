@@ -13,6 +13,8 @@ from fin_arbiter.api.routes.portfolio import get_portfolio_db
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.database import Base
 from fin_arbiter.core.observability import reset_langfuse_client
+from fin_arbiter.research.data.ftshare import ftshare_client
+from fin_arbiter.research.data.hithink import hithink_client
 
 # 测试默认环境变量配置
 os.environ.setdefault("OPENAI_API_KEY", "mock-test-key")
@@ -22,16 +24,22 @@ os.environ.setdefault("DEEP_MODEL_NAME", "mock-deep-model")
 
 @pytest.fixture(autouse=True)
 def _isolate_default_external_configs(monkeypatch: pytest.MonkeyPatch):
-    """默认隔离开发者本地 .env 的数据库与 Langfuse 配置，避免单测误连外部服务。"""
+    """默认隔离开发者本地 .env 的数据库、Langfuse 与外部行情密钥，避免单测误连外部服务。"""
     reset_langfuse_client()
+    ftshare_client.clear_cache()
+    hithink_client.clear_cache()
     monkeypatch.setattr(settings, "database_url", None)
     monkeypatch.setattr(settings, "langfuse_public_key", "")
     monkeypatch.setattr(settings, "langfuse_secret_key", "")
     monkeypatch.setattr(settings, "langfuse_host", "")
+    monkeypatch.setattr(settings, "ftshare_api_key", "")
+    monkeypatch.setattr(settings, "hithink_api_key", "")
     try:
         yield
     finally:
         reset_langfuse_client()
+        ftshare_client.clear_cache()
+        hithink_client.clear_cache()
 
 
 @pytest.fixture

@@ -241,8 +241,8 @@ async def test_create_tools_returns_native_tools(monkeypatch):
     ]
     executor = DispatchToolExecutor(screener_engine=engine)
 
-    monkeypatch.setattr(config_module.settings, "web_search_provider", "eastmoney")
-    monkeypatch.setattr(config_module.settings, "web_search_api_key", "em-test-key")
+    monkeypatch.setattr(config_module.settings, "web_search_provider", "baidu")
+    monkeypatch.setattr(config_module.settings, "web_search_api_key", "bd-test-key")
     tools = executor.create_tools()
 
     assert [t.name for t in tools] == [

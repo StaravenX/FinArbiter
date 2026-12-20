@@ -170,43 +170,116 @@ def test_fetch_fundamental_fact_empty_raises():
         )
 
 
-def test_fetch_fundamental_fact_merges_iwencai_enrichment(monkeypatch):
-    """验证在线拉取路径下合并同花顺行业 PE 中位数、一致预期与股东主营信息。"""
+def test_fetch_fundamental_fact_from_ftshare_and_hithink(monkeypatch):
+    """验证在线路径融合 FtShare 三大报表/5年估值/分红 与同花顺五类预计算指标。"""
     import fin_arbiter.research.data.financial_data as fin_mod
 
-    monkeypatch.setattr(fin_mod.iwencai_client, "_explicit_api_key", "test-key")
+    monkeypatch.setattr(fin_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    monkeypatch.setattr(fin_mod.hithink_client, "_explicit_api_key", "ht-key")
     monkeypatch.setattr(
-        fin_mod.iwencai_client,
-        "fetch_fundamental_enrichment",
-        lambda code: {
-            "industry": "通信设备",
-            "industry_pe_median": 38.52,
-            "consensus_summary": "国盛证券(2026-11-20) 评级:维持买入",
-            "governance_and_business": "股东总户数 237,107 户；主营产品: 高速光通信模块",
+        fin_mod.ftshare_client,
+        "fetch_financial_statements",
+        lambda code, as_of_date=None: {
+            "income": [
+                {
+                    "year": 2026,
+                    "report_type": "q3",
+                    "publish_date": "2026-10-30",
+                    "t_revenue": "69547000000",
+                    "cost": "37280000000",
+                    "parcomp_n_profit": "22237000000",
+                    "t_revenue_yoy": "178.14",
+                    "parcomp_n_profit_yoy": "211.81",
+                }
+            ],
+            "balance": [
+                {
+                    "year": 2026,
+                    "report_type": "q3",
+                    "publish_date": "2026-10-30",
+                    "t_assets": "129754000000",
+                    "asset_liability_ratio": "23.46",
+                }
+            ],
+            "cashflow": [
+                {
+                    "year": 2026,
+                    "report_type": "q3",
+                    "publish_date": "2026-10-30",
+                    "net_oper_cash_flow": "8008000000",
+                }
+            ],
         },
     )
     monkeypatch.setattr(
-        fin_mod.ak,
-        "stock_financial_abstract_ths",
-        lambda symbol, indicator="按报告期": _make_mock_financial_abstract(),
+        fin_mod.hithink_client,
+        "fetch_financial_indicators",
+        lambda code, report: (
+            {
+                "index_weighted_avg_roe": 44.26,
+                "index_deduct_weighted_avg_roe": 36.08,
+                "sale_gross_margin": 46.39,
+                "sale_net_interest_ratio": 34.65,
+                "current_ratio": 4.23,
+                "quick_ratio": 3.10,
+                "assets_debt_ratio": 23.46,
+                "total_assets_turnover_ratio": 0.79,
+                "net_profit_cash_content": 36.01,
+                "calculate_operating_income_yoy_growth_ratio": 178.13,
+                "calculate_parent_holder_net_profit_yoy_growth_ratio": 211.81,
+            }
+            if report == "2026-3"
+            else {"sale_gross_margin": 40.74}
+        ),
     )
-    monkeypatch.setattr(fin_mod.ak, "stock_value_em", lambda symbol: _make_mock_valuation())
     monkeypatch.setattr(
-        fin_mod.ak,
-        "stock_financial_debt_ths",
-        lambda symbol, indicator="按报告期": _make_mock_debt(),
+        fin_mod.hithink_client,
+        "fetch_income_statements",
+        lambda code, period="quarterly", limit=8, as_of_date=None: [
+            {
+                "fiscal_year": 2026,
+                "fiscal_period": "Q3",
+                "operating_income": 69547057722.09,
+                "research_and_development_expenses": 1862681590.25,
+            }
+        ],
+    )
+    val_history = [
+        {"trade_date": f"2026-12-{i:02d}", "pe_ttm": 15.0 + i, "pb_mrq": 4.0 + i * 0.1, "ps_ttm": 6.4, "total_market_cap": 5298e8, "close_price": 452.0}
+        for i in range(1, 13)
+    ]
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_stock_valuation_history",
+        lambda code, years=5, as_of_date=None: val_history,
     )
     monkeypatch.setattr(
-        fin_mod.ak,
-        "stock_financial_benefit_ths",
-        lambda symbol, indicator="按报告期": _make_mock_benefit(),
+        fin_mod.ftshare_client,
+        "fetch_dividends",
+        lambda code, as_of_date=None: [{"ann_date": "2026-09-28", "cash_dividend_ratio": "4.52"}],
     )
-    monkeypatch.setattr(fin_mod, "_extract_dividend_yield", lambda code: 0.45)
 
-    fact = fetch_fundamental_fact(stock_code="300308")
+    fact = fetch_fundamental_fact(stock_code="300308", industry="通信设备", as_of_date="2026-12-18")
 
+    assert fact.report_period == "2026-09-30"
     assert fact.industry == "通信设备"
-    assert fact.industry_pe_median == 38.52
-    assert "国盛证券" in (fact.consensus_summary or "")
-    assert "237,107 户" in (fact.governance_and_business or "")
-    assert "行业PE中位数=38.52" in fact.summary
+    assert fact.roe == 44.26
+    assert fact.gross_margin == 46.39
+    assert fact.gross_margin_diff_yoy == 5.65
+    assert fact.rd_expense_ratio == 2.68
+    assert fact.current_ratio == 4.23
+    assert fact.cash_to_profit_ratio == 0.36
+    assert fact.pe_ttm == 27.0
+    assert fact.pe_ttm_source == "FtShare"
+    assert fact.pe_percentile_5y is not None
+    assert fact.dividend_yield == 0.1
+    assert "营收同比+178.13%" in fact.summary
+    assert "同比+5.65pct" in fact.summary
+    assert "研发费用率=2.68%" in fact.summary
+    assert "扣非加权ROE=36.08%" in fact.summary
+    assert "速动比率=3.1" in fact.summary
+
+
+def test_fetch_fundamental_fact_requires_ftshare_key_without_df():
+    with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
+        fetch_fundamental_fact(stock_code="300308")

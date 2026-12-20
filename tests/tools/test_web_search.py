@@ -44,48 +44,6 @@ def test_parse_published_date_formats():
 def test_providers_parse_and_error_handling(monkeypatch):
     def _fake_request(method, url, **kwargs):
         assert method == "POST"
-        if "mkapi2.dfcfs.com" in url:
-            assert kwargs["headers"]["apikey"] == "em-key"
-            assert kwargs["json"] == {"query": "中际旭创"}
-            if kwargs.get("json", {}).get("query") == "err":
-                raise requests.ConnectionError("network down")
-            return _mock_response(
-                {
-                    "status": 0,
-                    "message": "ok",
-                    "data": {
-                        "data": {
-                            "llmSearchResponse": {
-                                "data": [
-                                    {
-                                        "title": "回购注销落地\n",
-                                        "content": "完成 565 万股   回购注销",
-                                        "date": "2026-12-08 15:31:20",
-                                        "informationType": "NEWS",
-                                        "source": "山东财经报道",
-                                        "jumpUrl": "https://em.example.com/1",
-                                    },
-                                    {
-                                        "title": "光模块行业深度",
-                                        "content": "1.6T 需求持续放量",
-                                        "date": "2026-12-01 09:00:00",
-                                        "informationType": "REPORT",
-                                        "insName": "中信证券",
-                                        "jumpUrl": "",
-                                    },
-                                    {
-                                        "title": "临时股东会决议公告",
-                                        "trunk": "审议通过减资议案",
-                                        "date": "2026-11-26 18:00:00",
-                                        "informationType": "ANNOUNCEMENT",
-                                        "source": "巨潮资讯",
-                                    },
-                                ]
-                            }
-                        }
-                    },
-                }
-            )
         if "qianfan.baidubce.com" in url:
             assert kwargs["headers"]["Authorization"] == "Bearer bd-key"
             body = kwargs["json"]
@@ -142,17 +100,6 @@ def test_providers_parse_and_error_handling(monkeypatch):
 
     monkeypatch.setattr("fin_arbiter.research.data.web_search.requests.request", _fake_request)
 
-    em_hits = HttpSearchProvider("eastmoney", api_key="em-key").search("中际旭创")
-    assert len(em_hits) == 3
-    assert [(h.category, h.source, h.published_date) for h in em_hits] == [
-        ("NEWS", "山东财经报道", "2026-12-08"),
-        ("REPORT", "中信证券", "2026-12-01"),
-        ("ANNOUNCEMENT", "巨潮资讯", "2026-11-26"),
-    ]
-    assert em_hits[0].title == "回购注销落地"
-    assert em_hits[0].snippet == "完成 565 万股 回购注销"
-    assert em_hits[2].snippet == "审议通过减资议案"
-
     bd_provider = HttpSearchProvider("baidu", api_key="bd-key")
     today = date.today()
     bd_hits = bd_provider.search("美联储", start_date=today - timedelta(days=5), end_date=today)
@@ -178,23 +125,21 @@ def test_providers_parse_and_error_handling(monkeypatch):
     with pytest.raises(WebSearchUnavailableError, match="不支持的联网检索提供方"):
         HttpSearchProvider("searxng", api_key="k1")
 
+    with pytest.raises(WebSearchUnavailableError, match="不支持的联网检索提供方"):
+        HttpSearchProvider("eastmoney", api_key="k1")
+
     with pytest.raises(WebSearchUnavailableError, match="必须配置 WEB_SEARCH_API_KEY"):
-        HttpSearchProvider("eastmoney", api_key="   ")
+        HttpSearchProvider("baidu", api_key="   ")
 
 
-def test_eastmoney_and_baidu_api_error_and_recency_window(monkeypatch):
+def test_baidu_api_error_and_recency_window(monkeypatch):
     captured_bodies: list[dict] = []
 
-    def _fake_request(_method, url, **kwargs):
+    def _fake_request(_method, _url, **kwargs):
         captured_bodies.append(kwargs["json"])
-        if "mkapi2.dfcfs.com" in url:
-            return _mock_response({"status": 113, "message": "今日调用次数已达上限"})
         return _mock_response({"code": 336003, "message": "param error"})
 
     monkeypatch.setattr("fin_arbiter.research.data.web_search.requests.request", _fake_request)
-
-    with pytest.raises(WebSearchUnavailableError, match="Eastmoney 检索返回异常"):
-        HttpSearchProvider("eastmoney", api_key="em-key").search("中际旭创")
 
     today = date.today()
     bd = HttpSearchProvider("baidu", api_key="bd-key")
@@ -221,11 +166,14 @@ def test_build_default_search_provider_and_configured_check(monkeypatch):
 
     monkeypatch.setattr(config_module.settings, "web_search_api_key", "secret-key")
     monkeypatch.setattr(config_module.settings, "web_search_base_url", "")
-    assert is_web_search_configured() is True
-    default_provider = build_default_search_provider()
-    assert isinstance(default_provider, HttpSearchProvider)
-    assert default_provider.provider_name == "eastmoney"
-    assert default_provider.base_url == "https://mkapi2.dfcfs.com/finskillshub/api/claw/news-search"
+    assert is_web_search_configured() is False
+    with pytest.raises(WebSearchUnavailableError, match="未配置联网检索后端"):
+        build_default_search_provider()
+
+    monkeypatch.setattr(config_module.settings, "web_search_provider", "eastmoney")
+    assert is_web_search_configured() is False
+    with pytest.raises(WebSearchUnavailableError, match="不支持的联网检索提供方"):
+        build_default_search_provider()
 
     monkeypatch.setattr(config_module.settings, "web_search_provider", "baidu")
     monkeypatch.setattr(config_module.settings, "web_search_base_url", "https://my-baidu-proxy.local/search")
@@ -278,7 +226,7 @@ def test_filter_hits_by_date_window_enforces_pit_dedup_and_sort():
 def test_run_web_fact_search_returns_cleaned_facts_without_llm():
     long_snippet = "三期产线获环评批复，产能提升 30%。" + ("详细条款" * 200)
     provider = MagicMock()
-    provider.provider_name = "eastmoney"
+    provider.provider_name = "baidu"
     provider.search.return_value = [
         RawSearchHit(
             title="新建产线获批",
@@ -297,7 +245,7 @@ def test_run_web_fact_search_returns_cleaned_facts_without_llm():
         strict_pit=True,
         provider=provider,
     )
-    assert result.provider == "eastmoney"
+    assert result.provider == "baidu"
     assert len(result.facts) == 1
     assert result.facts[0].category == "ANNOUNCEMENT"
     assert result.facts[0].event_date == "2026-10-05"

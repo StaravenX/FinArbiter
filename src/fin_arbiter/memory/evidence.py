@@ -13,6 +13,7 @@ from fin_arbiter.memory.schema import SubsequentEvidencePack
 from fin_arbiter.memory.settlement import SHANGHAI
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive
+from fin_arbiter.research.data.hithink import hithink_client
 from fin_arbiter.research.data.news_data import fetch_stock_notices
 from fin_arbiter.research.data.sentiment_data import fetch_stock_fund_flow
 from fin_arbiter.research.data.web_search import (
@@ -240,12 +241,30 @@ def collect_subsequent_evidence(
         unavailable.append(notice_gap)
 
     web_facts: list[dict[str, Any]] = []
+    if hithink_client.is_enabled:
+        anomalies = hithink_client.fetch_anomaly_analysis(
+            memory.stock_code,
+            window_start.isoformat(),
+            window_end.isoformat(),
+            limit=6,
+        )
+        for item in anomalies:
+            web_facts.append(
+                {
+                    "event_date": item["date"],
+                    "category": "COMPANY_EVENT",
+                    "fact": f"[{item['tag']}] {item['content']}",
+                    "source": "同花顺异动归因",
+                }
+            )
+
     if enable_web_search:
         search_impl = web_search_fn or run_web_fact_search
-        web_facts, web_gap = _collect_web_dimension(decision, window_start, window_end, search_impl)
-        if web_gap:
+        searched, web_gap = _collect_web_dimension(decision, window_start, window_end, search_impl)
+        web_facts.extend(searched)
+        if web_gap and not web_facts:
             unavailable.append(web_gap)
-    else:
+    elif not web_facts:
         unavailable.append("离线模式未启用联网事件检索（仅基于行情/资金流/公告核验）")
 
     return SubsequentEvidencePack(

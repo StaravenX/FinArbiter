@@ -95,123 +95,75 @@ def test_fetch_news_fact_neutral_and_empty():
     assert "近期暂无高权重资讯" in fact.summary
 
 
-def test_fetch_news_fact_prefers_iwencai_and_falls_back_per_channel(monkeypatch):
-    """验证启用同花顺时优先取商业源，空缺通道自动回退免费源并保留事件排雷。"""
-    import fin_arbiter.research.data.news_data as news_mod
-
-    monkeypatch.setattr(news_mod.iwencai_client, "_explicit_api_key", "test-key")
-    monkeypatch.setattr(
-        news_mod.iwencai_client,
-        "fetch_news_bundle",
-        lambda code, as_of_date=None: {
-            "headline_summaries": ["[证券时报 2026-11-30] 同花顺实时资讯"],
-            "official_announcements": [],
-            "industry_macro_events": ["[同花顺研报 2026-11-29] 维持买入"],
-            "upcoming_calendar_events": ["[事件排雷] 实际解禁股数:2274825股"],
-        },
-    )
-    monkeypatch.setattr(
-        news_mod,
-        "fetch_stock_news",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("新闻命中问财时不应重复请求免费源")),
-    )
-    monkeypatch.setattr(
-        news_mod,
-        "fetch_stock_notices",
-        lambda *args, **kwargs: [{"title": "免费兜底公告", "category": "回购", "date": "2026-11-28"}],
-    )
-
-    fact = fetch_news_fact(stock_code="300308", as_of_date="2026-12-01")
-
-    assert fact.headline_summaries == ["[证券时报 2026-11-30] 同花顺实时资讯"]
-    assert fact.official_announcements == ["[回购 2026-11-28] 免费兜底公告"]
-    assert fact.industry_macro_events == ["[同花顺研报 2026-11-29] 维持买入"]
-    assert fact.upcoming_calendar_events == ["[事件排雷] 实际解禁股数:2274825股"]
-    assert "风险事件 1 条" in fact.summary
-
-
-def test_fetch_global_market_snapshot_sina_primary_and_iwencai_fallback(monkeypatch):
-    """验证外盘基准快照以新浪免费源为主（零问财额度）、不足时问财兜底并支持 TTL 缓存。"""
+def test_fetch_news_fact_hithink_and_ftshare_live_and_pit(monkeypatch):
+    """验证同花顺异动归因/新闻/公告/专题与 FtShare 外盘/排雷整合，且历史基准日严守 PIT。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     import fin_arbiter.research.data.news_data as news_mod
 
-    news_mod._live_cache.clear()
-    monkeypatch.setattr(news_mod.iwencai_client, "_explicit_api_key", "test-key")
-    iw_calls = 0
+    news_mod._global_cache.clear()
+    monkeypatch.setattr(news_mod.hithink_client, "_explicit_api_key", "ht-key")
+    monkeypatch.setattr(news_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    monkeypatch.setattr(
+        news_mod.hithink_client,
+        "fetch_anomaly_analysis",
+        lambda code, begin, end, limit=5: [
+            {"date": end, "tag": "大涨", "content": "CPO板块修复反弹", "keywords": ["CPO"]}
+        ],
+    )
+    news_calls = 0
 
-    def _fake_iw_indices():
-        nonlocal iw_calls
-        iw_calls += 1
-        return ["道琼斯工业平均: 50486.11 (+0.13%)", "纳斯达克综指: 23915.40 (+0.38%)"]
+    def _fake_stock_news(code, limit=5):
+        nonlocal news_calls
+        news_calls += 1
+        return [{"date": "2026-12-19", "source": "中国证券报", "title": "光模块反弹", "summary": "主力抢筹"}]
 
-    monkeypatch.setattr(news_mod.iwencai_client, "fetch_global_indices", _fake_iw_indices)
+    topic_calls = 0
 
-    class _FullSinaResp:
-        text = (
-            'var hq_str_gb_ixic="纳斯达克,23826.04,-1.49,2026-12-08";\n'
-            'var hq_str_gb_inx="标普500指数,7222.54,-1.02,2026-12-08";\n'
-            'var hq_str_rt_hkHSI="HSI,恒生指数,0,0,0,0,22552.78,0,0.90";\n'
-        )
+    def _fake_topics(limit=5):
+        nonlocal topic_calls
+        topic_calls += 1
+        return ["[深度专题 2026-12-18] 美光财报（传导链: HBM产能售罄->估值透支）"]
 
-        def raise_for_status(self):
-            return None
-
-    sina_calls = 0
-
-    def _fake_get_full(self, url, **kwargs):
-        nonlocal sina_calls
-        sina_calls += 1
-        return _FullSinaResp()
-
-    monkeypatch.setattr(news_mod.requests.Session, "get", _fake_get_full)
-
-    snap1 = news_mod.fetch_global_market_snapshot()
-    snap2 = news_mod.fetch_global_market_snapshot()
-
-    assert sina_calls == 1
-    assert iw_calls == 0
-    assert snap1 == snap2
-    assert snap1 == [
-        "纳斯达克: 23826.04 (-1.49%)",
-        "标普500指数: 7222.54 (-1.02%)",
-        "恒生指数: 22552.78 (+0.90%)",
-    ]
-
-    # 当新浪返回不足 3 项时触发问财补充，按核心标签去重
-    news_mod._live_cache.clear()
-
-    class _PartialSinaResp:
-        text = 'var hq_str_gb_ixic="纳斯达克,23826.04,-1.49,2026-12-08";\n'
-
-        def raise_for_status(self):
-            return None
-
-    monkeypatch.setattr(news_mod.requests.Session, "get", lambda self, url, **kw: _PartialSinaResp())
-    merged = news_mod.fetch_global_market_snapshot()
-    assert iw_calls == 1
-    assert merged == [
-        "纳斯达克: 23826.04 (-1.49%)",
-        "道琼斯工业平均: 50486.11 (+0.13%)",
-    ]
-
-    # 历史基准日不拉取实时外盘与快讯（PIT 防穿越），当日基准日自动附带
-    news_mod._live_cache.clear()
-    monkeypatch.setattr(news_mod, "fetch_stock_news", lambda *a, **kw: [])
-    monkeypatch.setattr(news_mod, "fetch_stock_notices", lambda *a, **kw: [])
-    monkeypatch.setattr(news_mod, "fetch_stock_researches", lambda *a, **kw: [])
-    monkeypatch.setattr(news_mod.iwencai_client, "fetch_news_bundle", lambda *a, **kw: {})
-    monkeypatch.setattr(news_mod, "fetch_global_market_snapshot", lambda: ["纳斯达克: 23826.04 (-1.49%)"])
+    monkeypatch.setattr(news_mod.hithink_client, "fetch_stock_news", _fake_stock_news)
+    monkeypatch.setattr(news_mod.hithink_client, "fetch_hot_topics", _fake_topics)
+    monkeypatch.setattr(
+        news_mod.hithink_client,
+        "fetch_stock_notices",
+        lambda code, limit=5, as_of_date=None: [{"date": as_of_date or "2026-12-18", "category": "公告", "title": "回购注销完成"}],
+    )
+    monkeypatch.setattr(
+        news_mod.ftshare_client,
+        "fetch_risk_events",
+        lambda code, as_of_date=None: ["[限售解禁 2027-01-10] 首发限售解禁，占总股本 2.00%"],
+    )
+    monkeypatch.setattr(
+        news_mod.ftshare_client,
+        "fetch_global_indices",
+        lambda as_of_date=None: [f"纳斯达克: 24888.18 (+1.92%) ({as_of_date or '2026-12-18'})"],
+    )
     monkeypatch.setattr(news_mod, "fetch_global_macro_flashes", lambda: ["[财联社 08:30] 快讯内容"])
 
+    # 历史基准日：不调用实时个股新闻、热门专题与 7×24 快讯
     hist_fact = fetch_news_fact("300308", as_of_date="2026-10-15")
-    assert hist_fact.global_market_snapshot == []
+    assert news_calls == 0
+    assert topic_calls == 0
+    assert hist_fact.headline_summaries == ["[异动归因 2026-10-15 · 大涨] CPO板块修复反弹"]
+    assert hist_fact.official_announcements == ["[公告 2026-10-15] 回购注销完成"]
+    assert hist_fact.industry_macro_events == []
     assert hist_fact.global_macro_flashes == []
+    assert hist_fact.global_market_snapshot == ["纳斯达克: 24888.18 (+1.92%) (2026-10-15)"]
+    assert len(hist_fact.upcoming_calendar_events) == 1
 
+    # 当日实时基准日：整合全通道
+    news_mod._global_cache.clear()
     today_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     live_fact = fetch_news_fact("300308", as_of_date=today_str)
-    assert live_fact.global_market_snapshot == ["纳斯达克: 23826.04 (-1.49%)"]
+    assert news_calls == 1
+    assert topic_calls == 1
+    assert len(live_fact.headline_summaries) == 2
+    assert len(live_fact.industry_macro_events) == 1
     assert live_fact.global_macro_flashes == ["[财联社 08:30] 快讯内容"]
     assert "外盘基准 1 项，全球快讯 1 条" in live_fact.summary
 
@@ -220,7 +172,7 @@ def test_fetch_global_macro_flashes_fallback_without_keyword_filter(monkeypatch)
     """验证 7×24 快讯源按序降级且保留全行业快讯，不做关键词过滤。"""
     import fin_arbiter.research.data.news_data as news_mod
 
-    news_mod._live_cache.clear()
+    news_mod._global_cache.clear()
     monkeypatch.setattr(
         news_mod.ak,
         "stock_info_global_cls",

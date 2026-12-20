@@ -1,4 +1,4 @@
-"""Tests for market data fetching and normalization."""
+"""行情获取与标准化工具离线单元测试。"""
 
 import threading
 import time
@@ -37,7 +37,58 @@ def test_to_market_symbol():
     assert to_market_symbol("830832") == "bj830832"
 
 
-def test_fetch_daily_kline_tencent_primary():
+def test_fetch_daily_kline_ftshare_primary_and_pit_cutoff(monkeypatch):
+    import fin_arbiter.research.data.market_data as md_mod
+
+    monkeypatch.setattr(md_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    ft_df = pd.DataFrame(
+        [
+            {
+                "date": "2026-10-10",
+                "open": 100.0,
+                "high": 103.0,
+                "low": 99.0,
+                "close": 102.0,
+                "volume": 10000.0,
+                "amount": 1000000.0,
+                "turnover_rate": 0.80,
+            },
+            {
+                "date": "2026-10-11",
+                "open": 102.0,
+                "high": 106.0,
+                "low": 101.0,
+                "close": 105.0,
+                "volume": 12000.0,
+                "amount": 1250000.0,
+                "turnover_rate": 0.95,
+            },
+            {
+                "date": "2026-10-12",
+                "open": 105.0,
+                "high": 108.0,
+                "low": 104.0,
+                "close": 106.0,
+                "volume": 11000.0,
+                "amount": 1150000.0,
+                "turnover_rate": 0.88,
+            },
+        ]
+    )
+    with (
+        patch.object(md_mod.ftshare_client, "fetch_daily_kline", return_value=ft_df) as mock_ft,
+        patch("fin_arbiter.research.data.market_data.requests.get") as mock_get,
+    ):
+        df = fetch_daily_kline("600519", days=2, as_of_date="2026-10-11")
+
+    mock_ft.assert_called_once()
+    mock_get.assert_not_called()
+    assert len(df) == 2
+    assert df.iloc[-1]["date"] == "2026-10-11"
+    assert df.iloc[-1]["pct_change"] == 2.94
+
+
+def test_fetch_daily_kline_tencent_zero_key_fallback():
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
@@ -53,13 +104,9 @@ def test_fetch_daily_kline_tencent_primary():
         },
     }
 
-    with (
-        patch("fin_arbiter.research.data.market_data.requests.get", return_value=mock_resp) as mock_get,
-        patch("akshare.stock_zh_a_daily") as mock_ak,
-    ):
+    with patch("fin_arbiter.research.data.market_data.requests.get", return_value=mock_resp) as mock_get:
         df = fetch_daily_kline("600519", days=2)
 
-    mock_ak.assert_not_called()
     assert mock_get.call_args.kwargs["params"] == {"param": "sh600519,day,,,3,qfq"}
     assert len(df) == 2
     assert list(df.columns) == [
@@ -77,6 +124,33 @@ def test_fetch_daily_kline_tencent_primary():
     assert df.iloc[-1]["volume"] == 11000.0
     assert df.iloc[-1]["amount"] == 1150000.0
     assert df.iloc[-1]["turnover_rate"] == 0.88
+
+
+def test_fetch_daily_kline_ftshare_error_falls_back_to_tencent(monkeypatch):
+    import fin_arbiter.research.data.market_data as md_mod
+
+    monkeypatch.setattr(md_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {
+        "data": {
+            "sh600519": {
+                "qfqday": [
+                    ["2026-10-10", "100.0", "102.0", "103.0", "99.0", "100.0", {}, "0.80", "102.0"],
+                    ["2026-10-11", "102.0", "105.0", "106.0", "101.0", "120.0", {}, "0.95", "125.0"],
+                ]
+            }
+        }
+    }
+
+    with (
+        patch.object(md_mod.ftshare_client, "fetch_daily_kline", side_effect=RuntimeError("ft down")),
+        patch("fin_arbiter.research.data.market_data.requests.get", return_value=mock_resp),
+    ):
+        df = fetch_daily_kline("600519", days=2)
+
+    assert len(df) == 2
+    assert df.iloc[-1]["close"] == 105.0
 
 
 def test_fetch_daily_kline_tencent_concurrent_without_blocking():
@@ -117,84 +191,6 @@ def test_fetch_daily_kline_tencent_concurrent_without_blocking():
         df2 = f2.result(timeout=5)
 
     assert max_active == 2
-    assert len(df1) == 2
-    assert len(df2) == 2
-
-
-def test_fetch_daily_kline_fallback_mock():
-    mock_raw = pd.DataFrame(
-        {
-            "date": ["2026-10-10", "2026-10-11", "2026-10-12"],
-            "open": [100.0, 102.0, 105.0],
-            "high": [103.0, 106.0, 108.0],
-            "low": [99.0, 101.0, 104.0],
-            "close": [102.0, 105.0, 106.0],
-            "volume": [10000.0, 12000.0, 11000.0],
-            "amount": [1000000.0, 1250000.0, 1150000.0],
-            "outstanding_share": [1000000.0, 1000000.0, 1000000.0],
-            "turnover": [0.01, 0.012, 0.011],
-        }
-    )
-
-    with (
-        patch("fin_arbiter.research.data.market_data.requests.get", side_effect=requests.Timeout("timeout")),
-        patch("akshare.stock_zh_a_daily", return_value=mock_raw),
-    ):
-        df = fetch_daily_kline("600519", days=2)
-
-    assert len(df) == 2
-    assert df.iloc[-1]["turnover_rate"] == 1.1
-    # 验证第二行涨跌幅计算: (105 - 102) / 102 * 100 ≈ 2.94%
-    assert df.iloc[0]["pct_change"] == 2.94
-
-
-def test_fetch_daily_kline_live(sample_stock_code):
-    df = fetch_daily_kline(sample_stock_code, days=30)
-    assert len(df) == 30
-    assert not df.empty
-    assert df.iloc[-1]["close"] > 0
-    assert "pct_change" in df.columns
-    assert "turnover_rate" in df.columns
-
-
-def test_fetch_daily_kline_serializes_concurrent_akshare_fallback():
-    mock_raw = pd.DataFrame(
-        {
-            "date": ["2026-10-10", "2026-10-11"],
-            "open": [100.0, 102.0],
-            "high": [103.0, 106.0],
-            "low": [99.0, 101.0],
-            "close": [102.0, 105.0],
-            "volume": [10000.0, 12000.0],
-            "amount": [1000000.0, 1250000.0],
-            "turnover": [0.01, 0.012],
-        }
-    )
-    count_lock = threading.Lock()
-    active = 0
-    max_active = 0
-
-    def _slow_daily(**kwargs):
-        nonlocal active, max_active
-        with count_lock:
-            active += 1
-            max_active = max(max_active, active)
-        time.sleep(0.03)
-        with count_lock:
-            active -= 1
-        return mock_raw
-
-    with (
-        patch("fin_arbiter.research.data.market_data.requests.get", side_effect=ConnectionError("down")),
-        patch("akshare.stock_zh_a_daily", side_effect=_slow_daily),
-        ThreadPoolExecutor(max_workers=2) as pool,
-    ):
-        f1 = pool.submit(fetch_daily_kline, "600519", 2)
-        f2 = pool.submit(fetch_daily_kline, "000858", 2)
-        df1 = f1.result(timeout=5)
-        df2 = f2.result(timeout=5)
-
-    assert max_active == 1
     assert len(df1) == 2
     assert len(df2) == 2
 

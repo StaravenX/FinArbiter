@@ -60,11 +60,15 @@ class Settings:
     database_url: str | None = os.getenv("DATABASE_URL")
     portfolio_account_id: str | None = os.getenv("PORTFOLIO_ACCOUNT_ID")
 
-    # 同花顺问财 OpenAPI 可选数据增强配置
-    iwencai_base_url: str = os.getenv("IWENCAI_BASE_URL", "https://openapi.iwencai.com")
-    iwencai_api_key: str = os.getenv("IWENCAI_API_KEY", "")
+    # FtShare 全维度结构化金融数据配置
+    ftshare_base_url: str = os.getenv("FTSHARE_BASE_URL", "https://market.ft.tech/gateway/").strip()
+    ftshare_api_key: str = os.getenv("FTSHARE_API_KEY", "").strip()
 
-    # 联网资讯检索可选配置（eastmoney / baidu / bocha）
+    # 同花顺 Financial-API 资讯归因与财务指标配置
+    hithink_base_url: str = os.getenv("HITHINK_FINANCE_BASE_URL", "https://fuyao.aicubes.cn").strip()
+    hithink_api_key: str = os.getenv("HITHINK_FINANCE_API_KEY", "").strip()
+
+    # 联网资讯检索可选配置（baidu / bocha）
     web_search_provider: str = os.getenv("WEB_SEARCH_PROVIDER", "")
     web_search_api_key: str = os.getenv("WEB_SEARCH_API_KEY", "")
     web_search_base_url: str = os.getenv("WEB_SEARCH_BASE_URL", "")

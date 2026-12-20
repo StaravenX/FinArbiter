@@ -144,33 +144,58 @@ def test_fetch_sentiment_fact_empty_flow_raises():
         fetch_sentiment_fact(stock_code="000001", flow_data=[])
 
 
-def test_fetch_sentiment_fact_iwencai_enrichment_and_fallback(monkeypatch):
-    """验证启用同花顺时注入两融指标，且免费资金源异常时可降级完成组装。"""
+def test_fetch_sentiment_fact_ftshare_pipeline(monkeypatch):
+    """验证在线路径从 FtShare 汇总资金流、两融近3日净买入、龙虎榜与人气排名。"""
     import fin_arbiter.research.data.sentiment_data as sent_mod
 
-    monkeypatch.setattr(sent_mod.iwencai_client, "_explicit_api_key", "test-key")
+    monkeypatch.setattr(sent_mod.ftshare_client, "_explicit_api_key", "ft-key")
     monkeypatch.setattr(
-        sent_mod.iwencai_client,
-        "fetch_sentiment_enrichment",
-        lambda code: {
-            "main_net_inflow_1d_wan": 5200.0,
-            "margin_balance_bn": 158.8,
-            "margin_net_buy_3d_wan": 6000.0,
-            "trade_date": "2026-11-30",
-            "summary_line": "最新融资余额 158.80 亿元，近2日融资净买入 +6000.00 万元",
-        },
-    )
-    monkeypatch.setattr(
-        sent_mod,
+        sent_mod.ftshare_client,
         "fetch_stock_fund_flow",
-        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("新浪接口超时")),
+        lambda code, days=20, as_of_date=None: [
+            {"opendate": "2026-12-18", "netamount": 52000000.0, "ratioamount": 0.05},
+            {"opendate": "2026-12-17", "netamount": 18000000.0, "ratioamount": 0.02},
+        ],
     )
-    monkeypatch.setattr(sent_mod, "fetch_stock_hot_rank", lambda code: (12, 3))
-    monkeypatch.setattr(sent_mod, "fetch_lhb_statistic", lambda code: None)
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_margin_details",
+        lambda code, days=10, as_of_date=None: [
+            {
+                "date": "2026-12-17",
+                "margin_trading_balance": 16730000000.0,
+                "margin_trading_buying_amount": 300000000.0,
+                "margin_trading_repayment_amount": 250000000.0,
+            },
+            {
+                "date": "2026-12-16",
+                "margin_trading_balance": 16680000000.0,
+                "margin_trading_buying_amount": 210000000.0,
+                "margin_trading_repayment_amount": 200000000.0,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_lhb_overview",
+        lambda trade_date=None: [
+            {"symbol": "300308.SZ", "reason": "日涨幅偏离值达7%", "turnover": 1200000000.0, "change_rate": 0.09}
+        ],
+    )
+    monkeypatch.setattr(sent_mod.ftshare_client, "fetch_hot_rank", lambda code, trade_date=None: (12, 3))
 
-    fact = fetch_sentiment_fact(stock_code="300308")
+    fact = fetch_sentiment_fact(stock_code="300308", as_of_date="2026-12-18")
 
-    assert fact.trade_date == "2026-11-30"
+    assert fact.trade_date == "2026-12-18"
     assert fact.main_net_inflow_1d == 5200.0
+    assert fact.main_net_inflow_3d == 7000.0
     assert fact.margin_net_buy_3d == 6000.0
-    assert "158.80 亿元" in fact.summary
+    assert fact.hot_rank == 12
+    assert fact.hot_rank_change == 3
+    assert "当日现身龙虎榜" in (fact.lhb_summary or "")
+    assert "167.30 亿元" in fact.summary
+
+
+def test_fetch_sentiment_fact_requires_ftshare_key_without_flow():
+    with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
+        fetch_sentiment_fact(stock_code="300308")

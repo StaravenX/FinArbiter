@@ -1,20 +1,37 @@
 """基本面财务数据采掘与指标量化工具。"""
 
-from collections.abc import Callable
-from typing import Any
+from __future__ import annotations
 
-import akshare as ak
+import contextvars
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import FundamentalFact
-from fin_arbiter.research.data.iwencai import iwencai_client
+from fin_arbiter.research.data.ftshare import _normalize_date_str, _to_float, ftshare_client
+from fin_arbiter.research.data.hithink import hithink_client
 from fin_arbiter.research.data.market_data import normalize_stock_code
+
+logger = logging.getLogger(__name__)
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 _ROE_PERIOD_SUFFIXES = {
     "0331": "(一季报未年化)",
     "0630": "(中报累计未年化)",
     "0930": "(三季报累计未年化)",
     "1231": "(年报口径)",
+}
+_REPORT_TYPE_MAP = {
+    "q1": ("03-31", "1"),
+    "q2": ("06-30", "2"),
+    "half": ("06-30", "2"),
+    "q3": ("09-30", "3"),
+    "q4": ("12-31", "4"),
+    "annual": ("12-31", "4"),
 }
 
 
@@ -54,18 +71,6 @@ def _calculate_percentile(series: pd.Series, current_value: float) -> float | No
     if len(valid) < 10:
         return None
     return round(float((valid < current_value).mean() * 100.0), 1)
-
-
-def _load_optional_df(
-    provided: pd.DataFrame | None,
-    fetcher: Callable[[], pd.DataFrame],
-) -> pd.DataFrame | None:
-    if provided is not None:
-        return provided.copy()
-    try:
-        return fetcher()
-    except Exception:
-        return None
 
 
 def _match_period_row(df: pd.DataFrame | None, report_period: str) -> pd.Series | None:
@@ -166,20 +171,6 @@ def _extract_rd_expense_ratio(
     return round(rd_exp / total_revenue_bn * 100.0, 2) if rd_exp else None
 
 
-def _extract_dividend_yield(stock_code: str) -> float | None:
-    """提取标的最近实施方案税前股息率。"""
-    try:
-        df_fh = ak.stock_fhps_detail_ths(symbol=stock_code)
-        if df_fh is None or df_fh.empty:
-            return None
-        valid = df_fh[df_fh["方案进度"] == "实施方案"]
-        if valid.empty:
-            return None
-        return _parse_percentage(valid.iloc[-1].get("税前分红率"))
-    except Exception:
-        return None
-
-
 def _get_roe_period_suffix(report_period: str) -> str:
     clean_p = report_period.replace("-", "")
     return _ROE_PERIOD_SUFFIXES.get(clean_p[-4:], "(未年化)")
@@ -200,7 +191,10 @@ def _build_fundamental_summary(fact: FundamentalFact) -> str:
         parts.append(f"资产周转率={fact.asset_turnover}次/年")
 
     if fact.gross_margin is not None:
-        parts.append(f"毛利率={fact.gross_margin}%")
+        gm_str = f"毛利率={fact.gross_margin}%"
+        if fact.gross_margin_diff_yoy is not None:
+            gm_str += f"(同比{fact.gross_margin_diff_yoy:+.2f}pct)"
+        parts.append(gm_str)
     if fact.rd_expense_ratio is not None:
         parts.append(f"研发费用率={fact.rd_expense_ratio}%")
 
@@ -248,6 +242,260 @@ def _build_fundamental_summary(fact: FundamentalFact) -> str:
     return " ".join(parts)
 
 
+def _compute_dividend_yield(
+    clean_code: str,
+    latest_price: float | None,
+    as_of_date: str | None,
+) -> float | None:
+    """按近一年内已公告的每股现金分红合计计算静态股息率（%）。"""
+    if not latest_price or latest_price <= 0:
+        return None
+    try:
+        divs = ftshare_client.fetch_dividends(clean_code, as_of_date=as_of_date)
+    except Exception as exc:
+        logger.debug("获取 %s 分红记录失败: %s", clean_code, exc)
+        return None
+    if not divs:
+        return None
+    ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+    cutoff = (date.fromisoformat(ref_iso) - timedelta(days=366)).isoformat()
+    cash_per_10 = 0.0
+    for row in divs:
+        ann = str(row.get("ann_date") or "")
+        if ann and ann < cutoff:
+            continue
+        ratio = _to_float(row.get("cash_dividend_ratio"))
+        if ratio is not None and ratio > 0:
+            cash_per_10 += ratio
+    if cash_per_10 <= 0:
+        return None
+    return round((cash_per_10 / 10.0) / latest_price * 100.0, 2)
+
+
+def _fetch_from_ftshare(
+    clean_code: str,
+    display_name: str,
+    industry: str | None,
+    as_of_date: str | None,
+) -> FundamentalFact:
+    """基于 FtShare 三大报表/5年估值/分红与同花顺五类指标构建 FundamentalFact。"""
+    stmts = ftshare_client.fetch_financial_statements(clean_code, as_of_date=as_of_date)
+    income_rows = stmts.get("income") or []
+    balance_rows = stmts.get("balance") or []
+    cashflow_rows = stmts.get("cashflow") or []
+    if not income_rows and not balance_rows and not cashflow_rows:
+        raise ValueError(f"未检索到股票 {clean_code} 的财务报表数据")
+
+    inc = income_rows[-1] if income_rows else {}
+    bal = balance_rows[-1] if balance_rows else {}
+    cf = cashflow_rows[-1] if cashflow_rows else {}
+
+    year = inc.get("year") or bal.get("year") or cf.get("year")
+    rtype = str(inc.get("report_type") or bal.get("report_type") or cf.get("report_type") or "").lower()
+    suffix_date, q_num = _REPORT_TYPE_MAP.get(rtype, ("12-31", "4"))
+    report_period = f"{year}-{suffix_date}" if year else str(inc.get("publish_date") or "")
+    hithink_report = f"{year}-{q_num}" if year else ""
+
+    # 并发补充同花顺当期/去年同期五类财务指标与合并利润表（用于研发费用率与毛利率同比）
+    ind_metrics: dict[str, float | None] = {}
+    prior_ind_metrics: dict[str, float | None] = {}
+    ht_incomes: list[dict[str, Any]] = []
+    if hithink_report and hithink_client.is_enabled:
+        prior_hithink_report = f"{int(year) - 1}-{q_num}" if year else ""
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_cur = pool.submit(
+                contextvars.copy_context().run,
+                hithink_client.fetch_financial_indicators,
+                clean_code,
+                hithink_report,
+            )
+            f_prev = (
+                pool.submit(
+                    contextvars.copy_context().run,
+                    hithink_client.fetch_financial_indicators,
+                    clean_code,
+                    prior_hithink_report,
+                )
+                if prior_hithink_report
+                else None
+            )
+            f_inc = pool.submit(
+                contextvars.copy_context().run,
+                hithink_client.fetch_income_statements,
+                clean_code,
+                period="quarterly",
+                limit=8,
+                as_of_date=as_of_date,
+            )
+            ind_metrics = f_cur.result()
+            prior_ind_metrics = f_prev.result() if f_prev is not None else {}
+            ht_incomes = f_inc.result()
+
+    rev_yuan = _to_float(inc.get("t_revenue"))
+    cost_yuan = _to_float(inc.get("cost"))
+    n_profit_yuan = _to_float(inc.get("parcomp_n_profit")) or _to_float(inc.get("n_profit"))
+    ocf_yuan = _to_float(cf.get("net_oper_cash_flow"))
+    t_assets_yuan = _to_float(bal.get("t_assets"))
+
+    total_revenue_bn = round(rev_yuan / 1e8, 2) if rev_yuan is not None else None
+    operating_cash_flow_bn = round(ocf_yuan / 1e8, 2) if ocf_yuan is not None else None
+
+    revenue_growth_yoy = (
+        round(v, 2)
+        if (v := _to_float(ind_metrics.get("calculate_operating_income_yoy_growth_ratio"))) is not None
+        else (round(v, 2) if (v := _to_float(inc.get("t_revenue_yoy"))) is not None else None)
+    )
+    net_profit_growth_yoy = (
+        round(v, 2)
+        if (v := _to_float(ind_metrics.get("calculate_parent_holder_net_profit_yoy_growth_ratio"))) is not None
+        else (
+            round(v, 2)
+            if (v := _to_float(inc.get("parcomp_n_profit_yoy")) or _to_float(inc.get("n_profit_yoy"))) is not None
+            else None
+        )
+    )
+
+    gross_margin = (
+        round(v, 2)
+        if (v := _to_float(ind_metrics.get("sale_gross_margin"))) is not None
+        else (
+            round((rev_yuan - cost_yuan) / rev_yuan * 100.0, 2)
+            if (rev_yuan and rev_yuan > 0 and cost_yuan is not None)
+            else None
+        )
+    )
+    gross_margin_diff_yoy: float | None = None
+    if gross_margin is not None:
+        prior_gm = _to_float(prior_ind_metrics.get("sale_gross_margin"))
+        if prior_gm is None and year is not None:
+            for row in income_rows:
+                if row.get("year") == int(year) - 1 and str(row.get("report_type") or "").lower() == rtype:
+                    p_rev = _to_float(row.get("t_revenue"))
+                    p_cost = _to_float(row.get("cost"))
+                    if p_rev and p_rev > 0 and p_cost is not None:
+                        prior_gm = (p_rev - p_cost) / p_rev * 100.0
+                    break
+        if prior_gm is not None:
+            gross_margin_diff_yoy = round(gross_margin - prior_gm, 2)
+
+    rd_expense_ratio: float | None = None
+    if year is not None and ht_incomes:
+        target_fp = f"Q{q_num}"
+        for row in ht_incomes:
+            if row.get("fiscal_year") == int(year) and str(row.get("fiscal_period") or "").upper() == target_fp:
+                rd_val = _to_float(row.get("research_and_development_expenses"))
+                op_inc = _to_float(row.get("operating_income"))
+                if rd_val is not None and op_inc and op_inc > 0:
+                    rd_expense_ratio = round(rd_val / op_inc * 100.0, 2)
+                break
+    net_margin = (
+        round(v, 2)
+        if (v := _to_float(ind_metrics.get("sale_net_interest_ratio"))) is not None
+        else (
+            round(n_profit_yuan / rev_yuan * 100.0, 2)
+            if (rev_yuan and rev_yuan > 0 and n_profit_yuan is not None)
+            else None
+        )
+    )
+    roe = round(v, 2) if (v := _to_float(ind_metrics.get("index_weighted_avg_roe"))) is not None else None
+    debt_to_assets = (
+        round(v, 2)
+        if (v := _to_float(ind_metrics.get("assets_debt_ratio"))) is not None
+        else (round(v, 2) if (v := _to_float(bal.get("asset_liability_ratio"))) is not None else None)
+    )
+    current_ratio = round(v, 2) if (v := _to_float(ind_metrics.get("current_ratio"))) is not None else None
+    asset_turnover = round(v, 2) if (v := _to_float(ind_metrics.get("total_assets_turnover_ratio"))) is not None else None
+    cash_to_profit_ratio = (
+        round(v / 100.0, 2)
+        if (v := _to_float(ind_metrics.get("net_profit_cash_content"))) is not None
+        else (
+            round(ocf_yuan / n_profit_yuan, 2)
+            if (ocf_yuan is not None and n_profit_yuan and n_profit_yuan > 0)
+            else None
+        )
+    )
+    equity_multiplier = (
+        round(1.0 / (1.0 - debt_to_assets / 100.0), 2)
+        if (debt_to_assets is not None and debt_to_assets < 100.0)
+        else None
+    )
+
+    # 拉取 5 年每日估值序列计算分位数
+    pe_ttm = pb = ps_ttm = market_cap_bn = latest_price = None
+    pe_percentile_5y = pb_percentile_5y = pe_ttm_date = pe_ttm_source = None
+    try:
+        val_rows = ftshare_client.fetch_stock_valuation_history(clean_code, years=5, as_of_date=as_of_date)
+    except Exception as exc:
+        logger.warning("获取 %s 5年估值历史失败: %s", clean_code, exc)
+        val_rows = []
+    if val_rows:
+        latest_val = val_rows[-1]
+        pe_ttm = round(v, 2) if (v := _to_float(latest_val.get("pe_ttm"))) is not None else None
+        pb = round(v, 2) if (v := _to_float(latest_val.get("pb_mrq"))) is not None else None
+        ps_ttm = round(v, 2) if (v := _to_float(latest_val.get("ps_ttm"))) is not None else None
+        mcap = _to_float(latest_val.get("total_market_cap"))
+        market_cap_bn = round(mcap / 1e8, 2) if mcap is not None and mcap > 0 else None
+        latest_price = _to_float(latest_val.get("close_price"))
+        pe_ttm_date = str(latest_val.get("trade_date") or "") or None
+        pe_ttm_source = "FtShare" if pe_ttm is not None else None
+
+        pe_series = pd.Series([_to_float(r.get("pe_ttm")) for r in val_rows], dtype="float64")
+        pb_series = pd.Series([_to_float(r.get("pb_mrq")) for r in val_rows], dtype="float64")
+        if pe_ttm is not None:
+            pe_percentile_5y = _calculate_percentile(pe_series, pe_ttm)
+        if pb is not None:
+            pb_percentile_5y = _calculate_percentile(pb_series, pb)
+
+    if asset_turnover is None and t_assets_yuan and t_assets_yuan > 0 and market_cap_bn and ps_ttm and ps_ttm > 0:
+        asset_turnover = round((market_cap_bn / ps_ttm) / (t_assets_yuan / 1e8), 2)
+
+    roe_ttm = round(pb / pe_ttm * 100.0, 2) if (pe_ttm and pe_ttm > 0 and pb and pb > 0) else None
+    dividend_yield = _compute_dividend_yield(clean_code, latest_price, as_of_date)
+
+    fact = FundamentalFact(
+        stock_code=display_name,
+        pe_ttm_source=pe_ttm_source,
+        pe_ttm_date=pe_ttm_date,
+        industry=industry,
+        report_period=report_period,
+        market_cap_bn=market_cap_bn,
+        pe_ttm=pe_ttm,
+        pe_percentile_5y=pe_percentile_5y,
+        pb=pb,
+        pb_percentile_5y=pb_percentile_5y,
+        ps_ttm=ps_ttm,
+        dividend_yield=dividend_yield,
+        roe=roe,
+        roe_ttm=roe_ttm,
+        asset_turnover=asset_turnover,
+        equity_multiplier=equity_multiplier,
+        gross_margin=gross_margin,
+        gross_margin_diff_yoy=gross_margin_diff_yoy,
+        net_margin=net_margin,
+        total_revenue_bn=total_revenue_bn,
+        revenue_growth_yoy=revenue_growth_yoy,
+        net_profit_growth_yoy=net_profit_growth_yoy,
+        deducted_np_growth_yoy=None,
+        latest_q_deducted_np_yoy=None,
+        debt_to_assets=debt_to_assets,
+        current_ratio=current_ratio,
+        interest_bearing_debt_ratio=None,
+        operating_cash_flow_bn=operating_cash_flow_bn,
+        cash_to_profit_ratio=cash_to_profit_ratio,
+        rd_expense_ratio=rd_expense_ratio,
+        summary="",
+    )
+    fact.summary = _build_fundamental_summary(fact)
+    extra_notes: list[str] = []
+    if (deduct_roe := _to_float(ind_metrics.get("index_deduct_weighted_avg_roe"))) is not None:
+        extra_notes.append(f"扣非加权ROE={round(deduct_roe, 2)}%")
+    if (quick_ratio := _to_float(ind_metrics.get("quick_ratio"))) is not None:
+        extra_notes.append(f"速动比率={round(quick_ratio, 2)}")
+    if extra_notes:
+        fact.summary = f"{fact.summary} {'，'.join(extra_notes)}。"
+    return fact
+
+
 def fetch_fundamental_fact(
     stock_code: str,
     df_abstract: pd.DataFrame | None = None,
@@ -256,20 +504,19 @@ def fetch_fundamental_fact(
     df_benefit: pd.DataFrame | None = None,
     stock_name: str | None = None,
     industry: str | None = None,
+    as_of_date: str | None = None,
 ) -> FundamentalFact:
     """获取标的基本面财务与估值指标，组装 FundamentalFact 实体。"""
     clean_code = normalize_stock_code(stock_code)
     display_name = f"{clean_code} {stock_name}" if stock_name else clean_code
 
     if df_abstract is None:
-        try:
-            raw_abstract = ak.stock_financial_abstract_ths(symbol=clean_code, indicator="按报告期")
-        except Exception as exc:
-            raise RuntimeError(f"获取股票 {clean_code} 财务摘要失败: {exc}") from exc
-    else:
-        raw_abstract = df_abstract.copy()
+        if not ftshare_client.is_enabled:
+            raise RuntimeError("未配置 FTSHARE_API_KEY，无法获取基本面财务数据")
+        return _fetch_from_ftshare(clean_code, display_name, industry, as_of_date)
 
-    if raw_abstract is None or raw_abstract.empty:
+    raw_abstract = df_abstract.copy()
+    if raw_abstract.empty:
         raise ValueError(f"未检索到股票 {clean_code} 的财务摘要数据")
 
     latest_row = raw_abstract.iloc[-1]
@@ -296,21 +543,9 @@ def fetch_fundamental_fact(
     cfps = _parse_percentage(latest_row.get("每股经营现金流"))
     cash_to_profit_ratio = round(cfps / eps, 2) if (eps is not None and cfps is not None and eps > 0) else None
 
-    raw_value = _load_optional_df(df_value, lambda: ak.stock_value_em(symbol=clean_code))
-    val_metrics = _extract_valuation_metrics(
-        raw_value,
-        source_label="东方财富" if df_value is None else "传入数据",
-        cfps=cfps,
-    )
-
-    raw_debt = _load_optional_df(df_debt, lambda: ak.stock_financial_debt_ths(symbol=clean_code, indicator="按报告期"))
-    tot_assets_bn, interest_bearing_debt_ratio = _extract_debt_metrics(raw_debt, report_period)
-
-    raw_benefit = _load_optional_df(
-        df_benefit,
-        lambda: ak.stock_financial_benefit_ths(symbol=clean_code, indicator="按报告期"),
-    )
-    rd_expense_ratio = _extract_rd_expense_ratio(raw_benefit, report_period, total_revenue_bn)
+    val_metrics = _extract_valuation_metrics(df_value, source_label="传入数据", cfps=cfps)
+    tot_assets_bn, interest_bearing_debt_ratio = _extract_debt_metrics(df_debt, report_period)
+    rd_expense_ratio = _extract_rd_expense_ratio(df_benefit, report_period, total_revenue_bn)
 
     pe_ttm, pb, ps_ttm = val_metrics["pe_ttm"], val_metrics["pb"], val_metrics["ps_ttm"]
     market_cap_bn = val_metrics["market_cap_bn"]
@@ -329,18 +564,11 @@ def fetch_fundamental_fact(
             factor = 2.0 if "0630" in report_period.replace("-", "") else 1.0
             asset_turnover = round(total_revenue_bn * factor / tot_assets_bn, 2)
 
-    iw_fund = (
-        iwencai_client.fetch_fundamental_enrichment(clean_code)
-        if (df_abstract is None and iwencai_client.is_enabled)
-        else None
-    )
-    resolved_industry = industry or (iw_fund.get("industry") if iw_fund else None)
-
     fact = FundamentalFact(
         stock_code=display_name,
         pe_ttm_source=val_metrics["pe_ttm_source"],
         pe_ttm_date=val_metrics["pe_ttm_date"],
-        industry=resolved_industry,
+        industry=industry,
         report_period=report_period,
         market_cap_bn=market_cap_bn,
         pe_ttm=pe_ttm,
@@ -348,7 +576,7 @@ def fetch_fundamental_fact(
         pb=pb,
         pb_percentile_5y=val_metrics["pb_percentile_5y"],
         ps_ttm=ps_ttm,
-        dividend_yield=_extract_dividend_yield(clean_code),
+        dividend_yield=None,
         roe=roe,
         roe_ttm=roe_ttm,
         asset_turnover=asset_turnover,
@@ -367,9 +595,6 @@ def fetch_fundamental_fact(
         operating_cash_flow_bn=val_metrics["operating_cash_flow_bn"],
         cash_to_profit_ratio=cash_to_profit_ratio,
         rd_expense_ratio=rd_expense_ratio,
-        industry_pe_median=iw_fund.get("industry_pe_median") if iw_fund else None,
-        consensus_summary=iw_fund.get("consensus_summary") if iw_fund else None,
-        governance_and_business=iw_fund.get("governance_and_business") if iw_fund else None,
         summary="",
     )
     fact.summary = _build_fundamental_summary(fact)

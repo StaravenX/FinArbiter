@@ -1,6 +1,8 @@
 """行情获取与指标量化工具库。"""
 from fin_arbiter.research.data.chart import generate_candlestick_chart
 from fin_arbiter.research.data.financial_data import fetch_fundamental_fact
+from fin_arbiter.research.data.ftshare import FtShareClient, ftshare_client
+from fin_arbiter.research.data.hithink import HithinkClient, hithink_client
 from fin_arbiter.research.data.indicators import calculate_technical_indicators
 from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
@@ -11,7 +13,6 @@ from fin_arbiter.research.data.news_data import (
     fetch_news_fact,
     fetch_stock_news,
     fetch_stock_notices,
-    fetch_stock_researches,
 )
 from fin_arbiter.research.data.sentiment_data import (
     fetch_lhb_statistic,
@@ -30,6 +31,8 @@ from fin_arbiter.research.data.web_search import (
 
 __all__ = [
     "ExtractedWebFact",
+    "FtShareClient",
+    "HithinkClient",
     "RawSearchHit",
     "WebSearchResult",
     "WebSearchUnavailableError",
@@ -43,9 +46,10 @@ __all__ = [
     "fetch_stock_hot_rank",
     "fetch_stock_news",
     "fetch_stock_notices",
-    "fetch_stock_researches",
     "format_web_search_summary",
+    "ftshare_client",
     "generate_candlestick_chart",
+    "hithink_client",
     "normalize_stock_code",
     "run_web_fact_search",
     "to_market_symbol",

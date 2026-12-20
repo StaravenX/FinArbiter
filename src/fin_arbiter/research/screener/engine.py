@@ -3,24 +3,20 @@
 实现基于全市场行情快照的 0 Token 向量化多因子过滤、市场广度统计与中期趋势复筛。
 """
 
-import json
 import logging
-import math
-import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
 from math import isfinite
 from threading import Lock
 from typing import Any
 
 import pandas as pd
-import requests
 
+from fin_arbiter.research.data.ftshare import ftshare_client
 from fin_arbiter.research.data.indicators import _calculate_atr_14_pct, _calculate_rsi_14
 from fin_arbiter.research.data.market_data import fetch_daily_kline, normalize_stock_code
-from fin_arbiter.research.screener.industry import EastmoneyIndustryProvider
+from fin_arbiter.research.screener.industry import match_industry_mask
 from fin_arbiter.research.screener.schema import (
     FactorOperator,
     ScreenerFactorCriteria,
@@ -41,226 +37,14 @@ HISTORY_FACTORS = frozenset(
     }
 )
 
-SINA_STOCK_COUNT_URL = (
-    "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-    "Market_Center.getHQNodeStockCount?node=hs_a"
-)
-SINA_STOCK_PAGE_URL = (
-    "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-    "Market_Center.getHQNodeData"
-)
-SINA_QUOTE_URL = "https://hq.sinajs.cn/list="
-SINA_HEADERS = {"Referer": "https://finance.sina.com.cn/"}
-_SINA_TIMEOUT = (5, 15)
-_SINA_PAGE_SIZE = 80
-_SINA_DATE_BATCH_SIZE = 100
-_SYMBOL_PATTERN = re.compile(r"^(sh|sz|bj)(\d{6})$")
-_HQ_LINE_PATTERN = re.compile(r'var\s+hq_str_([a-zA-Z0-9]+)="([^"]*)";?')
 logger = logging.getLogger(__name__)
 
 
-def _safe_json_decode(text: str) -> Any:
-    """解析 JSON 字符串，非标准格式时回退 demjson 解码。"""
-    try:
-        return json.loads(text)
-    except Exception:
-        from akshare.utils import demjson
-
-        return demjson.decode(text)
-
-
-def _to_finite_float(value: Any) -> float | None:
-    """转换为有限浮点数，失败或非有限数值返回 None。"""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (ValueError, TypeError):
-        return None
-    return num if isfinite(num) else None
-
-
-def _fetch_sina_pages(session: requests.Session) -> list[dict[str, Any]]:
-    """分页抓取新浪全市场行情快照条目，跳过格式异常或重复的单条记录。"""
-    resp_count = session.get(SINA_STOCK_COUNT_URL, timeout=_SINA_TIMEOUT)
-    resp_count.raise_for_status()
-    count_data = _safe_json_decode(resp_count.text.strip())
-    try:
-        total_count = int(count_data)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"全市场股票总数格式异常: {count_data}") from exc
-    if total_count <= 0:
-        raise ValueError(f"全市场股票总数必须为正整数: {total_count}")
-
-    total_pages = math.ceil(total_count / _SINA_PAGE_SIZE)
-
-    def _fetch_single_page(page: int) -> list[dict[str, Any]]:
-        params = {
-            "page": str(page),
-            "num": str(_SINA_PAGE_SIZE),
-            "sort": "symbol",
-            "asc": 1,
-            "node": "hs_a",
-            "symbol": "",
-            "_s_r_a": "page",
-        }
-        resp_page = session.get(SINA_STOCK_PAGE_URL, params=params, timeout=_SINA_TIMEOUT)
-        resp_page.raise_for_status()
-        page_items = _safe_json_decode(resp_page.text.strip())
-        if not isinstance(page_items, list):
-            raise TypeError(f"第 {page} 页快照数据格式异常")
-        return page_items
-
-    if total_pages <= 1:
-        pages_results = [_fetch_single_page(1)]
-    else:
-        with ThreadPoolExecutor(max_workers=min(6, total_pages)) as pool:
-            pages_results = list(pool.map(_fetch_single_page, range(1, total_pages + 1)))
-
-    all_items: list[dict[str, Any]] = []
-    seen_symbols: set[str] = set()
-
-    for page, page_items in enumerate(pages_results, start=1):
-        if not page_items:
-            break
-
-        for item in page_items:
-            if not isinstance(item, dict):
-                logger.warning("第 %s 页包含非字典行情项，已跳过", page)
-                continue
-            sym = str(item.get("symbol", "")).strip().lower()
-            code = str(item.get("code", "")).strip()
-            matched = _SYMBOL_PATTERN.match(sym)
-            if not matched or matched.group(2) != code:
-                logger.warning("跳过标识与代码不匹配记录: symbol=%s, code=%s", sym, code)
-                continue
-            if sym in seen_symbols:
-                logger.warning("跳过重复股票标识: %s", sym)
-                continue
-            seen_symbols.add(sym)
-            all_items.append(item)
-
-    return all_items
-
-
-def _fetch_sina_trade_dates(session: requests.Session, symbols: list[str]) -> dict[str, str]:
-    """分批并发从新浪实时行情接口提取交易日期，单只日期缺失或格式异常时跳过。"""
-    if not symbols:
-        return {}
-
-    def _fetch_batch(batch: list[str]) -> dict[str, str]:
-        url = f"{SINA_QUOTE_URL}{','.join(batch)}"
-        resp_quote = None
-        for attempt in range(3):
-            try:
-                resp_quote = session.get(url, headers=SINA_HEADERS, timeout=_SINA_TIMEOUT)
-                resp_quote.raise_for_status()
-                break
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                if attempt == 2:
-                    raise RuntimeError("新浪行情日期接口连接失败，已尝试 3 次") from exc
-                logger.warning("新浪行情日期接口连接失败，正在重试 (%s/3)", attempt + 1)
-                time.sleep(0.5 * (2**attempt))
-
-        assert resp_quote is not None
-        content_text = resp_quote.content.decode("gb18030", errors="replace")
-        batch_found: dict[str, str] = {}
-        for match in _HQ_LINE_PATTERN.finditer(content_text):
-            q_sym = match.group(1).lower()
-            q_val = match.group(2).strip()
-            fields = q_val.split(",") if q_val else []
-            if len(fields) <= 30:
-                logger.warning("跳过字段不完整的行情日期行: %s", q_sym)
-                continue
-            date_raw = fields[30].strip()
-            try:
-                batch_found[q_sym] = date.fromisoformat(date_raw).isoformat()
-            except ValueError:
-                logger.warning("跳过非法交易日期 %s: %s", q_sym, date_raw)
-
-        batch_dates: dict[str, str] = {}
-        for sym in batch:
-            if sym in batch_found:
-                batch_dates[sym] = batch_found[sym]
-            else:
-                logger.warning("批次未返回股票 %s 的行情日期", sym)
-        return batch_dates
-
-    batches = [
-        symbols[idx : idx + _SINA_DATE_BATCH_SIZE]
-        for idx in range(0, len(symbols), _SINA_DATE_BATCH_SIZE)
-    ]
-    if len(batches) == 1:
-        return _fetch_batch(batches[0])
-
-    symbol_dates: dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=min(6, len(batches))) as pool:
-        for batch_dates in pool.map(_fetch_batch, batches):
-            symbol_dates.update(batch_dates)
-    return symbol_dates
-
-
-def _build_sina_records(
-    items: list[dict[str, Any]],
-    symbol_dates: dict[str, str],
-) -> list[dict[str, Any]]:
-    """清洗并构建标准化行情记录，单只关键字段异常时记录日志并跳过。"""
-    records: list[dict[str, Any]] = []
-    for item in items:
-        sym = str(item.get("symbol", "")).strip().lower()
-        code = str(item.get("code", "")).strip()
-        current_price = _to_finite_float(item.get("trade"))
-        pct_change = _to_finite_float(item.get("changepercent"))
-        if not code or current_price is None or pct_change is None:
-            logger.warning("跳过核心行情字段缺失或非法股票: %s", sym or code)
-            continue
-
-        name = str(item.get("name") or "").strip() or code
-        mktcap = _to_finite_float(item.get("mktcap"))
-        nmc = _to_finite_float(item.get("nmc"))
-        high = _to_finite_float(item.get("high"))
-        low = _to_finite_float(item.get("low"))
-        settlement = _to_finite_float(item.get("settlement"))
-        amplitude_1d = (
-            round((high - low) / settlement * 100.0, 2)
-            if high is not None and low is not None and settlement is not None and settlement > 0 and high >= low
-            else None
-        )
-        records.append(
-            {
-                "stock_code": code,
-                "stock_name": name,
-                "current_price": current_price,
-                "pct_change_1d": pct_change,
-                "amount": _to_finite_float(item.get("amount")),
-                "volume": _to_finite_float(item.get("volume")),
-                "turnover_rate": _to_finite_float(item.get("turnoverratio")),
-                "pe_ttm": _to_finite_float(item.get("per")),
-                "pb": _to_finite_float(item.get("pb")),
-                "market_cap_bn": round(mktcap / 10000.0, 2) if mktcap is not None and mktcap > 0 else None,
-                "float_market_cap_bn": round(nmc / 10000.0, 2) if nmc is not None and nmc > 0 else None,
-                "amplitude_1d": amplitude_1d,
-                "snapshot_trade_date": symbol_dates.get(sym),
-            }
-        )
-    return records
-
-
-def _fetch_sina_market_snapshot() -> pd.DataFrame:
-    """从新浪行情中心抓取 A 股全市场快照并补充交易日数据。"""
-    with requests.Session() as session:
-        items = _fetch_sina_pages(session)
-        symbols = [str(item["symbol"]).lower() for item in items]
-        symbol_dates = _fetch_sina_trade_dates(session, symbols)
-        records = _build_sina_records(items, symbol_dates)
-
-    if not records:
-        raise ValueError("未解析到有效全市场行情记录")
-
-    df = pd.DataFrame(records)
-    df.attrs["source"] = "新浪"
-    df.attrs["pe_basis"] = "STATIC"
-    return df
+def _fetch_ftshare_market_snapshot(trade_date: str | None = None) -> pd.DataFrame:
+    """从 FtShare 获取指定交易日（默认最近交易日）的全市场行情与估值快照。"""
+    if not ftshare_client.is_enabled:
+        raise MarketSnapshotUnavailableError("未配置 FTSHARE_API_KEY，无法获取全市场行情快照")
+    return ftshare_client.fetch_market_snapshot(trade_date=trade_date)
 
 
 class MarketSnapshotUnavailableError(RuntimeError):
@@ -278,7 +62,6 @@ class QuantScreenerEngine:
         trend_cache_ttl_seconds: int | None = None,
         history_days: int = 180,
         kline_fetcher: Callable[[str], pd.DataFrame] | None = None,
-        industry_provider: EastmoneyIndustryProvider | None = None,
     ) -> None:
         if type(trend_pool_limit) is not int or trend_pool_limit <= 0:
             raise ValueError("trend_pool_limit 必须为正整数")
@@ -292,7 +75,6 @@ class QuantScreenerEngine:
         )
         self.history_days = history_days
         self._kline_fetcher = kline_fetcher
-        self.industry_provider = industry_provider or EastmoneyIndustryProvider()
         self._cached_market_df: pd.DataFrame | None = None
         self._cache_timestamp: float = 0.0
         self._cache_lock = Lock()
@@ -300,10 +82,26 @@ class QuantScreenerEngine:
         self._trend_cache_lock = Lock()
         self._stock_locks: dict[str, Lock] = {}
 
-    def get_market_snapshot(self, custom_df: pd.DataFrame | None = None) -> pd.DataFrame:
-        """获取全市场行情快照 DataFrame，支持内存缓存与自定义数据注入。"""
+    def get_market_snapshot(
+        self,
+        custom_df: pd.DataFrame | None = None,
+        *,
+        trade_date: str | None = None,
+    ) -> pd.DataFrame:
+        """获取全市场行情快照 DataFrame，支持内存缓存、历史 trade_date 与自定义数据注入。"""
         if custom_df is not None:
             return self._standardize_dataframe(custom_df)
+
+        if trade_date:
+            try:
+                raw_df = _fetch_ftshare_market_snapshot(trade_date=trade_date)
+            except MarketSnapshotUnavailableError:
+                raise
+            except Exception as exc:
+                raise MarketSnapshotUnavailableError(f"全市场历史行情快照获取失败: {exc}") from exc
+            if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+                raise MarketSnapshotUnavailableError(f"未获取到 {trade_date} 全市场行情快照")
+            return self._standardize_dataframe(raw_df)
 
         with self._cache_lock:
             now = time.monotonic()
@@ -311,7 +109,7 @@ class QuantScreenerEngine:
                 return self._cached_market_df.copy()
 
             try:
-                raw_df = _fetch_sina_market_snapshot()
+                raw_df = _fetch_ftshare_market_snapshot()
             except MarketSnapshotUnavailableError:
                 raise
             except Exception as exc:
@@ -558,24 +356,14 @@ class QuantScreenerEngine:
             "unavailable_reasons": {},
         }
 
+    @staticmethod
     def _filter_by_industry(
-        self,
         df: pd.DataFrame,
         target_industry: str,
     ) -> tuple[pd.Series, str | None, str | None]:
-        """按表内行业列或东方财富行业成份股构造过滤掩码。"""
-        ind = target_industry.strip()
-        has_industry_col = (
-            "industry" in df.columns
-            and df["industry"].fillna("").astype(str).str.strip().ne("").all()
-        )
-        if has_industry_col:
-            mask = df["industry"].astype(str).str.contains(ind, case=False, na=False, regex=False)
-            return mask, ind, df.attrs.get("source")
-
-        resolved_name, member_codes = self.industry_provider.get_industry_members(ind)
-        mask = df["stock_code"].isin(member_codes)
-        return mask, resolved_name, getattr(self.industry_provider, "source_name", "东方财富")
+        """基于快照内置行业与概念字段构造过滤掩码。"""
+        mask, resolved_name = match_industry_mask(df, target_industry)
+        return mask, resolved_name, df.attrs.get("source") or "FtShare"
 
     @staticmethod
     def _build_candidates(
