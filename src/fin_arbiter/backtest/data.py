@@ -2,20 +2,37 @@
 
 from __future__ import annotations
 
+import contextvars
+import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from fin_arbiter.backtest.schema import (
     BacktestDataBundle,
+    BacktestMode,
     CorporateAction,
+    CorporateActionType,
+    FeeSchedule,
     MarketDailyBar,
     StockTradingRule,
+    TradingCalendarDay,
+)
+from fin_arbiter.research.data.ftshare import _to_float, ftshare_client
+from fin_arbiter.research.data.market_data import (
+    fetch_daily_kline,
+    fetch_index_daily_kline,
+    normalize_stock_code,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_MARKET_OPEN_CST = time(9, 30, 0)
+_MARKET_CLOSE_CST = time(15, 0, 0)
+_QUANT_01 = Decimal("0.01")
+logger = logging.getLogger(__name__)
 
 
 class DataValidationError(ValueError):
@@ -215,3 +232,304 @@ class IndexedDataBundle:
             ):
                 return previous.close_price, True, day.trade_date
         return None, False, None
+
+
+def _limit_ratio(stock_code: str) -> Decimal:
+    if stock_code.startswith(("688", "300", "301")):
+        return Decimal("0.20")
+    if stock_code.startswith(("8", "4", "92")):
+        return Decimal("0.30")
+    return Decimal("0.10")
+
+
+def _round_price(value: Decimal) -> Decimal:
+    return max(_QUANT_01, value.quantize(_QUANT_01, rounding=ROUND_HALF_UP))
+
+
+def _default_fee_schedule() -> FeeSchedule:
+    return FeeSchedule(
+        commission_rate=Decimal("0.00025"),
+        min_commission=Decimal(5),
+        transfer_fee_rate=Decimal("0.00001"),
+        stamp_tax_rate=Decimal("0.0005"),
+        buy_slippage_bps=Decimal(5),
+        sell_slippage_bps=Decimal(5),
+        buy_slippage_ticks=0,
+        sell_slippage_ticks=0,
+    )
+
+
+def _default_trading_rule(stock_code: str) -> StockTradingRule:
+    return StockTradingRule(
+        stock_code=stock_code,
+        min_buy_quantity=100,
+        step_size=100,
+        sell_step_size=100,
+        price_tick=_QUANT_01,
+        t_plus=1,
+        allow_odd_lot_sell=True,
+        published_at=datetime(2000, 1, 1, tzinfo=UTC),
+        effective_from=date(2000, 1, 1),
+    )
+
+
+def _build_corporate_actions(
+    stock_codes: list[str],
+    start_day: date,
+    end_day: date,
+) -> list[CorporateAction]:
+    """从 FtShare 分红记录补充模拟区间内的现金分红与送转事件。"""
+    if not ftshare_client.is_enabled:
+        return []
+    actions: list[CorporateAction] = []
+    for code in stock_codes:
+        try:
+            divs = ftshare_client.fetch_dividends(code, as_of_date=end_day.isoformat())
+        except Exception as exc:
+            logger.debug("获取 %s 除权分红跳过: %s", code, exc)
+            continue
+        for idx, row in enumerate(divs):
+            ex_raw = str(row.get("ex_dividend_date") or "").strip()[:10]
+            ann_raw = str(row.get("ann_date") or "").strip()[:10]
+            if not ex_raw or not ann_raw:
+                continue
+            try:
+                ex_date = date.fromisoformat(ex_raw)
+                ann_date = date.fromisoformat(ann_raw)
+            except ValueError:
+                continue
+            if not (start_day < ex_date <= end_day):
+                continue
+            record_date = ex_date - timedelta(days=1)
+            payable_date = ex_date
+            cash_per_10 = _to_float(row.get("cash_dividend_ratio")) or 0.0
+            bonus_per_10 = (_to_float(row.get("bonus_issue_ratio")) or 0.0) + (
+                _to_float(row.get("bonus_issue_from_capital_reserves_ratio")) or 0.0
+            )
+            if cash_per_10 <= 0 and bonus_per_10 <= 0:
+                continue
+            cash_ps = Decimal(str(round(cash_per_10 / 10.0, 6)))
+            split_ratio = Decimal(str(round(bonus_per_10 / 10.0, 6)))
+            if cash_ps > 0 and split_ratio > 0:
+                act_type = CorporateActionType.DIVIDEND_AND_SPLIT
+            elif split_ratio > 0:
+                act_type = CorporateActionType.STOCK_SPLIT
+            else:
+                act_type = CorporateActionType.CASH_DIVIDEND
+            ann_dt = datetime.combine(min(ann_date, record_date), time.min, SHANGHAI).astimezone(UTC)
+            actions.append(
+                CorporateAction(
+                    action_id=f"{code}-{ex_date.isoformat()}-{idx}",
+                    stock_code=code,
+                    action_type=act_type,
+                    announcement_at=ann_dt,
+                    record_date=record_date,
+                    ex_date=ex_date,
+                    payable_date=payable_date,
+                    listing_date=ex_date if split_ratio > 0 else None,
+                    cash_dividend_per_share=cash_ps,
+                    stock_split_ratio=split_ratio,
+                    source_version="ftshare",
+                )
+            )
+    return actions
+
+
+def build_auto_data_bundle(
+    mode: BacktestMode,
+    sources: dict[str, Any],
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    initial_positions: list[dict[str, Any]] | None = None,
+) -> BacktestDataBundle:
+    """根据账户流水或决策档案自动拉取未复权日 K、交易日历、涨跌停与除权事件。"""
+    today_cst = datetime.now(SHANGHAI).date()
+    codes_set: set[str] = set()
+    event_dates: list[date] = []
+
+    if mode == BacktestMode.LEDGER_REPLAY:
+        entries = sources.get("entries") or []
+        if not entries:
+            raise DataValidationError("账户尚无成交流水，无法执行净值回放")
+        for entry in entries:
+            raw_code = entry.get("stock_code")
+            if raw_code:
+                codes_set.add(normalize_stock_code(str(raw_code)))
+            if entry.get("occurred_at"):
+                event_dates.append(aware(entry["occurred_at"]).astimezone(SHANGHAI).date())
+    else:
+        for pos in initial_positions or []:
+            if pos.get("stock_code"):
+                codes_set.add(normalize_stock_code(str(pos["stock_code"])))
+        for item in sources.get("decisions") or []:
+            dec = item.get("decision") or {}
+            if dec.get("stock_code"):
+                codes_set.add(normalize_stock_code(str(dec["stock_code"])))
+            sig_at = resolve_signal_time(dec, item.get("research") or {})
+            event_dates.append(sig_at.astimezone(SHANGHAI).date())
+
+    eff_start = start_date or (min(event_dates) if event_dates else today_cst - timedelta(days=30))
+    eff_end = end_date or max(today_cst, max(event_dates, default=eff_start))
+    if eff_start > eff_end:
+        raise DataValidationError("回测区间起止日期倒置")
+
+    stock_codes = sorted(codes_set)
+    span_days = max((eff_end - eff_start).days + 30, 60)
+
+    stock_frames: dict[str, Any] = {}
+    if stock_codes:
+        with ThreadPoolExecutor(max_workers=min(4, len(stock_codes))) as pool:
+            futs = {
+                code: pool.submit(
+                    contextvars.copy_context().run,
+                    fetch_daily_kline,
+                    code,
+                    days=span_days,
+                    adjust="",
+                    as_of_date=eff_end.isoformat(),
+                )
+                for code in stock_codes
+            }
+            for code, fut in futs.items():
+                stock_frames[code] = fut.result()
+
+    trade_date_set: set[date] = set()
+    if ftshare_client.is_enabled:
+        try:
+            cal_list = ftshare_client.fetch_trading_calendar(eff_start - timedelta(days=10), eff_end)
+            for ds in cal_list:
+                d_obj = date.fromisoformat(ds)
+                if eff_start <= d_obj <= eff_end:
+                    trade_date_set.add(d_obj)
+        except Exception as exc:
+            logger.debug("FtShare 交易日历获取失败，回退至行情日期推导: %s", exc)
+
+    if not trade_date_set:
+        idx_df = fetch_index_daily_kline("sh000300", days=span_days)
+        if idx_df is not None and not idx_df.empty:
+            for ds in idx_df["date"].astype(str):
+                d_obj = date.fromisoformat(ds[:10])
+                if eff_start <= d_obj <= eff_end:
+                    trade_date_set.add(d_obj)
+        for frame in stock_frames.values():
+            if frame is not None and not frame.empty:
+                for ds in frame["date"].astype(str):
+                    d_obj = date.fromisoformat(ds[:10])
+                    if eff_start <= d_obj <= eff_end:
+                        trade_date_set.add(d_obj)
+    if not trade_date_set:
+        cur = eff_start
+        while cur <= eff_end:
+            if cur.weekday() < 5:
+                trade_date_set.add(cur)
+            cur += timedelta(days=1)
+
+    calendar_days: list[TradingCalendarDay] = []
+    cur = eff_start
+    while cur <= eff_end:
+        is_td = cur in trade_date_set
+        calendar_days.append(
+            TradingCalendarDay(
+                trade_date=cur,
+                is_trading_day=is_td,
+                open_time=datetime.combine(cur, _MARKET_OPEN_CST, SHANGHAI).astimezone(UTC) if is_td else None,
+                close_time=datetime.combine(cur, _MARKET_CLOSE_CST, SHANGHAI).astimezone(UTC) if is_td else None,
+            )
+        )
+        cur += timedelta(days=1)
+
+    bars: list[MarketDailyBar] = []
+    rules: list[StockTradingRule] = []
+    trading_dates_sorted = sorted(trade_date_set)
+
+    for code in stock_codes:
+        rules.append(_default_trading_rule(code))
+        frame = stock_frames.get(code)
+        ratio = _limit_ratio(code)
+        row_by_date: dict[date, Any] = {}
+        prev_close: Decimal | None = None
+        if frame is not None and not frame.empty:
+            for _, row in frame.iterrows():
+                d_obj = date.fromisoformat(str(row["date"])[:10])
+                if d_obj < eff_start:
+                    c_val = _to_float(row.get("close"))
+                    if c_val and c_val > 0:
+                        prev_close = Decimal(str(round(c_val, 4)))
+                elif d_obj <= eff_end:
+                    row_by_date[d_obj] = row
+
+        for td in trading_dates_sorted:
+            open_utc = datetime.combine(td, _MARKET_OPEN_CST, SHANGHAI).astimezone(UTC)
+            close_utc = datetime.combine(td, _MARKET_CLOSE_CST, SHANGHAI).astimezone(UTC)
+            row = row_by_date.get(td)
+            if row is None:
+                bars.append(
+                    MarketDailyBar(
+                        trade_date=td,
+                        stock_code=code,
+                        is_suspended=True,
+                        has_price_limit=False,
+                        status_available_at=open_utc,
+                    )
+                )
+                continue
+            op = _to_float(row.get("open"))
+            hp = _to_float(row.get("high"))
+            lp = _to_float(row.get("low"))
+            cp = _to_float(row.get("close"))
+            vol = _to_float(row.get("volume"))
+            if None in (op, hp, lp, cp) or min(op, hp, lp, cp) <= 0:
+                bars.append(
+                    MarketDailyBar(
+                        trade_date=td,
+                        stock_code=code,
+                        is_suspended=True,
+                        has_price_limit=False,
+                        status_available_at=open_utc,
+                    )
+                )
+                continue
+            op_d = _round_price(Decimal(str(op)))
+            hp_d = _round_price(Decimal(str(hp)))
+            lp_d = _round_price(Decimal(str(lp)))
+            cp_d = _round_price(Decimal(str(cp)))
+            if lp_d > hp_d:
+                lp_d, hp_d = hp_d, lp_d
+            base_px = prev_close or op_d
+            lim_up = max(hp_d, _round_price(base_px * (Decimal(1) + ratio)))
+            lim_down = min(lp_d, _round_price(base_px * (Decimal(1) - ratio)))
+            bars.append(
+                MarketDailyBar(
+                    trade_date=td,
+                    stock_code=code,
+                    open_price=op_d,
+                    high_price=hp_d,
+                    low_price=lp_d,
+                    close_price=cp_d,
+                    volume=max(0, int(vol or 0)),
+                    is_suspended=False,
+                    has_price_limit=True,
+                    limit_up_price=lim_up,
+                    limit_down_price=lim_down,
+                    open_available_at=open_utc,
+                    close_available_at=close_utc,
+                    status_available_at=open_utc,
+                )
+            )
+            prev_close = cp_d
+
+    corporate_actions = (
+        _build_corporate_actions(stock_codes, eff_start, eff_end)
+        if mode == BacktestMode.DECISION_SIMULATION
+        else []
+    )
+    return BacktestDataBundle(
+        bundle_version=f"auto-{eff_start.isoformat()}-{eff_end.isoformat()}",
+        price_basis="UNADJUSTED",
+        calendar=calendar_days,
+        bars=bars,
+        rules=rules,
+        fee_schedule=_default_fee_schedule(),
+        corporate_actions=corporate_actions,
+    )

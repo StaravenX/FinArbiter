@@ -200,7 +200,8 @@ class CreateBacktestRunRequest(BaseSchema):
     initial_positions: list[InitialPositionInput] = Field(default_factory=list, max_length=100)
     start_date: date | None = None
     end_date: date | None = None
-    data_bundle: BacktestDataBundle
+    data_bundle: BacktestDataBundle | None = None
+    save_as_account_name: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def validate_mode(self) -> CreateBacktestRunRequest:
@@ -210,11 +211,15 @@ class CreateBacktestRunRequest(BaseSchema):
             raise ValueError("重复期初持仓")
         if len(set(self.decision_ids)) != len(self.decision_ids):
             raise ValueError("重复评估结果")
+        save_name = (self.save_as_account_name or "").strip()
         if self.mode == BacktestMode.LEDGER_REPLAY:
             if self.account_id is None or self.decision_ids or self.initial_positions:
                 raise ValueError("账本回放需要账户，评估结果和期初持仓由账本提供")
+            if save_name:
+                raise ValueError("账本回放模式不支持另存为回测账本")
         elif not self.decision_ids or self.account_id:
             raise ValueError("决策模拟须提供评估结果 ID，账户须为空")
+        self.save_as_account_name = save_name or None
         return self
 
 

@@ -47,6 +47,7 @@ class TechnicalAnalyst:
         days: int = 180,
         df: pd.DataFrame | None = None,
         generate_chart: bool = False,
+        as_of_date: str | None = None,
     ) -> TechnicalFact:
         """执行技术面研判流水线。
 
@@ -55,6 +56,7 @@ class TechnicalAnalyst:
             days: 获取的历史日K线天数，默认 180 天。
             df: 可选的预取/模拟 DataFrame。若为 None 则通过网络接口获取。
             generate_chart: 是否生成并保存K线走势图，默认 False。
+            as_of_date: 可选的历史基准日（YYYY-MM-DD），用于严格 PIT 截断。
 
         Returns:
             结构化 TechnicalFact 实体。
@@ -62,7 +64,7 @@ class TechnicalAnalyst:
         clean_code = normalize_stock_code(stock_code)
 
         if df is None:
-            kline_df = fetch_daily_kline(clean_code, days=days)
+            kline_df = fetch_daily_kline(clean_code, days=days, as_of_date=as_of_date)
         else:
             kline_df = df.copy()
 
@@ -103,6 +105,7 @@ class TechnicalAnalystAgent:
         days: int = 180,
         df: pd.DataFrame | None = None,
         generate_chart: bool = False,
+        as_of_date: str | None = None,
     ) -> tuple[TechnicalFact, TechnicalReport]:
         """执行端到端技术研判：采掘事实 -> LLM 批判性推演 -> 产出结构化研报。"""
         fact = self.worker.analyze(
@@ -110,6 +113,7 @@ class TechnicalAnalystAgent:
             days=days,
             df=df,
             generate_chart=generate_chart,
+            as_of_date=as_of_date,
         )
         report = self.reason(fact)
         return fact, report

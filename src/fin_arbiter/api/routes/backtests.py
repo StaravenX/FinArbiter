@@ -69,12 +69,19 @@ def create_backtest_run_endpoint(
 def list_backtest_runs_endpoint(
     session: Annotated[Session, Depends(get_portfolio_db)],
     mode: Annotated[BacktestMode | None, Query(description="回测模式过滤")] = None,
+    account_id: Annotated[uuid.UUID | None, Query(description="关联账本账户 ID 过滤")] = None,
     limit: Annotated[int, Query(ge=1, le=100, description="分页条数限制 (1-100)")] = 20,
     offset: Annotated[int, Query(ge=0, description="分页偏移量 (>=0)")] = 0,
 ) -> ApiResponse[list[BacktestRunSummaryResponse]]:
     """分页查询回测运行记录列表。"""
     with _map_backtest_errors():
-        runs = list_backtest_runs(session=session, mode=mode, limit=limit, offset=offset)
+        runs = list_backtest_runs(
+            session=session,
+            mode=mode,
+            account_id=account_id,
+            limit=limit,
+            offset=offset,
+        )
 
     summaries = []
     for r in runs:

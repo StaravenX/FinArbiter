@@ -3,30 +3,43 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from fin_arbiter.backtest.data import (
+    SHANGHAI,
     IndexedDataBundle,
+    build_auto_data_bundle,
     resolve_signal_time,
     serialize_canonical,
 )
 from fin_arbiter.backtest.engine import run_backtest
 from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.backtest.schema import (
+    BacktestDataBundle,
     BacktestMode,
     BacktestResultPayload,
     CreateBacktestRunRequest,
+    OrderSide,
+    OrderStatus,
 )
+from fin_arbiter.records.accounts import create_account, record_entries
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import (
     DecisionArchive,
     LedgerEntry,
     PortfolioAccount,
     ResearchArchive,
+)
+from fin_arbiter.records.schema import (
+    AccountMode,
+    CreateAccountRequest,
+    LedgerEntryCreateRequest,
+    LedgerEntryKind,
+    RecordEntriesRequest,
 )
 
 
@@ -100,8 +113,9 @@ def _load_sources(session: Session, request: CreateBacktestRunRequest) -> dict[s
 def _evaluate(
     request: CreateBacktestRunRequest,
     sources: dict[str, Any],
+    data_bundle: BacktestDataBundle,
 ) -> BacktestResultPayload:
-    data = IndexedDataBundle(request.data_bundle)
+    data = IndexedDataBundle(data_bundle)
     if request.mode == BacktestMode.LEDGER_REPLAY:
         return run_backtest(
             indexed_data=data,
@@ -131,22 +145,106 @@ def _evaluate(
     )
 
 
+def _persist_backtest_account(
+    session: Session,
+    account_name: str,
+    request: CreateBacktestRunRequest,
+    data_bundle: BacktestDataBundle,
+    result: BacktestResultPayload,
+) -> tuple[uuid.UUID, int]:
+    """将模拟成交结果落为一个独立的 BACKTEST 账本，便于在持仓账本页统一可视化。"""
+    account = create_account(
+        session,
+        CreateAccountRequest(name=account_name, mode=AccountMode.BACKTEST),
+    )
+    first_day = min(d.trade_date for d in data_bundle.calendar)
+    open_ts = datetime.combine(first_day, time.min, SHANGHAI).astimezone(UTC)
+
+    entries: list[LedgerEntryCreateRequest] = []
+    if request.initial_cash and request.initial_cash > 0:
+        entries.append(
+            LedgerEntryCreateRequest(
+                kind=LedgerEntryKind.DEPOSIT,
+                amount=request.initial_cash,
+                occurred_at=open_ts,
+                note="回测初始资金",
+            )
+        )
+    for pos in request.initial_positions:
+        entries.append(
+            LedgerEntryCreateRequest(
+                kind=LedgerEntryKind.OPENING_POSITION,
+                stock_code=pos.stock_code,
+                quantity=pos.quantity,
+                price=pos.cost_price,
+                occurred_at=open_ts,
+                note="回测期初持仓",
+            )
+        )
+    filled_orders = sorted(
+        (o for o in result.orders if o.status == OrderStatus.FILLED and o.executed_quantity > 0 and o.executed_price is not None),
+        key=lambda o: (o.executed_at or o.signal_time, str(o.order_id)),
+    )
+    for order in filled_orders:
+        entries.append(
+            LedgerEntryCreateRequest(
+                kind=LedgerEntryKind.BUY if order.side == OrderSide.BUY else LedgerEntryKind.SELL,
+                stock_code=order.stock_code,
+                quantity=order.executed_quantity,
+                price=order.executed_price,
+                fees=order.executed_fees,
+                decision_id=order.decision_id,
+                occurred_at=order.executed_at or order.signal_time,
+                note=f"模拟撮合 ({order.trigger_type or order.side.value})",
+            )
+        )
+
+    latest_version = account.version
+    for idx in range(0, len(entries), 100):
+        batch = entries[idx : idx + 100]
+        _, latest_version, _ = record_entries(session, account.id, RecordEntriesRequest(entries=batch))
+    return account.id, latest_version
+
+
 def create_backtest_run(
     session: Session,
     request: CreateBacktestRunRequest,
 ) -> BacktestRun:
-    """加载源账本/档案、执行回测并持久化冻结快照与评估结果。"""
-    frozen_request = serialize_canonical(request.model_dump())
+    """加载源账本/档案、按需自动补齐行情数据包、执行回测并持久化。"""
     sources = serialize_canonical(_load_sources(session, request))
-    result = _evaluate(request, sources)
+    resolved_bundle = request.data_bundle or build_auto_data_bundle(
+        request.mode,
+        sources,
+        start_date=request.start_date,
+        end_date=request.end_date,
+        initial_positions=[p.model_dump() for p in request.initial_positions],
+    )
+    frozen_request = serialize_canonical(request.model_dump())
+    frozen_request["data_bundle"] = serialize_canonical(resolved_bundle.model_dump())
+
+    result = _evaluate(request, sources, resolved_bundle)
+    source_account_id = uuid.UUID(sources["account_id"]) if sources.get("account_id") else None
+    source_account_version = sources.get("account_version")
+
+    if request.mode == BacktestMode.DECISION_SIMULATION and request.save_as_account_name:
+        acc_id, acc_ver = _persist_backtest_account(
+            session,
+            request.save_as_account_name,
+            request,
+            resolved_bundle,
+            result,
+        )
+        source_account_id = acc_id
+        source_account_version = acc_ver
+        result = result.model_copy(
+            update={"source_account_id": acc_id, "source_account_version": acc_ver}
+        )
 
     run = BacktestRun(
         id=uuid.uuid4(),
         mode=request.mode.value,
-        source_account_id=(
-            uuid.UUID(sources["account_id"]) if sources.get("account_id") else None
-        ),
-        source_account_version=sources.get("account_version"),
+        source_account_id=source_account_id,
+        source_account_version=source_account_version,
         frozen_input={"request": frozen_request, "sources": sources},
         result_payload=serialize_canonical(result.model_dump()),
         created_at=datetime.now(UTC),
@@ -159,13 +257,16 @@ def create_backtest_run(
 def list_backtest_runs(
     session: Session,
     mode: BacktestMode | None = None,
+    account_id: uuid.UUID | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> list[BacktestRun]:
-    """分页查询回测评估记录列表，支持按模式过滤。"""
+    """分页查询回测评估记录列表，支持按模式与关联账户过滤。"""
     stmt = select(BacktestRun)
     if mode is not None:
         stmt = stmt.where(BacktestRun.mode == mode.value)
+    if account_id is not None:
+        stmt = stmt.where(BacktestRun.source_account_id == account_id)
     return list(
         session.execute(
             stmt.order_by(BacktestRun.created_at.desc(), BacktestRun.id).limit(limit).offset(offset)

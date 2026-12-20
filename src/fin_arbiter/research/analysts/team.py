@@ -90,14 +90,23 @@ class AnalystTeam:
         sentiment_kwargs: dict[str, Any] | None = None,
         news_kwargs: dict[str, Any] | None = None,
         dimensions: Sequence[AnalystDimension] | None = None,
+        as_of_date: str | None = None,
     ) -> AnalystReportsBundle:
         """使用线程池按需并发执行指定维度分析师审计。"""
         selected = self._normalize_dimensions(dimensions)
+
+        def _with_as_of(kw: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not as_of_date:
+                return kw
+            merged = dict(kw or {})
+            merged.setdefault("as_of_date", as_of_date)
+            return merged
+
         dim_specs: dict[AnalystDimension, tuple[Any, dict[str, Any] | None]] = {
-            "technical": (self.technical_agent, technical_kwargs),
-            "fundamental": (self.fundamental_agent, fundamental_kwargs),
-            "sentiment": (self.sentiment_agent, sentiment_kwargs),
-            "news": (self.news_agent, news_kwargs),
+            "technical": (self.technical_agent, _with_as_of(technical_kwargs)),
+            "fundamental": (self.fundamental_agent, _with_as_of(fundamental_kwargs)),
+            "sentiment": (self.sentiment_agent, _with_as_of(sentiment_kwargs)),
+            "news": (self.news_agent, _with_as_of(news_kwargs)),
         }
 
         t_start = time.perf_counter()
@@ -186,6 +195,7 @@ class AnalystTeam:
         sentiment_kwargs: dict[str, Any] | None = None,
         news_kwargs: dict[str, Any] | None = None,
         dimensions: Sequence[AnalystDimension] | None = None,
+        as_of_date: str | None = None,
     ) -> AnalystReportsBundle:
         """异步按需并发执行指定维度分析师审计。"""
         return await asyncio.to_thread(
@@ -196,4 +206,5 @@ class AnalystTeam:
             sentiment_kwargs=sentiment_kwargs,
             news_kwargs=news_kwargs,
             dimensions=dimensions,
+            as_of_date=as_of_date,
         )

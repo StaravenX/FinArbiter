@@ -61,6 +61,7 @@ class _ArbitrationGraphState(TypedDict, total=False):
     holding_context: StockHoldingContext
     include_chart: bool
     supplementary_facts: str | None
+    as_of_date: str | None
     start_all: float
     stage_elapsed: dict[str, float]
     bundle: AnalystReportsBundle
@@ -177,10 +178,15 @@ class FinArbiter:
                 data={"stock_code": stock_code},
             )
             tech_kwargs = {"generate_chart": True} if state.get("include_chart") else None
+            analyst_kwargs: dict[str, Any] = {
+                "stock_code": stock_code,
+                "technical_kwargs": tech_kwargs,
+            }
+            if state.get("as_of_date"):
+                analyst_kwargs["as_of_date"] = state["as_of_date"]
             with execution_stage_scope("analysts"):
                 bundle: AnalystReportsBundle = await self.analyst_team.run_async(
-                    stock_code=stock_code,
-                    technical_kwargs=tech_kwargs,
+                    **analyst_kwargs,
                 )
             stage_elapsed = dict(state.get("stage_elapsed") or {})
             analysts_sec = round(time.perf_counter() - t0, 2)
@@ -381,6 +387,7 @@ class FinArbiter:
         holding_context: StockHoldingContext | None,
         include_chart: bool,
         supplementary_facts: str | None,
+        as_of_date: str | None,
         thread_id: str | None,
         resume: bool,
     ) -> tuple[_ArbitrationGraphState | None, dict[str, Any]]:
@@ -395,6 +402,7 @@ class FinArbiter:
                 "holding_context": holding_ctx,
                 "include_chart": include_chart,
                 "supplementary_facts": supplementary_facts,
+                "as_of_date": as_of_date,
                 "start_all": time.perf_counter(),
                 "stage_elapsed": {},
             }
@@ -437,6 +445,7 @@ class FinArbiter:
         include_chart: bool = False,
         *,
         supplementary_facts: str | None = None,
+        as_of_date: str | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> ArbitrationResult:
@@ -447,6 +456,7 @@ class FinArbiter:
                 holding_context=holding_context,
                 include_chart=include_chart,
                 supplementary_facts=supplementary_facts,
+                as_of_date=as_of_date,
                 thread_id=thread_id,
                 resume=resume,
             )
@@ -470,6 +480,7 @@ class FinArbiter:
         include_chart: bool = False,
         *,
         supplementary_facts: str | None = None,
+        as_of_date: str | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> AsyncGenerator[ArbitrateStreamEvent]:
@@ -480,6 +491,7 @@ class FinArbiter:
                 holding_context=holding_context,
                 include_chart=include_chart,
                 supplementary_facts=supplementary_facts,
+                as_of_date=as_of_date,
                 thread_id=thread_id,
                 resume=resume,
             )

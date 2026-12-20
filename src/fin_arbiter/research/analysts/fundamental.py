@@ -47,6 +47,7 @@ class FundamentalAnalyst:
         df_benefit: pd.DataFrame | None = None,
         stock_name: str | None = None,
         industry: str | None = None,
+        as_of_date: str | None = None,
     ) -> FundamentalFact:
         """执行基本面财务数据提取流水线。
 
@@ -58,6 +59,7 @@ class FundamentalAnalyst:
             df_benefit: 可选的利润表 DataFrame。
             stock_name: 股票简称，可选。
             industry: 所属细分行业，可选。
+            as_of_date: 可选的历史基准日（YYYY-MM-DD），用于严格 PIT 截断。
 
         Returns:
             结构化 FundamentalFact 实体。
@@ -71,6 +73,7 @@ class FundamentalAnalyst:
             df_benefit=df_benefit,
             stock_name=stock_name,
             industry=industry,
+            as_of_date=as_of_date,
         )
 
 
@@ -99,6 +102,7 @@ class FundamentalAnalystAgent:
         df_benefit: pd.DataFrame | None = None,
         stock_name: str | None = None,
         industry: str | None = None,
+        as_of_date: str | None = None,
     ) -> tuple[FundamentalFact, FundamentalReport]:
         """执行端到端基本面研判：采掘事实 -> LLM 批判性推演 -> 产出结构化研报。"""
         fact = self.worker.analyze(
@@ -109,6 +113,7 @@ class FundamentalAnalystAgent:
             df_benefit=df_benefit,
             stock_name=stock_name,
             industry=industry,
+            as_of_date=as_of_date,
         )
         report = self.reason(fact)
         return fact, report

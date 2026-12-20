@@ -45,6 +45,7 @@ class SentimentAnalyst:
         df_lhb: pd.DataFrame | None = None,
         hot_rank: int | None = None,
         hot_rank_change: int | None = None,
+        as_of_date: str | None = None,
     ) -> SentimentFact:
         """执行资金与情绪数据提取流水线。
 
@@ -54,6 +55,7 @@ class SentimentAnalyst:
             df_lhb: 可选的龙虎榜统计 DataFrame。
             hot_rank: 可选的人气排名。
             hot_rank_change: 可选的人气排名变动。
+            as_of_date: 可选的历史基准日（YYYY-MM-DD），用于严格 PIT 截断。
 
         Returns:
             结构化 SentimentFact 实体。
@@ -65,6 +67,7 @@ class SentimentAnalyst:
             df_lhb=df_lhb,
             hot_rank=hot_rank,
             hot_rank_change=hot_rank_change,
+            as_of_date=as_of_date,
         )
 
 
@@ -91,6 +94,7 @@ class SentimentAnalystAgent:
         df_lhb: pd.DataFrame | None = None,
         hot_rank: int | None = None,
         hot_rank_change: int | None = None,
+        as_of_date: str | None = None,
     ) -> tuple[SentimentFact, SentimentReport]:
         """执行端到端资金情绪研判：采掘事实 -> LLM 批判性推演 -> 产出结构化研报。"""
         fact = self.worker.analyze(
@@ -99,6 +103,7 @@ class SentimentAnalystAgent:
             df_lhb=df_lhb,
             hot_rank=hot_rank,
             hot_rank_change=hot_rank_change,
+            as_of_date=as_of_date,
         )
         report = self.reason(fact)
         return fact, report
