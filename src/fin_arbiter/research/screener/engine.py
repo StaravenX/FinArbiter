@@ -4,9 +4,11 @@
 """
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from math import isfinite
 from threading import Lock
 from typing import Any
@@ -15,7 +17,11 @@ import pandas as pd
 
 from fin_arbiter.research.data.ftshare import ftshare_client
 from fin_arbiter.research.data.indicators import _calculate_atr_14_pct, _calculate_rsi_14
-from fin_arbiter.research.data.market_data import fetch_daily_kline, normalize_stock_code
+from fin_arbiter.research.data.market_data import (
+    fetch_daily_kline,
+    fetch_index_daily_kline,
+    normalize_stock_code,
+)
 from fin_arbiter.research.screener.industry import match_industry_mask
 from fin_arbiter.research.screener.schema import (
     FactorOperator,
@@ -191,15 +197,31 @@ class QuantScreenerEngine:
             "turnover_rate",
             "pe_ttm",
             "pb",
+            "ps_ttm",
             "market_cap_bn",
             "float_market_cap_bn",
             "amplitude_1d",
+            "pct_change_5d_snap",
+            "pct_change_20d_snap",
         ]
         for col in numeric_cols:
             if col in res.columns:
                 res[col] = pd.to_numeric(res[col], errors="coerce").replace(
                     [float("inf"), float("-inf")], float("nan")
                 )
+
+        if "pe_ttm" in res.columns and "pb" in res.columns:
+            valid_roe = (res["pe_ttm"] > 0) & (res["pb"] > 0)
+            implied_roe = pd.Series(float("nan"), index=res.index, dtype=float)
+            implied_roe.loc[valid_roe] = (
+                res.loc[valid_roe, "pb"] / res.loc[valid_roe, "pe_ttm"] * 100.0
+            ).round(2)
+            res["implied_roe"] = implied_roe
+
+        if "pct_change_20d_snap" in res.columns:
+            res["momentum_20d"] = res["pct_change_20d_snap"].round(2)
+        if "pct_change_5d_snap" in res.columns:
+            res["momentum_5d"] = res["pct_change_5d_snap"].round(2)
 
         if "stock_name" not in res.columns:
             res["stock_name"] = res["stock_code"]
@@ -208,8 +230,165 @@ class QuantScreenerEngine:
 
         return res
 
-    def evaluate_market_breadth(self, df: pd.DataFrame) -> dict[str, Any]:
-        """评估全市场广度，返回有效样本数、下跌家数与下跌比例。"""
+    @staticmethod
+    def _normalize_industry_bucket(industry: Any) -> str:
+        """规范化申万三级行业名称，归并银行等细分子行业用于分散与截面统计。"""
+        if industry is None or pd.isna(industry):
+            return ""
+        text = str(industry).strip()
+        if not text:
+            return ""
+        text = re.sub(r"(?:[ⅠⅡⅢ]|III|II|I)$", "", text).strip()
+        if text in {"城商行", "股份制银行", "国有大型银行", "农商行"} or text.endswith("银行"):
+            return "银行"
+        return text
+
+    @classmethod
+    def diversify_by_industry(cls, df: pd.DataFrame, max_per_industry: int = 2) -> pd.DataFrame:
+        """保持当前排序，按归并后的行业桶限制单行业最多保留标的数。"""
+        if df.empty or max_per_industry < 1 or "industry" not in df.columns:
+            return df
+        counts: dict[str, int] = {}
+        keep_mask: list[bool] = []
+        for raw_ind in df["industry"]:
+            bucket = cls._normalize_industry_bucket(raw_ind)
+            if not bucket:
+                keep_mask.append(True)
+                continue
+            cur = counts.get(bucket, 0)
+            if cur < max_per_industry:
+                counts[bucket] = cur + 1
+                keep_mask.append(True)
+            else:
+                keep_mask.append(False)
+        return df.loc[keep_mask].copy()
+
+    @staticmethod
+    def compute_multifactor_score(
+        df: pd.DataFrame,
+        factor_weights: dict[str, float] | None = None,
+    ) -> pd.Series:
+        """按动态权重对可用因子截面百分位加权打分（0-100 分）；未指定时中性等权。"""
+        if df.empty:
+            return pd.Series(dtype=float, index=df.index)
+
+        factor_series: dict[str, pd.Series] = {}
+        if "implied_roe" in df.columns:
+            factor_series["implied_roe"] = df["implied_roe"].rank(pct=True)
+
+        val_parts: list[pd.Series] = []
+        if "pe_ttm" in df.columns:
+            val_parts.append((1.0 / df["pe_ttm"].where(df["pe_ttm"] > 0)).rank(pct=True))
+        if "pb" in df.columns:
+            val_parts.append((1.0 / df["pb"].where(df["pb"] > 0)).rank(pct=True))
+        if val_parts:
+            factor_series["value"] = pd.concat(val_parts, axis=1).mean(axis=1, skipna=True)
+
+        if "pct_change_20d_snap" in df.columns and df["pct_change_20d_snap"].notna().any():
+            factor_series["momentum_20d"] = df["pct_change_20d_snap"].rank(pct=True)
+        if "pct_change_5d_snap" in df.columns and df["pct_change_5d_snap"].notna().any():
+            factor_series["momentum_5d"] = df["pct_change_5d_snap"].rank(pct=True)
+
+        low_vol_parts: list[pd.Series] = []
+        if "turnover_rate" in df.columns:
+            low_vol_parts.append((-df["turnover_rate"]).rank(pct=True))
+        if "amplitude_1d" in df.columns:
+            low_vol_parts.append((-df["amplitude_1d"]).rank(pct=True))
+        if low_vol_parts:
+            factor_series["low_volatility"] = pd.concat(low_vol_parts, axis=1).mean(axis=1, skipna=True)
+
+        if not factor_series:
+            return pd.Series(50.0, index=df.index, dtype=float)
+
+        selected_weights: dict[str, float] = {}
+        if factor_weights:
+            for key, raw_w in factor_weights.items():
+                if key not in factor_series:
+                    continue
+                try:
+                    w = float(raw_w)
+                except (TypeError, ValueError):
+                    continue
+                if isfinite(w) and w > 0:
+                    selected_weights[key] = w
+        if not selected_weights:
+            selected_weights = {key: 1.0 for key in factor_series}
+
+        weighted_sum = pd.Series(0.0, index=df.index, dtype=float)
+        weight_sum = pd.Series(0.0, index=df.index, dtype=float)
+        for key, weight in selected_weights.items():
+            series = factor_series[key]
+            valid = series.notna()
+            weighted_sum = weighted_sum + series.fillna(0.0) * weight
+            weight_sum = weight_sum + valid.astype(float) * weight
+
+        score = pd.Series(0.0, index=df.index, dtype=float)
+        has_weight = weight_sum > 0
+        score.loc[has_weight] = (
+            weighted_sum.loc[has_weight] / weight_sum.loc[has_weight] * 100.0
+        ).round(2)
+        return score
+
+    @staticmethod
+    def _compute_index_trend_summary(
+        symbol: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """计算宽基指数近期趋势与均线位置快照，异常时返回 None。"""
+        try:
+            span_days = 180
+            if as_of_date:
+                target_day = date.fromisoformat(as_of_date[:10])
+                span_days = max((date.today() - target_day).days + 120, 180)
+            idx_df = fetch_index_daily_kline(symbol=symbol, days=span_days)
+            if idx_df is None or idx_df.empty:
+                return None
+            frame = idx_df.copy()
+            frame["date"] = frame["date"].astype(str).str.slice(0, 10)
+            if as_of_date:
+                frame = frame[frame["date"] <= as_of_date[:10]]
+            frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+            frame = frame.dropna(subset=["close"]).sort_values("date", kind="stable")
+            if len(frame) < 21:
+                return None
+
+            closes = frame["close"]
+            last_close = float(closes.iloc[-1])
+            summary: dict[str, Any] = {
+                "as_of": str(frame["date"].iloc[-1]),
+                "close": round(last_close, 2),
+                "pct_20d": round((last_close / float(closes.iloc[-21]) - 1.0) * 100.0, 2),
+            }
+            if len(frame) >= 6:
+                summary["pct_5d"] = round((last_close / float(closes.iloc[-6]) - 1.0) * 100.0, 2)
+
+            ma20 = float(closes.tail(20).mean())
+            summary["above_ma20"] = last_close >= ma20
+            summary["bias_ma20_pct"] = round((last_close / ma20 - 1.0) * 100.0, 2)
+
+            high_20 = float(closes.tail(20).max())
+            summary["drawdown_20d_pct"] = (
+                round((last_close / high_20 - 1.0) * 100.0, 2) if high_20 > 0 else 0.0
+            )
+            if len(frame) >= 60:
+                ma60 = float(closes.tail(60).mean())
+                summary["above_ma60"] = last_close >= ma60
+                summary["ma20_above_ma60"] = ma20 >= ma60
+            return summary
+        except Exception as exc:
+            logger.warning("计算指数 %s 趋势状态失败: %s", symbol, exc)
+            return None
+
+    def evaluate_market_breadth(
+        self,
+        df: pd.DataFrame,
+        *,
+        as_of_date: str | None = None,
+        include_index_trend: bool = False,
+        include_industry_names: bool = True,
+    ) -> dict[str, Any]:
+        """评估全市场广度与截面风格状态，按需附加宽基指数趋势与行业分化。"""
         std_df = self._standardize_dataframe(df) if not df.empty else df
         if std_df.empty or "pct_change_1d" not in std_df.columns:
             return {"total_count": 0, "decline_count": 0, "decline_ratio": 0.0}
@@ -220,13 +399,112 @@ class QuantScreenerEngine:
             return {"total_count": 0, "decline_count": 0, "decline_ratio": 0.0}
 
         decline_count = (valid_df["pct_change_1d"] < 0).sum()
-        decline_ratio = float(decline_count / total_count)
-
-        return {
+        result: dict[str, Any] = {
             "total_count": total_count,
             "decline_count": int(decline_count),
-            "decline_ratio": decline_ratio,
+            "decline_ratio": float(decline_count / total_count),
+            "median_pct_1d": round(float(valid_df["pct_change_1d"].median()), 2),
         }
+
+        if "pct_change_5d_snap" in valid_df.columns and valid_df["pct_change_5d_snap"].notna().any():
+            result["median_pct_5d"] = round(float(valid_df["pct_change_5d_snap"].median()), 2)
+
+        if "pct_change_20d_snap" in valid_df.columns:
+            chg20_all = valid_df["pct_change_20d_snap"].dropna()
+            if not chg20_all.empty:
+                result["median_pct_20d"] = round(float(chg20_all.median()), 2)
+                result["adv_20d_ratio"] = round(float((chg20_all > 0).mean()), 4)
+
+        if "turnover_rate" in valid_df.columns and valid_df["turnover_rate"].notna().any():
+            result["median_turnover_rate"] = round(float(valid_df["turnover_rate"].median()), 2)
+
+        if "amount" in valid_df.columns and valid_df["amount"].notna().any():
+            result["total_amount_bn"] = round(float(valid_df["amount"].sum() / 1e8), 1)
+
+        if "pct_change_20d_snap" in valid_df.columns:
+            style_df = valid_df[valid_df["pct_change_20d_snap"].notna()]
+            if "amount" in style_df.columns:
+                liquid_df = style_df[style_df["amount"] >= 5e7]
+                if len(liquid_df) >= 20:
+                    style_df = liquid_df
+
+            style_spreads: dict[str, float] = {}
+            if "pe_ttm" in style_df.columns:
+                growth = style_df[(style_df["pe_ttm"] >= 25.0) & (style_df["pe_ttm"] <= 100.0)][
+                    "pct_change_20d_snap"
+                ]
+                value = style_df[(style_df["pe_ttm"] >= 5.0) & (style_df["pe_ttm"] <= 15.0)][
+                    "pct_change_20d_snap"
+                ]
+                if not growth.empty and not value.empty:
+                    style_spreads["growth_vs_value_20d"] = round(
+                        float(growth.mean() - value.mean()), 2
+                    )
+
+            if "market_cap_bn" in style_df.columns:
+                small = style_df[
+                    (style_df["market_cap_bn"] >= 50.0) & (style_df["market_cap_bn"] < 200.0)
+                ]["pct_change_20d_snap"]
+                large = style_df[style_df["market_cap_bn"] >= 500.0]["pct_change_20d_snap"]
+                if not small.empty and not large.empty:
+                    style_spreads["small_vs_large_20d"] = round(
+                        float(small.mean() - large.mean()), 2
+                    )
+
+            if "amplitude_1d" in style_df.columns:
+                amp_valid = style_df[style_df["amplitude_1d"].notna()]
+                if len(amp_valid) >= 4:
+                    q_low = amp_valid["amplitude_1d"].quantile(0.30)
+                    q_high = amp_valid["amplitude_1d"].quantile(0.70)
+                    high_vol = amp_valid[amp_valid["amplitude_1d"] >= q_high]["pct_change_20d_snap"]
+                    low_vol = amp_valid[amp_valid["amplitude_1d"] <= q_low]["pct_change_20d_snap"]
+                    if not high_vol.empty and not low_vol.empty:
+                        style_spreads["high_vol_vs_low_vol_20d"] = round(
+                            float(high_vol.mean() - low_vol.mean()), 2
+                        )
+
+            if style_spreads:
+                result["style_spreads"] = style_spreads
+
+            if "industry" in style_df.columns:
+                ind_df = style_df.assign(
+                    _ind_bucket=style_df["industry"].apply(self._normalize_industry_bucket)
+                )
+                ind_df = ind_df[ind_df["_ind_bucket"] != ""]
+                if not ind_df.empty:
+                    grouped = (
+                        ind_df.groupby("_ind_bucket")["pct_change_20d_snap"]
+                        .agg(["count", "mean"])
+                    )
+                    grouped = grouped[grouped["count"] >= 5].sort_values("mean", ascending=False)
+                    if len(grouped) >= 2:
+                        span = min(5, max(1, len(grouped) // 2))
+                        top_k = grouped.head(span)
+                        bot_k = grouped.tail(span)
+                        result["industry_dispersion_20d"] = round(
+                            float(top_k["mean"].mean() - bot_k["mean"].mean()), 2
+                        )
+                        if include_industry_names:
+                            result["top_industries_20d"] = [
+                                {"industry": str(idx), "avg_pct_20d": round(float(r["mean"]), 2), "count": int(r["count"])}
+                                for idx, r in top_k.iterrows()
+                            ]
+                            result["bottom_industries_20d"] = [
+                                {"industry": str(idx), "avg_pct_20d": round(float(r["mean"]), 2), "count": int(r["count"])}
+                                for idx, r in bot_k.sort_values("mean", ascending=True).iterrows()
+                            ]
+
+        if include_index_trend:
+            index_trends: dict[str, dict[str, Any]] = {}
+            for sym, label in (("sh000300", "沪深300"), ("sz399006", "创业板指")):
+                trend = self._compute_index_trend_summary(sym, as_of_date=as_of_date)
+                if trend is not None:
+                    trend["name"] = label
+                    index_trends[sym] = trend
+            if index_trends:
+                result["index_trends"] = index_trends
+
+        return result
 
     def resolve_stock_code(
         self,
@@ -412,6 +690,9 @@ class QuantScreenerEngine:
                 matched_dict["float_market_cap_bn"] = fmcap
             if amp is not None:
                 matched_dict["amplitude_1d"] = amp
+            for opt_col in ("implied_roe", "momentum_20d", "momentum_5d", "composite_score"):
+                if opt_col in row and pd.notna(row.get(opt_col)):
+                    matched_dict[opt_col] = float(row[opt_col])
             if source:
                 matched_dict["source"] = source
             if pe_basis:
@@ -511,13 +792,25 @@ class QuantScreenerEngine:
         if filtered_df.empty:
             return [], self._empty_trend_diagnostics(need_history), industry_meta
 
-        if strategy.sort_by not in HISTORY_FACTORS and strategy.sort_by in filtered_df.columns:
+        if strategy.sort_by == "composite_score":
+            filtered_df["composite_score"] = self.compute_multifactor_score(
+                filtered_df,
+                factor_weights=strategy.factor_weights,
+            )
+            sort_col = "composite_score"
+            sort_asc = strategy.sort_ascending
+        elif strategy.sort_by not in HISTORY_FACTORS and strategy.sort_by in filtered_df.columns:
             sort_col = strategy.sort_by
             sort_asc = strategy.sort_ascending
         else:
             sort_col = "amount" if "amount" in filtered_df.columns else "pct_change_1d"
             sort_asc = False
         filtered_df.sort_values(by=sort_col, ascending=sort_asc, na_position="last", inplace=True)
+        if strategy.max_per_industry is not None:
+            filtered_df = self.diversify_by_industry(
+                filtered_df,
+                max_per_industry=strategy.max_per_industry,
+            )
 
         coarse_candidates = self._build_candidates(
             filtered_df=filtered_df,

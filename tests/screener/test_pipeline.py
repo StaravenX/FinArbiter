@@ -157,6 +157,95 @@ def test_screener_pipeline_caps_when_not_converged(mock_market_dataset):
     assert res.iterations[-1].action == "CAP"
 
 
+def test_screener_pipeline_tighten_overshoot_falls_back_to_capped_previous(mock_market_dataset):
+    """加严后命中数跌破期望下限时，回退保留上一轮按排序截断的前 max_candidates 只。"""
+    mock_planner = MagicMock(spec=ScreenerPlannerAgent)
+    initial = ScreenerStrategy(
+        strategy_name="半导体初筛策略",
+        target_industry="半导体",
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_1d",
+                operator=FactorOperator.GTE,
+                value=3.0,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    overshot = ScreenerStrategy(
+        strategy_name="半导体过严策略",
+        target_industry="半导体",
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_1d",
+                operator=FactorOperator.GTE,
+                value=8.5,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    mock_planner.compile_strategy.return_value = initial
+    mock_planner.adjust_strategy.return_value = overshot
+
+    pipeline = AdaptiveScreenerPipeline(planner=mock_planner)
+    res = pipeline.run("寻找半导体标的", custom_df=mock_market_dataset)
+
+    assert len(res.candidates) == 5
+    assert [it.action for it in res.iterations] == ["INITIAL", "TIGHTEN", "CAP"]
+    amounts = [c.amount for c in res.candidates]
+    assert amounts == sorted(amounts, reverse=True)
+
+
+def test_screener_pipeline_passes_breadth_and_quantiles_to_adjust_strategy(mock_market_dataset):
+    """触发 TIGHTEN 时向 adjust_strategy 透传市场状态简报与命中池因子分位数。"""
+    mock_planner = MagicMock(spec=ScreenerPlannerAgent)
+    initial = ScreenerStrategy(
+        strategy_name="半导体初筛策略",
+        target_industry="半导体",
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_1d",
+                operator=FactorOperator.GTE,
+                value=3.0,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    tightened = ScreenerStrategy(
+        strategy_name="半导体加严策略",
+        target_industry="半导体",
+        min_candidates=3,
+        max_candidates=5,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="pct_change_1d",
+                operator=FactorOperator.GTE,
+                value=6.0,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    mock_planner.compile_strategy.return_value = initial
+    mock_planner.adjust_strategy.return_value = tightened
+
+    pipeline = AdaptiveScreenerPipeline(planner=mock_planner)
+    res = pipeline.run("寻找半导体标的", custom_df=mock_market_dataset)
+
+    assert [it.action for it in res.iterations] == ["INITIAL", "TIGHTEN"]
+    call_kwargs = mock_planner.adjust_strategy.call_args.kwargs
+    assert call_kwargs["action"] == "TIGHTEN"
+    assert isinstance(call_kwargs["market_breadth"], dict)
+    assert "decline_ratio" in call_kwargs["market_breadth"]
+    assert isinstance(call_kwargs["factor_quantiles"], dict)
+    assert "amount" in call_kwargs["factor_quantiles"]
+
+
 def test_screener_pipeline_continues_loosen_on_broad_decline():
     """验证大盘普跌时不触发程序强制熔断或防守提示，仍按正常反馈循环放宽选股。"""
     decline_df = pd.DataFrame(
@@ -351,4 +440,9 @@ def test_screener_pipeline_loosens_on_partial_pool_and_minor_unavailable():
     assert res.trend_diagnostics["unavailable_count"] == 1
     assert res.trend_diagnostics["unreviewed_count"] == 4
     assert all(fetch_calls.count(code) == 1 for code in ("600402", "600403", "600404", "600405", "600406"))
-    mock_planner.adjust_strategy.assert_called_once_with(strict_strategy, 1, action="LOOSEN")
+    mock_planner.adjust_strategy.assert_called_once()
+    call_args = mock_planner.adjust_strategy.call_args
+    assert call_args.args == (strict_strategy, 1)
+    assert call_args.kwargs["action"] == "LOOSEN"
+    assert isinstance(call_args.kwargs["market_breadth"], dict)
+    assert isinstance(call_args.kwargs["factor_quantiles"], dict)

@@ -73,7 +73,10 @@ class AdaptiveScreenerPipeline:
     ) -> ScreeningResult:
         """执行端到端自适应选股流程。"""
         market_df = self.engine.get_market_snapshot(custom_df)
-        market_breadth = self.engine.evaluate_market_breadth(market_df)
+        market_breadth = self.engine.evaluate_market_breadth(
+            market_df,
+            include_index_trend=(custom_df is None),
+        )
         strategy = self.planner.compile_strategy(
             user_query,
             market_breadth,
@@ -130,7 +133,13 @@ class AdaptiveScreenerPipeline:
                 action = "LOOSEN"
                 detail_tpl = "初筛命中 {before} 只过少，适度放宽次要约束扩容至 {after} 只"
 
-            new_strategy = self.planner.adjust_strategy(strategy, count, action=action)
+            new_strategy = self.planner.adjust_strategy(
+                strategy,
+                count,
+                action=action,
+                market_breadth=market_breadth,
+                factor_quantiles=factor_quantiles,
+            )
             new_candidates, new_trend_diag, new_snapshot_meta, new_quantiles = self._execute_screening(
                 new_strategy, market_df
             )

@@ -76,6 +76,15 @@ def build_stock_holding_context(
     """构建标的持仓上下文，已绑定账户时始终优先采用可信账本事实。"""
     norm_code = normalize_stock_code(stock_code)
     if binding is not None:
+        holdings_count = len(binding.snapshot.positions)
+        total_eq = binding.snapshot.total_equity
+        if total_eq is not None and total_eq > 0:
+            cash_pct = round(max(0.0, min(100.0, float(binding.snapshot.cash / total_eq * 100))), 2)
+            total_mv = binding.snapshot.total_market_value or Decimal(0)
+            total_pos_pct = round(max(0.0, min(100.0, float(total_mv / total_eq * 100))), 2)
+        else:
+            cash_pct = None
+            total_pos_pct = None
         pos = next(
             (p for p in binding.snapshot.positions if normalize_stock_code(p.stock_code) == norm_code),
             None,
@@ -92,6 +101,9 @@ def build_stock_holding_context(
                 account_id=str(binding.account_id),
                 account_version=binding.version,
                 sellable_shares=pos.sellable_shares,
+                account_holdings_count=holdings_count,
+                account_total_position_pct=total_pos_pct,
+                account_cash_pct=cash_pct,
             )
         return StockHoldingContext(
             stock_code=norm_code,
@@ -104,6 +116,9 @@ def build_stock_holding_context(
             account_id=str(binding.account_id),
             account_version=binding.version,
             sellable_shares=0,
+            account_holdings_count=holdings_count,
+            account_total_position_pct=total_pos_pct,
+            account_cash_pct=cash_pct,
         )
 
     if context is None:

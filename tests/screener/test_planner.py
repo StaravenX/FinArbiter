@@ -206,7 +206,51 @@ def test_planner_prompts_align_valuation_sorting_and_anti_chase(monkeypatch):
     compile_user = captured_calls[0]["user_prompt"]
     adjust_sys = captured_calls[1]["system_prompt"]
 
-    assert "正值下限" in compile_sys and "between" in compile_sys
+    assert "不设默认硬上下限" in compile_sys and "正值下限" in compile_sys
     assert "pe_ttm" in compile_sys and "bias_ma20" in compile_sys and "rsi_14" in compile_sys
-    assert "根据策略风格" in compile_user and "正值 between 区间" in compile_user
-    assert "买点质量" in adjust_sys and "超大盘权重股" in adjust_sys
+    assert "factor_weights" in compile_sys and "4–6" in compile_sys and "流动性下限" in compile_sys
+    assert "根据策略风格" in compile_user and "MANDATORY" in compile_user
+    assert "收紧门槛" in adjust_sys and "SECONDARY" in adjust_sys
+    for prompt_text in (compile_sys, adjust_sys):
+        for word in ("避免", "防止", "建议", "警惕", "勿"):
+            assert word not in prompt_text
+
+
+def test_format_market_breadth_prompt_includes_adv_5d_ratio():
+    rendered = ScreenerPlannerAgent._format_market_breadth_prompt(
+        {
+            "total_count": 5000,
+            "decline_ratio": 0.73,
+            "median_pct_5d": 1.2,
+            "adv_5d_ratio": 0.625,
+            "median_pct_20d": 2.1,
+            "adv_20d_ratio": 0.58,
+        }
+    )
+    assert "当日下跌占比 73.0%" in rendered
+    assert "5日上涨占比 62.5%" in rendered
+    assert "20日上涨占比 58.0%" in rendered
+
+
+def test_adjust_strategy_includes_breadth_and_factor_quantiles(monkeypatch):
+    captured: dict = {}
+
+    def _fake_generate(**kwargs):
+        captured.update(kwargs)
+        return ScreenerStrategy(strategy_name="加严策略")
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.planner.generate_structured_output",
+        _fake_generate,
+    )
+    planner = ScreenerPlannerAgent(model=MagicMock())
+    planner.adjust_strategy(
+        ScreenerStrategy(strategy_name="初筛策略"),
+        18,
+        action="TIGHTEN",
+        market_breadth={"total_count": 5000, "decline_ratio": 0.25, "adv_5d_ratio": 0.72},
+        factor_quantiles={"pe_ttm": {"p20": 10.0, "p50": 22.5, "p80": 38.0}},
+    )
+    user_prompt = captured["user_prompt"]
+    assert "5日上涨占比 72.0%" in user_prompt
+    assert "pe_ttm(P50=22.5, P80=38.0)" in user_prompt

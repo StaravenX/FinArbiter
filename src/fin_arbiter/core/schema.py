@@ -26,6 +26,13 @@ class StockHoldingContext(BaseModel):
     account_id: str | None = Field(default=None, description="绑定的账户 ID")
     account_version: int | None = Field(default=None, description="账本版本号")
     sellable_shares: int | None = Field(default=None, ge=0, description="保守估算可卖股数")
+    account_holdings_count: int | None = Field(default=None, ge=0, description="账户当前持仓标的只数")
+    account_total_position_pct: float | None = Field(
+        default=None, ge=0, le=100, allow_inf_nan=False, description="账户当前股票总仓位占比百分比"
+    )
+    account_cash_pct: float | None = Field(
+        default=None, ge=0, le=100, allow_inf_nan=False, description="账户可用现金占总资产百分比"
+    )
 
 
 class ArbitrateStreamEvent(BaseModel):

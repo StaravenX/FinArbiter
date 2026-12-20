@@ -34,29 +34,37 @@ PLANNER_SYSTEM_PROMPT = """你是一名资深买方量化策略配置总监与�
 7. market_cap_bn: 总市值(亿元)
 8. float_market_cap_bn: 流通市值(亿元)
 9. amplitude_1d: 当日振幅(%)
+10. implied_roe: 隐含ROE(pb/pe_ttm*100%，%)
+11. momentum_20d: 近20日涨跌幅(%)
+12. momentum_5d: 近5日涨跌幅(%)
+13. composite_score: 按 factor_weights 动态加权的截面综合评分排序键(0-100，仅用于 sort_by)
 
 阶段二·日K线周期与量价因子（自动触发近180日K线复筛）：
-10. pct_change_5d: 近5日涨跌幅(%)
-11. pct_change_20d: 近20日涨跌幅(%)
-12. bias_ma20: 现价相对MA20乖离率(%)
-13. rsi_14: 14日RSI指标
-14. vol_ratio_5d: 5日量比（今日成交量/前5日均量）
-15. atr_14_pct: 14日ATR波动率占现价比例(%)
-16. drawdown_20d_pct: 相对近20日高点回撤(%)，为非正数
-17. ma_bullish: 是否全多头排列(close>=MA5>MA10>MA20>MA60)，取 1 或 0
+14. pct_change_5d: 近5日涨跌幅(%)
+15. pct_change_20d: 近20日涨跌幅(%)
+16. bias_ma20: 现价相对MA20乖离率(%)
+17. rsi_14: 14日RSI指标
+18. vol_ratio_5d: 5日量比（今日成交量/前5日均量）
+19. atr_14_pct: 14日ATR波动率占现价比例(%)
+20. drawdown_20d_pct: 相对近20日高点回撤(%)，为非正数
+21. ma_bullish: 是否全多头排列(close>=MA5>MA10>MA20>MA60)，取 1 或 0
+
+【动态打分与行业分散字段】
+- factor_weights: 搭配 sort_by="composite_score" 使用的非负权重映射，可选键为 implied_roe（盈利质量）、value（PE/PB 倒数）、momentum_20d（20日相对强度）、momentum_5d（5日短端强度）、low_volatility（低换手与低振幅综合低波动）。
+- max_per_industry: 单行业最多保留候选数量（1-10），用于控制板块集中度（引擎会对银行等申万三级子行业自动归并）。
 
 【约束与设计准则】
-1. 因子优先级：用户明确的行业、核心估值、市值或趋势要求设为 MANDATORY；辅助修饰与买点控制条件可设为 SECONDARY 以便候选不足时放宽。
-2. 估值过滤有效性：过滤低估值或安全边际（pe_ttm、pb）时，应使用带正值下限的 between 区间，避免零值或亏损负估值混入。
-3. 策略风格与排序匹配：依据用户策略风格自主选择 sort_by、sort_ascending、trend_filter 及阶段二防追高因子（避免一刀切按成交额挤向超大盘权重股）。
+1. 因子分工：criteria 表达核心准入底线（通常 4–6 条，区分 MANDATORY 与 SECONDARY）；标的之间的相对优劣由 sort_by 与 factor_weights 截面排序承担。
+2. 估值与市值口径：pe_ttm 与 pb 不设默认硬上下限，估值高低偏好由 factor_weights["value"] 排序体现；仅当策略显式筛选正盈利或低估值标的时，使用 pe_ttm > 0（或正值下限）排除负值亏损股；用户未限定市值上限时，market_cap_bn 仅设流动性下限。
+3. 市场状态适配：结合注入的市场状态简报中的短端广度（5日上涨占比、5日中位涨跌、指数5日涨幅）、中期趋势（20日涨跌与均线位置）与20日风格收益差（成长-价值、高波-低波），匹配相应的 market_sentiment、factor_weights、max_per_industry 与准入条件及换手边界；用户明确指定行业或风格时以用户诉求为准。
 """
 
 FEEDBACK_ADJUST_SYSTEM_PROMPT = """你是一名资深买方量化策略风险控制总监。
 你的职责是针对上一轮量化初筛的命中数量结果，对 ScreenerStrategy 进行自适应收紧或放宽调整，使其落入期望区间 [min_candidates, max_candidates]。
 
 【调整原则】
-1. 命中数过多时（N > max_candidates）：围绕原策略核心风格与买点质量收紧门槛，避免单纯靠不断抬高 amount 或 market_cap_bn 把候选池挤压成少数超大盘权重股。
-2. 命中数过少时（N < min_candidates）：优先放宽次要约束（SECONDARY）或适度调宽区间上限，保持用户核心行业、正值估值下限与必选逻辑不变。
+1. 命中数过多时（N > max_candidates）：围绕原策略核心风格与因子定位收紧门槛，保持原策略方向一致，使候选数落入期望区间。
+2. 命中数过少时（N < min_candidates）：优先放宽 SECONDARY 条件或调宽区间边界，保持用户明确的行业、正值估值下限与必选逻辑不变。
 """
 
 
@@ -82,13 +90,7 @@ class ScreenerPlannerAgent:
         allow_relaxation: bool | None = None,
     ) -> ScreenerStrategy:
         """将用户自然语言意图编译为结构化 ScreenerStrategy。"""
-        breadth_text = ""
-        if market_breadth:
-            total = market_breadth.get("total_count", 0)
-            dec_ratio = market_breadth.get("decline_ratio", 0.0) * 100
-            breadth_text = (
-                f"\n【当前大盘广度快照】: 统计股票总数 {total} 只，下跌股票占比 {dec_ratio:.1f}%\n"
-            )
+        breadth_text = self._format_market_breadth_prompt(market_breadth)
 
         trend_hint = ""
         if trend_filter is True:
@@ -106,7 +108,7 @@ class ScreenerPlannerAgent:
             f"【用户自然语言选股诉求】:\n{user_query}\n"
             f"{breadth_text}{trend_hint}{relaxation_hint}\n"
             "请结合用户意图生成结构化选股策略（ScreenerStrategy）：\n"
-            "1. 提取目标行业（全市场为 null）并从支持因子构造合理的筛选条件（低估值过滤优先使用正值 between 区间，区分 MANDATORY 与 SECONDARY）；\n"
+            "1. 提取目标行业（全市场为 null）并从支持因子构造合理的筛选条件（区分 MANDATORY 与 SECONDARY）；\n"
             "2. 根据策略风格自主选择 sort_by、sort_ascending、trend_filter 与合理的候选数量上下限（用户显式指定数量或禁止放宽/排除 ST 时严格保留）；\n"
             "3. 遵循输出 Schema 契约返回完整对象。"
         )
@@ -132,15 +134,111 @@ class ScreenerPlannerAgent:
                 allow_relaxation=allow_relaxation,
             )
 
+    @staticmethod
+    def _format_market_breadth_prompt(market_breadth: dict[str, Any] | None) -> str:
+        """将市场广度与扩展状态画像格式化为紧凑提示文本。"""
+        if not market_breadth:
+            return ""
+        total = market_breadth.get("total_count", 0)
+        dec_ratio = market_breadth.get("decline_ratio", 0.0) * 100
+        extended_keys = (
+            "index_trends",
+            "median_pct_20d",
+            "adv_20d_ratio",
+            "style_spreads",
+            "top_industries_20d",
+            "industry_dispersion_20d",
+        )
+        if not any(k in market_breadth for k in extended_keys):
+            return (
+                f"\n【当前大盘广度快照】: 统计股票总数 {total} 只，下跌股票占比 {dec_ratio:.1f}%\n"
+            )
+
+        lines = [
+            f"\n【当前市场状态简报】: 统计股票总数 {total} 只，当日下跌占比 {dec_ratio:.1f}%"
+        ]
+        snapshot_parts: list[str] = []
+        if market_breadth.get("median_pct_1d") is not None:
+            snapshot_parts.append(f"当日中位涨跌 {market_breadth['median_pct_1d']:+.2f}%")
+        if market_breadth.get("median_pct_5d") is not None:
+            snapshot_parts.append(f"5日中位涨跌 {market_breadth['median_pct_5d']:+.2f}%")
+        if market_breadth.get("median_pct_20d") is not None:
+            snapshot_parts.append(f"20日中位涨跌 {market_breadth['median_pct_20d']:+.2f}%")
+        if market_breadth.get("adv_20d_ratio") is not None:
+            snapshot_parts.append(f"20日上涨占比 {market_breadth['adv_20d_ratio'] * 100:.1f}%")
+        if market_breadth.get("median_turnover_rate") is not None:
+            snapshot_parts.append(f"中位换手 {market_breadth['median_turnover_rate']:.2f}%")
+        if market_breadth.get("total_amount_bn") is not None:
+            snapshot_parts.append(f"总成交额 {market_breadth['total_amount_bn']:.0f}亿元")
+        if snapshot_parts:
+            lines.append("- 广度与活跃度: " + " | ".join(snapshot_parts))
+
+        if index_trends := market_breadth.get("index_trends"):
+            idx_parts: list[str] = []
+            for sym, info in index_trends.items():
+                name = info.get("name", sym)
+                seg = [f"{name}({sym}) 20日{info.get('pct_20d', 0.0):+.2f}%"]
+                if info.get("pct_5d") is not None:
+                    seg.append(f"5日{info['pct_5d']:+.2f}%")
+                if info.get("above_ma20") is not None:
+                    seg.append("站上MA20" if info["above_ma20"] else "跌破MA20")
+                if info.get("above_ma60") is not None:
+                    seg.append("站上MA60" if info["above_ma60"] else "跌破MA60")
+                if info.get("ma20_above_ma60") is not None:
+                    seg.append("MA20>=MA60" if info["ma20_above_ma60"] else "MA20<MA60")
+                if info.get("bias_ma20_pct") is not None:
+                    seg.append(f"乖离MA20 {info['bias_ma20_pct']:+.2f}%")
+                if info.get("drawdown_20d_pct") is not None:
+                    seg.append(f"20日回撤 {info['drawdown_20d_pct']:+.2f}%")
+                idx_parts.append(" ".join(seg))
+            lines.append("- 宽基趋势: " + "；".join(idx_parts))
+
+        if spreads := market_breadth.get("style_spreads"):
+            spread_labels = {
+                "growth_vs_value_20d": "成长(PE25-100)-价值(PE5-15)",
+                "small_vs_large_20d": "中小盘(50-200亿)-大盘(>=500亿)",
+                "high_vol_vs_low_vol_20d": "高波-低波(振幅分位)",
+            }
+            sp_parts = [
+                f"{spread_labels.get(k, k)} {v:+.2f}pct" for k, v in spreads.items()
+            ]
+            lines.append("- 20日风格收益差: " + " | ".join(sp_parts))
+
+        if market_breadth.get("industry_dispersion_20d") is not None:
+            lines.append(f"- 行业20日分化(前5-后5): {market_breadth['industry_dispersion_20d']:+.2f}pct")
+        if top_inds := market_breadth.get("top_industries_20d"):
+            lines.append(
+                "- 领涨行业(20日): "
+                + "、".join(f"{it['industry']}({it['avg_pct_20d']:+.2f}%)" for it in top_inds)
+            )
+        if bot_inds := market_breadth.get("bottom_industries_20d"):
+            lines.append(
+                "- 领跌行业(20日): "
+                + "、".join(f"{it['industry']}({it['avg_pct_20d']:+.2f}%)" for it in bot_inds)
+            )
+        return "\n".join(lines) + "\n"
+
     def adjust_strategy(
         self,
         strategy: ScreenerStrategy,
         current_candidate_count: int,
         action: str,
+        *,
+        market_breadth: dict[str, Any] | None = None,
+        factor_quantiles: dict[str, dict[str, float]] | None = None,
     ) -> ScreenerStrategy:
-        """根据初筛候选数量执行针对性收紧或放宽调整。"""
+        """根据初筛候选数量及可选市场/分位数客观信息执行收紧或放宽调整。"""
+        breadth_text = self._format_market_breadth_prompt(market_breadth)
+        quantiles_text = ""
+        if factor_quantiles:
+            q_parts = [
+                f"{factor}(P50={vals.get('p50')}, P80={vals.get('p80')})"
+                for factor, vals in factor_quantiles.items()
+            ]
+            quantiles_text = f"\n【命中池因子分位数参考】: {'; '.join(q_parts)}\n"
         user_prompt = (
-            f"【上一轮执行策略】:\n{strategy.model_dump_json(indent=2)}\n\n"
+            f"【上一轮执行策略】:\n{strategy.model_dump_json(indent=2)}\n"
+            f"{breadth_text}{quantiles_text}\n"
             f"【当前初筛命中数量】: {current_candidate_count} 只\n"
             f"【期望候选数量区间】: [{strategy.min_candidates}, {strategy.max_candidates}] 只\n"
             f"【需要执行动作】: {action} (TIGHTEN 为加严收敛，LOOSEN 为适度放宽)\n\n"

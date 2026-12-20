@@ -191,3 +191,54 @@ def test_market_snapshot_cache_and_historical_trade_date(monkeypatch: pytest.Mon
     df_hist = engine.get_market_snapshot(trade_date="2026-07-01")
     assert df_hist.iloc[0]["snapshot_trade_date"] == "2026-07-01"
     assert calls == [None, "2026-07-01"]
+
+
+def test_evaluate_market_breadth_adv_5d_ratio() -> None:
+    engine = QuantScreenerEngine()
+    df = pd.DataFrame(
+        [
+            {"stock_code": "600001", "current_price": 10.0, "pct_change_1d": -1.0, "pct_change_5d_snap": 3.0},
+            {"stock_code": "600002", "current_price": 20.0, "pct_change_1d": -2.0, "pct_change_5d_snap": 1.5},
+            {"stock_code": "600003", "current_price": 30.0, "pct_change_1d": 0.5, "pct_change_5d_snap": 0.8},
+            {"stock_code": "600004", "current_price": 40.0, "pct_change_1d": -0.5, "pct_change_5d_snap": -2.0},
+        ]
+    )
+    breadth = engine.evaluate_market_breadth(df)
+    assert breadth["decline_ratio"] == 0.75
+    assert breadth["median_pct_5d"] == pytest.approx(1.15, abs=1e-2)
+    assert breadth["adv_5d_ratio"] == 0.75
+
+
+def test_compute_multifactor_score_supports_momentum_20d_and_5d() -> None:
+    engine = QuantScreenerEngine()
+    df = pd.DataFrame(
+        [
+            {"stock_code": "600001", "current_price": 10.0, "pct_change_1d": 1.0, "pct_change_20d_snap": 25.0, "pct_change_5d_snap": 10.0},
+            {"stock_code": "600002", "current_price": 10.0, "pct_change_1d": 0.5, "pct_change_20d_snap": 10.0, "pct_change_5d_snap": 2.0},
+            {"stock_code": "600003", "current_price": 10.0, "pct_change_1d": -1.0, "pct_change_20d_snap": -5.0, "pct_change_5d_snap": -3.0},
+        ]
+    )
+    scores_20d = engine.compute_multifactor_score(df, factor_weights={"momentum_20d": 1.0})
+    scores_5d = engine.compute_multifactor_score(df, factor_weights={"momentum_5d": 1.0})
+    assert list(scores_20d) == sorted(scores_20d, reverse=True)
+    assert list(scores_5d) == sorted(scores_5d, reverse=True)
+    assert scores_20d.iloc[0] == pytest.approx(100.0)
+    assert scores_5d.iloc[2] == pytest.approx(33.33, abs=0.01)
+
+
+def test_standardize_and_low_volatility_combined_score() -> None:
+    engine = QuantScreenerEngine()
+    raw = pd.DataFrame(
+        [
+            {"stock_code": "600001", "current_price": 10.0, "pct_change_1d": 0.5, "turnover_rate": 0.8, "amplitude_1d": 1.5, "pct_change_20d_snap": 5.0, "pct_change_5d_snap": 1.0},
+            {"stock_code": "600002", "current_price": 10.0, "pct_change_1d": 1.5, "turnover_rate": 2.5, "amplitude_1d": 3.5, "pct_change_20d_snap": 12.0, "pct_change_5d_snap": 4.0},
+            {"stock_code": "600003", "current_price": 10.0, "pct_change_1d": 3.5, "turnover_rate": 8.0, "amplitude_1d": 7.5, "pct_change_20d_snap": 25.0, "pct_change_5d_snap": 9.0},
+        ]
+    )
+    std = engine.get_market_snapshot(raw)
+    assert "momentum_20d" in std.columns and "momentum_5d" in std.columns
+    assert "momentum_20d_ex_5d" not in std.columns
+    lv = engine.compute_multifactor_score(std, factor_weights={"low_volatility": 1.0})
+    assert lv.iloc[0] == pytest.approx(100.0)
+    assert lv.iloc[2] == pytest.approx(33.33, abs=0.01)
+    assert engine.compute_multifactor_score(std, factor_weights={"low_turnover": 1.0}).nunique() == 3

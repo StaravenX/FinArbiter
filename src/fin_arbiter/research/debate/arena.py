@@ -132,6 +132,12 @@ def format_facts_summary(
             lines.append(f"- 当前仓位占比: {holding_context.current_position_pct:.2f}%")
         if holding_context.sellable_shares is not None:
             lines.append(f"- 保守可卖股数: {holding_context.sellable_shares} 股")
+        if holding_context.account_holdings_count is not None:
+            lines.append(f"- 账户当前持仓只数: {holding_context.account_holdings_count} 只")
+        if holding_context.account_total_position_pct is not None:
+            lines.append(f"- 账户股票总仓位: {holding_context.account_total_position_pct:.2f}%")
+        if holding_context.account_cash_pct is not None:
+            lines.append(f"- 账户可用现金占比: {holding_context.account_cash_pct:.2f}%")
         holding_text = "\n".join(lines) + "\n"
 
     return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}".strip()

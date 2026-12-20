@@ -34,8 +34,9 @@ class ScreenerFactorCriteria(BaseModel):
     factor_name: str = Field(
         description=(
             "筛选因子名称，快照因子：pct_change_1d（当日涨跌幅%）、amount（成交额/元）、"
-            "turnover_rate（换手率%）、pe_ttm（静态市盈率）、pb（市净率）、current_price（股价/元）、"
-            "market_cap_bn（总市值/亿元）、float_market_cap_bn（流通市值/亿元）、amplitude_1d（当日振幅%）；"
+            "turnover_rate（换手率%）、pe_ttm（动态市盈率 PE(TTM)）、pb（市净率）、current_price（股价/元）、"
+            "market_cap_bn（总市值/亿元）、float_market_cap_bn（流通市值/亿元）、amplitude_1d（当日振幅%）、"
+            "implied_roe（隐含ROE=pb/pe_ttm*100%）、momentum_20d（20日涨跌幅%）、momentum_5d（5日涨跌幅%）；"
             "二阶段K线因子：pct_change_5d（5日涨跌幅%）、pct_change_20d（20日涨跌幅%）、"
             "bias_ma20（20日均线乖离率%）、rsi_14（14日RSI）、vol_ratio_5d（5日量比）、"
             "atr_14_pct（14日ATR波动率%）、drawdown_20d_pct（距20日高点回撤%）、ma_bullish（是否全多头排列 1/0）"
@@ -88,11 +89,24 @@ class ScreenerStrategy(BaseModel):
     trend_filter: bool = Field(default=False, description="是否启用中期下跌趋势剔除复筛")
     sort_by: str = Field(
         default="amount",
-        description="候选排序因子，默认按成交额 amount 降序，支持所有快照与历史因子",
+        description="候选排序因子，默认按成交额 amount 降序，支持按 factor_weights 动态加权的 composite_score 以及所有快照与历史因子",
     )
     sort_ascending: bool = Field(
         default=False,
         description="是否升序排序（如按低估值 pe_ttm/pb 排序时设为 true）",
+    )
+    factor_weights: dict[str, float] | None = Field(
+        default=None,
+        description=(
+            "动态多因子综合打分权重映射（仅 sort_by='composite_score' 时生效）；"
+            "可选键：implied_roe、value、momentum_20d、momentum_5d、low_volatility，取值非负"
+        ),
+    )
+    max_per_industry: int | None = Field(
+        default=None,
+        ge=1,
+        le=10,
+        description="单行业最多保留候选数量，用于防止同板块过度集中；为 None 时不限制",
     )
     min_candidates: int = Field(default=3, description="期望最少命中候选标的数")
     max_candidates: int = Field(default=8, description="期望最多命中候选标的数")
@@ -109,7 +123,7 @@ class ScreeningCandidate(BaseModel):
     turnover_rate: float | None = Field(default=None, description="换手率(%)")
     pe_ttm: float | None = Field(
         default=None,
-        description="行情源市盈率兼容字段（当前新浪源为静态市盈率，非财报TTM口径）",
+        description="动态市盈率 PE(TTM)",
     )
     amount: float | None = Field(default=None, description="成交金额(元)")
     market_cap_bn: float | None = Field(default=None, description="总市值(亿元)")
