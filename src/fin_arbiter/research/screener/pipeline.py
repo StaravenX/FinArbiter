@@ -152,6 +152,22 @@ class AdaptiveScreenerPipeline:
                     adjustment_details=detail_tpl.format(before=count, after=len(new_candidates)),
                 )
             )
+            if action == "TIGHTEN" and len(new_candidates) < strategy.min_candidates:
+                # 加严后跌破期望下限时回退保留上一轮按排序因子截断的结果
+                candidates = candidates[: strategy.max_candidates]
+                iterations.append(
+                    FeedbackIteration(
+                        round_num=current_round + 1,
+                        action="CAP",
+                        candidate_count_before=count,
+                        candidate_count_after=len(candidates),
+                        adjustment_details=(
+                            f"加严后命中 {len(new_candidates)} 只低于期望下限 {strategy.min_candidates} 只，"
+                            f"保留上一轮按 {strategy.sort_by} 排序的前 {strategy.max_candidates} 只"
+                        ),
+                    )
+                )
+                break
             strategy = new_strategy
             candidates = new_candidates
             trend_diagnostics = new_trend_diag

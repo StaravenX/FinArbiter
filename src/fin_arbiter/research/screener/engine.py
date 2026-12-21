@@ -406,8 +406,11 @@ class QuantScreenerEngine:
             "median_pct_1d": round(float(valid_df["pct_change_1d"].median()), 2),
         }
 
-        if "pct_change_5d_snap" in valid_df.columns and valid_df["pct_change_5d_snap"].notna().any():
-            result["median_pct_5d"] = round(float(valid_df["pct_change_5d_snap"].median()), 2)
+        if "pct_change_5d_snap" in valid_df.columns:
+            chg5_all = valid_df["pct_change_5d_snap"].dropna()
+            if not chg5_all.empty:
+                result["median_pct_5d"] = round(float(chg5_all.median()), 2)
+                result["adv_5d_ratio"] = round(float((chg5_all > 0).mean()), 4)
 
         if "pct_change_20d_snap" in valid_df.columns:
             chg20_all = valid_df["pct_change_20d_snap"].dropna()

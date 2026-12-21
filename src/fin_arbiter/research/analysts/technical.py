@@ -96,7 +96,6 @@ class TechnicalAnalystAgent:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.1,
-            max_tokens=4096,
         )
 
     def audit(
@@ -129,8 +128,16 @@ class TechnicalAnalystAgent:
             extra_risk_lines.append(
                 f"波动幅度量化: ATR(14)={fact.atr_14} 元（约占现价 {fact.atr_14_pct}%）"
             )
+        if fact.weekly_kline_summary:
+            extra_risk_lines.append(f"周线聚合形态: {fact.weekly_kline_summary}")
         extra_block = "\n".join(extra_risk_lines)
         extra_section = f"\n{extra_block}" if extra_block else ""
+        vol_extra_parts = []
+        if fact.turnover_rate_5d_avg is not None:
+            vol_extra_parts.append(f"近5日均换手={fact.turnover_rate_5d_avg}%")
+        if fact.weekly_volume_ratio is not None:
+            vol_extra_parts.append(f"周量比(近5日/前5日)={fact.weekly_volume_ratio}")
+        vol_extra_str = (", " + ", ".join(vol_extra_parts)) if vol_extra_parts else ""
         user_prompt = (
             f"标的代码: {fact.stock_code}\n"
             f"交易日期: {fact.trade_date}\n"
@@ -138,7 +145,7 @@ class TechnicalAnalystAgent:
             f"涨跌幅: 1日 {fact.pct_change_1d:+g}%, 5日 {fact.pct_change_5d}%, 20日 {fact.pct_change_20d}%\n"
             f"均线系统: MA5={fact.ma5}, MA10={fact.ma10}, MA20={fact.ma20}, MA60={fact.ma60}, 偏离MA20乖离率={fact.bias_ma20}%\n"
             f"均线形态定性: {fact.ma_trend}\n"
-            f"成交量配合: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%, 量价特征={fact.volume_price_pattern}\n"
+            f"成交量配合: 5日量比={fact.vol_ratio_5d}, 换手率={fact.turnover_rate}%{vol_extra_str}, 量价特征={fact.volume_price_pattern}\n"
             f"震荡与动量指标: RSI-14={fact.rsi_14}, MACD信号={fact.macd_signal}, 布林带状态={fact.bollinger_status}\n"
             f"价格区间与波动: 近20日价格区间=[{fact.recent_20d_low}, {fact.recent_20d_high}]元, ATR波动率={fact.atr_14_pct}%{extra_section}\n"
             f"客观总结: {fact.summary}\n\n"

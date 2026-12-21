@@ -93,7 +93,10 @@ class TechnicalFact(BaseModel):
     ma_trend: str = Field(description="均线排列形态")
 
     turnover_rate: float | None = Field(default=None, description="当日换手率(%)")
+    turnover_rate_5d_avg: float | None = Field(default=None, description="近5日平均换手率(%)")
     vol_ratio_5d: float | None = Field(default=None, description="5日量比")
+    weekly_volume_ratio: float | None = Field(default=None, description="近5日成交量相对前5日成交量比值")
+    weekly_kline_summary: str | None = Field(default=None, description="近1周及近4周周K线聚合形态摘要")
     volume_price_pattern: str | None = Field(default=None, description="量价配合特征")
 
     rsi_14: float = Field(description="14日RSI")
@@ -139,8 +142,14 @@ class SentimentFact(BaseModel):
     main_net_inflow_3d: float | None = Field(default=None, description="近3日主力净流入(万元)")
     main_inflow_pct_3d: float | None = Field(default=None, description="近3日主力净流入占成交额比例(%)")
     retail_net_inflow_3d: float | None = Field(default=None, description="近3日散户净流入(万元)")
+    main_net_inflow_5d: float | None = Field(default=None, description="近5日主力净流入(万元)")
+    main_inflow_pct_5d: float | None = Field(default=None, description="近5日主力净流入占成交额均值比例(%)")
+    main_inflow_days_5d: int | None = Field(default=None, description="近5日主力净流入天数(0-5)")
+    main_net_inflow_20d: float | None = Field(default=None, description="近20日主力净流入(万元)")
 
     margin_net_buy_3d: float | None = Field(default=None, description="近3日融资净买入(万元)")
+    margin_net_buy_5d: float | None = Field(default=None, description="近5日融资净买入(万元)")
+    margin_net_buy_20d: float | None = Field(default=None, description="近20日融资净买入(万元)")
     lhb_summary: str | None = Field(default=None, description="近期龙虎榜席位特征")
 
     hot_rank: int | None = Field(default=None, description="全市场人气排名")

@@ -97,3 +97,54 @@ def test_sentiment_analyst_analyze():
     )
     assert fact.stock_code == "600000"
     assert fact.main_net_inflow_1d == 1000.0
+
+
+def test_sentiment_multiframe_5d_and_20d_and_prompt(monkeypatch):
+    mock_flows = [
+        {
+            "opendate": f"2026-10-{20 - i:02d}",
+            "trade": "100.0",
+            "netamount": str(10_000_000.0 if i < 3 else -2_000_000.0),
+            "ratioamount": "0.02" if i < 3 else "-0.01",
+            "cate_na": "0.0",
+            "cate_ra": "0.0",
+        }
+        for i in range(6)
+    ]
+    fact = SentimentAnalyst.analyze(
+        stock_code="600000",
+        flow_data=mock_flows,
+        df_lhb=pd.DataFrame(),
+    )
+    assert fact.main_net_inflow_1d == 1000.0
+    assert fact.main_net_inflow_3d == 3000.0
+    assert fact.main_net_inflow_5d == 2600.0
+    assert fact.main_inflow_days_5d == 3
+    assert fact.main_inflow_pct_5d == pytest.approx(0.8, abs=1e-2)
+    assert fact.main_net_inflow_20d == 2400.0
+
+    captured: dict = {}
+
+    def _fake_gen(**kwargs):
+        captured.update(kwargs)
+        return SentimentInterpretation(
+            stock_code="600000",
+            trade_date="2026-10-20",
+            main_force_intent="多周期分析",
+            retail_divergence="无明显背离",
+            market_heat_cycle="温和",
+            bullish_signals=[],
+            bearish_signals=[],
+            summary="测试摘要",
+        )
+
+    monkeypatch.setattr("fin_arbiter.research.analysts.sentiment.generate_structured_output", _fake_gen)
+    SentimentAnalystAgent(model=MagicMock()).reason(fact)
+    assert "当日主力净流入" in captured["user_prompt"]
+    assert "近3日主力净流入" in captured["user_prompt"]
+    assert "近5日主力净流入" in captured["user_prompt"]
+    assert "近20日主力净流入" in captured["user_prompt"]
+    assert "净流入天数 3 天" in captured["user_prompt"]
+    assert "两融净买入(5日/20日)" in captured["user_prompt"]
+    for word in ("避免", "防止", "建议", "警惕", "勿"):
+        assert word not in captured["system_prompt"]

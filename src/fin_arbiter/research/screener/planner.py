@@ -79,7 +79,6 @@ class ScreenerPlannerAgent:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.2,
-            max_tokens=4096,
         )
 
     def compile_strategy(
@@ -143,6 +142,7 @@ class ScreenerPlannerAgent:
         dec_ratio = market_breadth.get("decline_ratio", 0.0) * 100
         extended_keys = (
             "index_trends",
+            "adv_5d_ratio",
             "median_pct_20d",
             "adv_20d_ratio",
             "style_spreads",
@@ -162,6 +162,8 @@ class ScreenerPlannerAgent:
             snapshot_parts.append(f"当日中位涨跌 {market_breadth['median_pct_1d']:+.2f}%")
         if market_breadth.get("median_pct_5d") is not None:
             snapshot_parts.append(f"5日中位涨跌 {market_breadth['median_pct_5d']:+.2f}%")
+        if market_breadth.get("adv_5d_ratio") is not None:
+            snapshot_parts.append(f"5日上涨占比 {market_breadth['adv_5d_ratio'] * 100:.1f}%")
         if market_breadth.get("median_pct_20d") is not None:
             snapshot_parts.append(f"20日中位涨跌 {market_breadth['median_pct_20d']:+.2f}%")
         if market_breadth.get("adv_20d_ratio") is not None:

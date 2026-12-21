@@ -68,12 +68,25 @@ def calculate_technical_indicators(
         if "turnover_rate" in df.columns and pd.notna(df["turnover_rate"].iloc[-1])
         else None
     )
+    turnover_rate_5d_avg = None
+    if "turnover_rate" in df.columns:
+        recent_to = df["turnover_rate"].tail(5).dropna()
+        if not recent_to.empty:
+            turnover_rate_5d_avg = round(float(recent_to.astype(float).mean()), 4)
 
     vol_ratio_5d = None
     if len(df) >= 6:
         prior_5d_vol_mean = float(volume.iloc[-6:-1].mean())
         if prior_5d_vol_mean > 0:
             vol_ratio_5d = round(float(volume.iloc[-1] / prior_5d_vol_mean), 2)
+
+    weekly_volume_ratio = None
+    if len(df) >= 10:
+        prev_5d_vol_sum = float(volume.iloc[-10:-5].sum())
+        if prev_5d_vol_sum > 0:
+            weekly_volume_ratio = round(float(volume.iloc[-5:].sum() / prev_5d_vol_sum), 2)
+
+    weekly_kline_summary = _summarize_weekly_kline(df)
 
     volume_price_pattern = _evaluate_volume_price_pattern(pct_change_1d, vol_ratio_5d)
 
@@ -117,6 +130,8 @@ def calculate_technical_indicators(
         period_high=period_high,
         drawdown_from_high_pct=drawdown_from_high_pct,
         atr_14_pct=atr_14_pct,
+        weekly_volume_ratio=weekly_volume_ratio,
+        weekly_kline_summary=weekly_kline_summary,
     )
 
     return TechnicalFact(
@@ -133,7 +148,10 @@ def calculate_technical_indicators(
         bias_ma20=bias_ma20,
         ma_trend=ma_trend,
         turnover_rate=turnover_rate,
+        turnover_rate_5d_avg=turnover_rate_5d_avg,
         vol_ratio_5d=vol_ratio_5d,
+        weekly_volume_ratio=weekly_volume_ratio,
+        weekly_kline_summary=weekly_kline_summary,
         volume_price_pattern=volume_price_pattern,
         rsi_14=rsi_14,
         macd_signal=macd_signal,
@@ -282,6 +300,54 @@ def _calculate_atr_14_pct(
     return round(atr14 / current_price * 100, 2) if atr14 is not None else None
 
 
+def _summarize_weekly_kline(df: pd.DataFrame) -> str | None:
+    """将末尾最多 20 个交易日按连续 5 日窗口聚合为周 K 线形态摘要，不引用绝对日期。"""
+    if len(df) < 5:
+        return None
+    tail = df.tail(20)
+    blocks = [tail.iloc[i : i + 5] for i in range(len(tail) % 5, len(tail), 5)]
+    if not blocks:
+        return None
+
+    last_w = blocks[-1]
+    w_open = float(last_w["open"].iloc[0])
+    w_high = float(last_w["high"].max())
+    w_low = float(last_w["low"].min())
+    w_close = float(last_w["close"].iloc[-1])
+    if w_open <= 0:
+        return None
+    w_ret = (w_close - w_open) / w_open * 100.0
+    total_range = w_high - w_low
+    body = abs(w_close - w_open)
+    upper_shadow = w_high - max(w_open, w_close)
+    lower_shadow = min(w_open, w_close) - w_low
+
+    if total_range <= 1e-9:
+        candle_shape = "一字平盘"
+    elif body / total_range <= 0.2:
+        candle_shape = "十字星/窄实体"
+    elif upper_shadow / total_range >= 0.4 and upper_shadow > body:
+        candle_shape = "长上影"
+    elif lower_shadow / total_range >= 0.4 and lower_shadow > body:
+        candle_shape = "长下影"
+    elif w_close > w_open:
+        candle_shape = "实体阳线"
+    else:
+        candle_shape = "实体阴线"
+
+    bull_weeks = sum(1 for b in blocks if float(b["close"].iloc[-1]) >= float(b["open"].iloc[0]))
+    first_open = float(blocks[0]["open"].iloc[0])
+    multi_ret_str = ""
+    if len(blocks) >= 2 and first_open > 0:
+        multi_ret = (w_close - first_open) / first_open * 100.0
+        multi_ret_str = f"，近{len(blocks)}周收阳{bull_weeks}/{len(blocks)}周(累计{multi_ret:+.2f}%)"
+
+    return (
+        f"近5日聚合周K开{w_open:.2f}/高{w_high:.2f}/低{w_low:.2f}/收{w_close:.2f}"
+        f"({w_ret:+.2f}%，{candle_shape}){multi_ret_str}"
+    )
+
+
 def _generate_technical_summary(
     ma_trend: str,
     current_price: float,
@@ -295,19 +361,23 @@ def _generate_technical_summary(
     period_high: float | None,
     drawdown_from_high_pct: float | None,
     atr_14_pct: float | None,
+    weekly_volume_ratio: float | None = None,
+    weekly_kline_summary: str | None = None,
 ) -> str:
     bias_str = f"偏离MA20乖离率{bias_ma20:+.2f}%" if bias_ma20 is not None else "均线数据不足"
     vol_str = f"，5日量比{vol_ratio_5d:.2f}" if vol_ratio_5d is not None else ""
+    weekly_vol_str = f"，周量比{weekly_volume_ratio:.2f}" if weekly_volume_ratio is not None else ""
     drawdown_str = (
         f"，区间高点{period_high}元(回撤{drawdown_from_high_pct:+.2f}%)"
         if period_high is not None and drawdown_from_high_pct is not None
         else ""
     )
     atr_str = f"，ATR波动率{atr_14_pct:.2f}%" if atr_14_pct is not None else ""
+    weekly_k_str = f"；{weekly_kline_summary}" if weekly_kline_summary else ""
 
     return (
         f"{ma_trend}，现价{current_price}元({bias_str})；"
         f"RSI(14)={rsi_14:.1f}，MACD呈{macd_signal}；"
-        f"量价形态为{volume_price_pattern}{vol_str}；"
-        f"近20日价格区间[{recent_20d_low}, {recent_20d_high}]元{drawdown_str}{atr_str}。"
+        f"量价形态为{volume_price_pattern}{vol_str}{weekly_vol_str}；"
+        f"近20日价格区间[{recent_20d_low}, {recent_20d_high}]元{drawdown_str}{atr_str}{weekly_k_str}。"
     )

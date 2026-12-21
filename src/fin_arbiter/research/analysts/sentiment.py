@@ -25,7 +25,7 @@ SENTIMENT_ANALYST_SYSTEM_PROMPT = """你是一名资深 A 股资金流向与市�
 【核心专业准则】
 1. 分析师负责解读资金流向和市场情绪，交易决策由综合评估环节给出。
 2. 多维系统化研判：
-   - 主力操盘意图解析：结合单日与近3日主力净流入规模、主力净占比与流向趋势，客观透视主力是在低位吸筹、对倒拉高、还是逢高减持出货。
+   - 主力操盘意图解析：结合单日、近3日、近5日及近20日主力净流入规模、持续天数、主力净占比与两融变化，客观区分单日脉冲与阶段性筹码动向。
    - 散户资金博弈与多空剪刀差：重点分析主力与散户行为的背离程度。主力净流入与散户净流入的反向差值反映筹码集中度与洗盘/接盘博弈。
    - 情绪周期与市场热度：结合全市场人气排名变动、板块资金情绪与大盘环境，客观研判当前情绪处于冰点分歧、温和复苏、过热高潮还是退潮降温期。
    - 席位与龙虎榜特征：客观解读机构席位净买入额与买卖频次，区分中长线机构主导还是短线资金交易。
@@ -84,7 +84,6 @@ class SentimentAnalystAgent:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.2,
-            max_tokens=4096,
         )
 
     def audit(
@@ -120,10 +119,13 @@ class SentimentAnalystAgent:
 - 当日主力净流入: {f'{fact.main_net_inflow_1d:+.2f} 万元' if fact.main_net_inflow_1d is not None else '未披露'}
 - 近3日主力净流入: {f'{fact.main_net_inflow_3d:+.2f} 万元' if fact.main_net_inflow_3d is not None else '未披露'}
 - 近3日主力净占比: {f'{fact.main_inflow_pct_3d:+.2f}%' if fact.main_inflow_pct_3d is not None else '未披露'}
+- 近5日主力净流入: {f'{fact.main_net_inflow_5d:+.2f} 万元' if fact.main_net_inflow_5d is not None else '未披露'}（净占比 {f'{fact.main_inflow_pct_5d:+.2f}%' if fact.main_inflow_pct_5d is not None else '未披露'}，净流入天数 {f'{fact.main_inflow_days_5d} 天' if fact.main_inflow_days_5d is not None else '未披露'}）
+- 近20日主力净流入: {f'{fact.main_net_inflow_20d:+.2f} 万元' if fact.main_net_inflow_20d is not None else '未披露'}
 
 【散户与多空博弈】
 - 近3日散户净流入: {f'{fact.retail_net_inflow_3d:+.2f} 万元' if fact.retail_net_inflow_3d is not None else '未披露'}
 - 两融净买入(3日): {f'{fact.margin_net_buy_3d:+.2f} 万元' if fact.margin_net_buy_3d is not None else '未披露'}
+- 两融净买入(5日/20日): {f'{fact.margin_net_buy_5d:+.2f} 万元' if fact.margin_net_buy_5d is not None else '未披露'} / {f'{fact.margin_net_buy_20d:+.2f} 万元' if fact.margin_net_buy_20d is not None else '未披露'}
 
 【板块与市场情绪】
 - 所属板块情绪: {fact.sector_sentiment or '未披露'}
