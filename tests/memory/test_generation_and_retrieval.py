@@ -442,3 +442,62 @@ def test_evidence_catalog_extracts_invalidation_triggers_and_four_dim_pack(db_se
         process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.FLAWED, narrative="低估业绩催化", evidence_ids=["ORIG_04", "SUBS_06"]),
     )
     validate_reflection_analysis(analysis, catalog)
+
+
+def test_generate_structured_reflection_retries_on_evidence_validation_error(monkeypatch):
+    from decimal import Decimal
+
+    from fin_arbiter.memory.generation import generate_structured_reflection
+
+    catalog = EvidenceCatalog(
+        items=[
+            EvidenceItem(id="ORIG_01", category="ORIGINAL", source="DECISION_ARCHIVE", title="原评级", content="买入"),
+            EvidenceItem(id="SUBS_01", category="SUBSEQUENT", source="SETTLEMENT_ADVICE", title="结算", content="亏损"),
+        ],
+        advice_outcome="LOSS",
+        simulated_return_pct=Decimal("-5.0"),
+    )
+    bad = StructuredReflectionAnalysis(
+        judgment_reviews=[
+            JudgmentReviewItem(
+                statement="支撑有效",
+                verdict=JudgmentVerdict.FALSIFIED,
+                original_evidence_ids=["ORIG_01"],
+                subsequent_evidence_ids=[],
+                reasoning="跌破支撑",
+            )
+        ],
+        outcome_evaluation=OutcomeEvaluation(outcome_type="LOSS", narrative="亏损"),
+        process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.SOUND, narrative="合规", evidence_ids=["ORIG_01"]),
+    )
+    good = StructuredReflectionAnalysis(
+        judgment_reviews=[
+            JudgmentReviewItem(
+                statement="支撑有效",
+                verdict=JudgmentVerdict.FALSIFIED,
+                original_evidence_ids=["ORIG_01"],
+                subsequent_evidence_ids=["SUBS_01"],
+                reasoning="跌破支撑",
+            )
+        ],
+        outcome_evaluation=OutcomeEvaluation(outcome_type="LOSS", narrative="亏损"),
+        process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.SOUND, narrative="合规", evidence_ids=["ORIG_01"]),
+    )
+    calls: list[str] = []
+
+    def _fake_gen(**kwargs):
+        calls.append(kwargs["user_prompt"])
+        return bad if len(calls) == 1 else good
+
+    monkeypatch.setattr("fin_arbiter.memory.generation.generate_structured_output", _fake_gen)
+    analysis, _, _ = generate_structured_reflection(
+        catalog=catalog,
+        stock_code="STK001",
+        rating="BUY",
+        observation_days=5,
+        model=object(),
+    )
+    assert len(calls) == 2
+    assert "必须同时引用原始与后续证据" in calls[1]
+    assert "ORIG_01" in calls[0] and "SUBS_01" in calls[0]
+    assert analysis.judgment_reviews[0].subsequent_evidence_ids == ["SUBS_01"]

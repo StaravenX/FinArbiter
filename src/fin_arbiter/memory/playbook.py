@@ -648,7 +648,7 @@ def distill_playbook(
     )
 
     resolved_model_name = request.model_name or settings.deep_model or settings.quick_model
-    llm = model or get_chat_model(model_name=resolved_model_name, temperature=0.2, max_tokens=4096)
+    llm = model or get_chat_model(model_name=resolved_model_name, temperature=0.2)
     plan = generate_structured_output(
         system_prompt=PLAYBOOK_DISTILL_SYSTEM_PROMPT,
         user_prompt=user_prompt,

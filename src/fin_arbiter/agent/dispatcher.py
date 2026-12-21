@@ -456,7 +456,7 @@ class DispatcherAgent:
             self.model: BaseChatModel = model
         else:
             name = (model if isinstance(model, str) else None) or model_name
-            self.model = get_chat_model(model_name=name, max_tokens=4096)
+            self.model = get_chat_model(model_name=name)
 
         if isinstance(summary_model, str):
             self._summary_model: BaseChatModel | None = get_chat_model(

@@ -127,8 +127,14 @@ class JudgmentReviewItem(BaseMemorySchema):
 
     statement: str = Field(min_length=1, description="原核心论断概述")
     verdict: JudgmentVerdict = Field(description="复核结论: FULFILLED / FALSIFIED / UNVERIFIABLE")
-    original_evidence_ids: list[str] = Field(default_factory=list, description="引用的原始裁决证据编号")
-    subsequent_evidence_ids: list[str] = Field(default_factory=list, description="引用的后续观察事实编号")
+    original_evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="引用的原始裁决证据编号（仅填 ORIG_ 开头编号；verdict 为 FULFILLED 或 FALSIFIED 时必填）",
+    )
+    subsequent_evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="引用的后续观察事实编号（仅填 SUBS_ 开头编号；verdict 为 FULFILLED 或 FALSIFIED 时必填）",
+    )
     reasoning: str = Field(min_length=1, description="复核逻辑说明")
 
 
@@ -169,7 +175,10 @@ class ReusableLessonItem(BaseMemorySchema):
 class StructuredReflectionAnalysis(BaseMemorySchema):
     """模型输出的结构化可追溯复盘报告。"""
 
-    judgment_reviews: list[JudgmentReviewItem] = Field(default_factory=list)
+    judgment_reviews: list[JudgmentReviewItem] = Field(
+        default_factory=list,
+        description="逐项原判断复核列表（至少 1 条）",
+    )
     outcome_evaluation: OutcomeEvaluation
     process_evaluation: ProcessEvaluation
     causal_hypotheses: list[CausalHypothesisItem] = Field(default_factory=list)

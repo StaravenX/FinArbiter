@@ -57,7 +57,6 @@ class JudgementJudge:
         self.model = model or get_chat_model(
             model_name=model_name or settings.deep_model,
             temperature=0.1,
-            max_tokens=6144,
         )
         self.budget = budget
 

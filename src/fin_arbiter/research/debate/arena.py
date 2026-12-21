@@ -234,7 +234,6 @@ class BullResearcher:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
-            max_tokens=4096,
         )
         self.budget = budget
 
@@ -331,7 +330,6 @@ class BearResearcher:
         self.model = model or get_chat_model(
             model_name=model_name or settings.quick_model,
             temperature=0.3,
-            max_tokens=4096,
         )
         self.budget = budget
 
@@ -436,7 +434,6 @@ class DebateArena:
         self.model = model or get_chat_model(
             model_name=model_name or settings.deep_model,
             temperature=0.2,
-            max_tokens=4096,
         )
         self.budget = budget
         self.bull_researcher = BullResearcher(model=self.model, budget=budget)
@@ -601,5 +598,4 @@ class DebateArena:
             response_model=DebateMemo,
             model=self.model,
             temperature=0.2,
-            max_tokens=8192,
         )

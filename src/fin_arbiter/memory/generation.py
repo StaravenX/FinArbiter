@@ -513,7 +513,7 @@ def generate_structured_reflection(
 ) -> tuple[StructuredReflectionAnalysis, str, str]:
     """调用大模型基于证据目录生成结构化可追溯复盘，并返回总结文本与模型名。"""
     resolved_model_name = model_name or settings.deep_model or settings.quick_model
-    llm = model or get_chat_model(model_name=resolved_model_name, temperature=0.2, max_tokens=4096)
+    llm = model or get_chat_model(model_name=resolved_model_name, temperature=0.2)
     advice_outcome = catalog.advice_outcome or "UNKNOWN"
     ret_str = (
         f"{catalog.simulated_return_pct:.2f}%"
@@ -521,27 +521,52 @@ def generate_structured_reflection(
         else "无收益率数据"
     )
 
+    orig_ids = [it.id for it in catalog.get_by_category("ORIGINAL")]
+    subs_ids = [it.id for it in catalog.get_by_category("SUBSEQUENT")]
+    id_contract = (
+        f"可用原始证据编号: {', '.join(orig_ids) or '无'}\n"
+        f"可用后续证据编号: {', '.join(subs_ids) or '无'}\n"
+        "judgment_reviews 须至少包含 1 条，且判定为 FULFILLED 或 FALSIFIED 时"
+        "须同时填写 original_evidence_ids 与 subsequent_evidence_ids。\n\n"
+    )
     user_prompt = (
         f"标的: {stock_code}，初始评级: {rating}，观察交易日: {observation_days} 天。\n"
         f"建议侧结算判定: {advice_outcome}，模拟收益率: {ret_str}。\n\n"
+        f"{id_contract}"
         f"{catalog.format_for_prompt()}"
     )
 
-    try:
-        analysis = generate_structured_output(
-            system_prompt=REFLECTION_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            response_model=StructuredReflectionAnalysis,
-            model_name=resolved_model_name,
-            model=llm,
-        )
-    except Exception as exc:
-        raise ReflectionGenerationError(f"模型复盘生成失败: {exc}") from exc
+    current_prompt = user_prompt
+    analysis: StructuredReflectionAnalysis | None = None
+    last_val_err: EvidenceValidationError | None = None
+    for attempt in range(2):
+        try:
+            analysis = generate_structured_output(
+                system_prompt=REFLECTION_SYSTEM_PROMPT,
+                user_prompt=current_prompt,
+                response_model=StructuredReflectionAnalysis,
+                model_name=resolved_model_name,
+                model=llm,
+            )
+        except Exception as exc:
+            raise ReflectionGenerationError(f"模型复盘生成失败: {exc}") from exc
 
-    try:
-        validate_reflection_analysis(analysis, catalog)
-    except EvidenceValidationError as exc:
-        raise ReflectionGenerationError(f"复盘结果未通过证据边界校验: {exc}") from exc
+        try:
+            validate_reflection_analysis(analysis, catalog)
+            last_val_err = None
+            break
+        except EvidenceValidationError as exc:
+            last_val_err = exc
+            if attempt == 0:
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"【上一次输出未通过证据边界校验】: {exc}\n"
+                    f"请严格从可用原始证据编号（{', '.join(orig_ids) or '无'}）与"
+                    f"可用后续证据编号（{', '.join(subs_ids) or '无'}）中引用编号并补齐必填项后重新输出。"
+                )
+
+    if last_val_err is not None or analysis is None:
+        raise ReflectionGenerationError(f"复盘结果未通过证据边界校验: {last_val_err}")
 
     if catalog.advice_outcome:
         analysis.outcome_evaluation.outcome_type = catalog.advice_outcome

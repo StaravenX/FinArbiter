@@ -76,8 +76,9 @@ def get_chat_model(
     model_name: str | None = None,
     *,
     temperature: float = 0.2,
-    max_tokens: int | None = 8192,
+    max_tokens: int | None = None,
     timeout: float = DEFAULT_LLM_TIMEOUT,
+    max_retries: int | None = None,
 ) -> ChatOpenAI:
     """构造统一超时与凭证的 ChatOpenAI 实例。"""
     mdl = model_name or settings.quick_model
@@ -91,12 +92,15 @@ def get_chat_model(
         "api_key": settings.openai_api_key or "EMPTY_API_KEY",
         "temperature": temperature,
     }
+    if max_retries is not None:
+        kwargs["max_retries"] = max_retries
     if ctx is not None and ctx.enforce_budget:
         rem = ctx.remaining_timeout()
         if rem is not None:
             effective_timeout = min(timeout, rem)
-        # 在预算受控模式下由调用层显式管理重试，防止底层 SDK 静默绕过计数
-        kwargs["max_retries"] = 0
+        if max_retries is None:
+            # 在预算受控模式下由调用层显式管理重试，防止底层 SDK 静默绕过计数
+            kwargs["max_retries"] = 0
     kwargs["timeout"] = effective_timeout
     if settings.openai_api_base:
         kwargs["base_url"] = settings.openai_api_base
@@ -189,7 +193,7 @@ def generate_structured_output[T: BaseModel](
     response_model: type[T],
     model_name: str | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
     model: BaseChatModel | ChatOpenAI | Any | None = None,
     validation_context: dict[str, Any] | None = None,
 ) -> T:
@@ -241,6 +245,13 @@ def generate_structured_output[T: BaseModel](
         except ExecutionControlSignal:
             raise
         except Exception as exc:
+            if isinstance(exc, TimeoutError) or type(exc).__name__ in {
+                "APITimeoutError",
+                "ReadTimeout",
+                "ConnectTimeout",
+                "TimeoutException",
+            }:
+                raise
             last_error = exc
             if attempt == 0:
                 prev_hint = ""
@@ -289,7 +300,7 @@ def chat_completion(
     user_prompt: str,
     model_name: str | None = None,
     temperature: float = 0.3,
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     model: BaseChatModel | ChatOpenAI | Any | None = None,
 ) -> str:
     """通过 ChatOpenAI 进行文本对话生成，空输出时自动重试一次。"""
