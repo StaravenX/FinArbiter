@@ -1052,3 +1052,203 @@ def test_web_search_nested_progress_emission():
     assert data["card"]["type"] == "web_search_facts"
     assert data["card"]["query"] == "算力订单"
     assert len(data["card"]["facts"]) == 1
+
+
+def _make_sample_account_binding():
+    import uuid
+    from decimal import Decimal
+
+    from fin_arbiter.records.context import AccountBinding
+    from fin_arbiter.records.schema import (
+        AccountMode,
+        AccountPositionsSnapshot,
+        AccountValuationPosition,
+    )
+
+    acc_id = uuid.uuid4()
+    snapshot = AccountPositionsSnapshot(
+        account_id=acc_id,
+        account_name="模拟测试账户",
+        mode=AccountMode.SIMULATION,
+        account_version=1,
+        cash=Decimal(400000),
+        positions=[
+            AccountValuationPosition(
+                stock_code="600519",
+                quantity=100,
+                average_cost=Decimal(1500),
+                remaining_total_cost=Decimal(150000),
+                current_price=Decimal(1600),
+                market_value=Decimal(160000),
+                unrealized_pnl=Decimal(10000),
+                unrealized_pnl_pct=Decimal("6.67"),
+                position_pct=Decimal("16.00"),
+                quote_source="测试",
+                trade_date="2026-10-24",
+                sellable_shares=100,
+            ),
+            AccountValuationPosition(
+                stock_code="000858",
+                quantity=200,
+                average_cost=Decimal(120),
+                remaining_total_cost=Decimal(24000),
+                current_price=Decimal(130),
+                market_value=Decimal(26000),
+                unrealized_pnl=Decimal(2000),
+                unrealized_pnl_pct=Decimal("8.33"),
+                position_pct=Decimal("2.60"),
+                quote_source="测试",
+                trade_date="2026-10-24",
+                sellable_shares=200,
+            ),
+        ],
+        total_market_value=Decimal(186000),
+        total_equity=Decimal(1000000),
+        valuation_complete=True,
+    )
+    return AccountBinding(
+        account_id=acc_id,
+        account_name="模拟测试账户",
+        account_mode="SIMULATION",
+        version=1,
+        cash=Decimal(400000),
+        snapshot=snapshot,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_skips_pm_when_unbound(mock_arbitration_result):
+    async def fake_arbitrate(*, stock_code: str, holding_context: StockHoldingContext, include_chart: bool):
+        return mock_arbitration_result.model_copy(
+            update={"stock_code": stock_code, "holding_context": holding_context},
+            deep=True,
+        )
+
+    mock_pm = MagicMock()
+    model = BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "c1", "name": "arbitrate_stock", "args": {"stock_code": "000001"}, "type": "tool_call"}
+                    ],
+                ),
+                AIMessage(content="单股评估完成。"),
+            ]
+        )
+    )
+    dispatcher = DispatcherAgent(
+        model=model,
+        tool_executor=DispatchToolExecutor(arbitrate_handler=fake_arbitrate),
+        portfolio_manager=mock_pm,
+    )
+    resp = await dispatcher.chat_async("看看 000001")
+
+    mock_pm.allocate.assert_not_called()
+    assert resp.artifacts.portfolio_plan is None
+    assert "【组合管理师配置方案】" not in resp.answer
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_skips_pm_when_bound_without_arbitration():
+    from fin_arbiter.records.context import bound_account_context
+
+    binding = _make_sample_account_binding()
+    mock_pm = MagicMock()
+    model = BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "c1", "name": "get_account_positions", "args": {}, "type": "tool_call"}],
+                ),
+                AIMessage(content="已读取持仓。"),
+            ]
+        )
+    )
+    dispatcher = DispatcherAgent(
+        model=model,
+        tool_executor=DispatchToolExecutor(),
+        portfolio_manager=mock_pm,
+    )
+    with bound_account_context(binding):
+        resp = await dispatcher.chat_async("查看我的持仓")
+
+    mock_pm.allocate.assert_not_called()
+    assert resp.artifacts.portfolio_plan is None
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_runs_pm_mode_a_when_bound_with_arbitration(mock_arbitration_result):
+    from fin_arbiter.records.context import bound_account_context
+    from fin_arbiter.research.judgement.portfolio_manager import (
+        PortfolioAllocationOrder,
+        PortfolioAllocationPlan,
+    )
+
+    binding = _make_sample_account_binding()
+
+    async def fake_arbitrate(*, stock_code: str, holding_context: StockHoldingContext, include_chart: bool):
+        return mock_arbitration_result.model_copy(
+            update={"stock_code": stock_code, "holding_context": holding_context},
+            deep=True,
+        )
+
+    mock_engine = MagicMock()
+    mock_engine.get_market_snapshot.return_value = MagicMock()
+    mock_engine.evaluate_market_breadth.return_value = {
+        "total_count": 5000,
+        "decline_ratio": 0.25,
+    }
+
+    mock_pm = MagicMock()
+    mock_pm.allocate.return_value = PortfolioAllocationPlan(
+        market_regime_view="BULLISH",
+        target_total_position_pct=38.6,
+        allocation_rationale="结合存量持仓分配新仓位",
+        orders=[
+            PortfolioAllocationOrder(
+                stock_code="000001",
+                action="BUY",
+                target_position_pct=20.0,
+                priority=1,
+                rationale="个股看多，分配 20% 目标仓位",
+            )
+        ],
+    )
+
+    model = BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "c1", "name": "arbitrate_stock", "args": {"stock_code": "000001"}, "type": "tool_call"}
+                    ],
+                ),
+                AIMessage(content="完成评估。"),
+            ]
+        )
+    )
+    dispatcher = DispatcherAgent(
+        model=model,
+        tool_executor=DispatchToolExecutor(
+            arbitrate_handler=fake_arbitrate,
+            screener_engine=mock_engine,
+        ),
+        portfolio_manager=mock_pm,
+    )
+    with bound_account_context(binding):
+        resp = await dispatcher.chat_async("看看 000001 能不能买")
+
+    mock_pm.allocate.assert_called_once()
+    call_kwargs = mock_pm.allocate.call_args.kwargs
+    assert [v.stock_code for v in call_kwargs["verdicts"]] == ["000001"]
+    assert call_kwargs["fixed_holdings_count"] == 2
+    assert call_kwargs["fixed_position_pct"] == 18.6
+    assert call_kwargs["market_regime"] == {"total_count": 5000, "decline_ratio": 0.25}
+    assert resp.artifacts.portfolio_plan is not None
+    assert "000001" in resp.artifacts.portfolio_buy_tranches
+    assert "【组合管理师配置方案】" in resp.answer
+    assert "分批挂单参考" in resp.answer

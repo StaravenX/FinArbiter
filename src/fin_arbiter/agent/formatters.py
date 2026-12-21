@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fin_arbiter.agent.schema import DispatchArtifacts, ToolCallRecord
 from fin_arbiter.core.config import settings
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.judgement.portfolio_manager import PortfolioAllocationPlan
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate
 
@@ -228,6 +231,37 @@ def _format_analyst_bundle(bundle: AnalystReportsBundle) -> str:
     return "\n".join(lines)
 
 
+def _format_portfolio_plan(
+    plan: PortfolioAllocationPlan,
+    buy_tranches: dict[str, list[dict[str, Any]]],
+) -> str:
+    """格式化组合管理师输出的总仓位、各标的目标仓位与分批挂单参考。"""
+    lines = [
+        "【组合管理师配置方案】",
+        f"市场环境判断: {plan.market_regime_view} | 目标股票总仓位: {plan.target_total_position_pct:.2f}%",
+    ]
+    if plan.allocation_rationale.strip():
+        lines.append(f"配置理由: {plan.allocation_rationale.strip()}")
+    for order in sorted(plan.orders, key=lambda o: (o.priority, o.stock_code)):
+        rationale_str = f" | {order.rationale}" if order.rationale else ""
+        lines.append(
+            f"- {order.stock_code}: {order.action} | 目标仓位 {order.target_position_pct:.2f}%{rationale_str}"
+        )
+        tranches = buy_tranches.get(order.stock_code) or []
+        if tranches:
+            parts: list[str] = []
+            for idx, tr in enumerate(tranches, start=1):
+                tag = "首仓开盘保护档" if tr.get("open_only") else "回踩限价档"
+                parts.append(
+                    f"第{idx}档({tag}) 目标 {float(tr.get('target_position_pct') or 0.0):.2f}%"
+                    f" / 上限 {_format_value(tr.get('entry_price_high'))}"
+                    f" / 止损 {_format_value(tr.get('stop_loss_price'))}"
+                    f" / 目标价 {_format_value(tr.get('target_profit_price'))}"
+                )
+            lines.append("  分批挂单参考: " + "；".join(parts))
+    return "\n".join(lines)
+
+
 def _with_data_dates(answer: str, artifacts: DispatchArtifacts) -> str:
     """从结构化底稿提取去重日期信息置于回答顶部。"""
     bundles = [*artifacts.analyst_bundles, *(r.bundle for r in artifacts.arbitration_reports)]
@@ -252,6 +286,7 @@ def render_final_answer(
         and not artifacts.screening_summaries
         and not artifacts.screening_candidates
         and artifacts.account_positions is None
+        and artifacts.portfolio_plan is None
     ):
         final_text = answer
         if artifacts.exhausted:
@@ -286,6 +321,11 @@ def render_final_answer(
 
     for report in sorted(reports.values(), key=_report_sort_key):
         blocks.append(_format_arbitration_report(report, candidate_map.get(report.stock_code)))
+
+    if artifacts.portfolio_plan is not None:
+        blocks.append(
+            _format_portfolio_plan(artifacts.portfolio_plan, artifacts.portfolio_buy_tranches)
+        )
 
     for record in artifacts.failed_arbitrations:
         blocks.append(_format_failed_arbitration(record, reports))

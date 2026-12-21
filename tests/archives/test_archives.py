@@ -6,7 +6,7 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -341,7 +341,21 @@ async def test_dispatcher_account_tools_and_aggregate_check():
             ),
         )
 
-    executor = DispatchToolExecutor(arbitrate_handler=fake_arbitrate)
+    from fin_arbiter.research.judgement.portfolio_manager import PortfolioAllocationPlan
+
+    mock_engine = MagicMock()
+    mock_engine.get_market_snapshot.side_effect = RuntimeError("offline")
+    executor = DispatchToolExecutor(
+        arbitrate_handler=fake_arbitrate,
+        screener_engine=mock_engine,
+    )
+    mock_pm = MagicMock()
+    mock_pm.allocate.return_value = PortfolioAllocationPlan(
+        market_regime_view="NEUTRAL",
+        target_total_position_pct=76.19,
+        allocation_rationale="离线单测",
+        orders=[],
+    )
     with bound_account_context(binding):
         pos_summary, pos_snap = await executor.get_account_positions()
         assert "实盘主账户" in pos_summary
@@ -361,7 +375,11 @@ async def test_dispatcher_account_tools_and_aggregate_check():
                 ]
             )
         )
-        dispatcher = DispatcherAgent(model=model, tool_executor=executor)
+        dispatcher = DispatcherAgent(
+            model=model,
+            tool_executor=executor,
+            portfolio_manager=mock_pm,
+        )
         resp = await dispatcher.chat_async("帮我看看000001和000858能不能买")
 
     assert resp.artifacts.account_positions == snapshot
@@ -432,9 +450,24 @@ def test_dispatch_and_archives_api_end_to_end(
             ]
         )
     )
+    from fin_arbiter.research.judgement.portfolio_manager import PortfolioAllocationPlan
+
+    mock_engine = MagicMock()
+    mock_engine.get_market_snapshot.side_effect = RuntimeError("offline")
+    mock_pm = MagicMock()
+    mock_pm.allocate.return_value = PortfolioAllocationPlan(
+        market_regime_view="NEUTRAL",
+        target_total_position_pct=20.0,
+        allocation_rationale="离线单测",
+        orders=[],
+    )
     dispatcher = DispatcherAgent(
         model=model,
-        tool_executor=DispatchToolExecutor(arbitrate_handler=fake_arbitrate),
+        tool_executor=DispatchToolExecutor(
+            arbitrate_handler=fake_arbitrate,
+            screener_engine=mock_engine,
+        ),
+        portfolio_manager=mock_pm,
     )
     portfolio_client.app.dependency_overrides[get_dispatcher] = lambda: dispatcher
 

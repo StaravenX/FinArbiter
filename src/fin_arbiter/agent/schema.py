@@ -10,6 +10,7 @@ from fin_arbiter.core.token_budget import ContextWindowSnapshot, TokenUsageSumma
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
 from fin_arbiter.research.data.web_search import WebSearchResult
+from fin_arbiter.research.judgement.portfolio_manager import PortfolioAllocationPlan
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult
 from fin_arbiter.research.screener.schema import ScreeningCandidate
@@ -111,6 +112,12 @@ class DispatchArtifacts(BaseModel):
     )
     account_positions: AccountPositionsSnapshot | None = Field(
         default=None, description="可信账户持仓与资金快照"
+    )
+    portfolio_plan: PortfolioAllocationPlan | None = Field(
+        default=None, description="绑定账户时由组合管理师生成的组合级仓位与调仓方案"
+    )
+    portfolio_buy_tranches: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict, description="组合管理师 BUY 标的的两档建仓挂单参考"
     )
     failed_arbitrations: list[ToolCallRecord] = Field(
         default_factory=list, description="综合评估失败的工具调用记录"

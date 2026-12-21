@@ -1,0 +1,206 @@
+"""组合管理师（PortfolioManagerAgent）与波动率止损下限单元测试。"""
+
+from unittest.mock import MagicMock
+
+from fin_arbiter.research.judgement.portfolio_manager import (
+    PORTFOLIO_MANAGER_SYSTEM_PROMPT,
+    PortfolioAllocationOrder,
+    PortfolioAllocationPlan,
+    PortfolioManagerAgent,
+    StockVerdictInput,
+    apply_volatility_stop_loss_floor,
+    build_two_tranche_buy_orders,
+    enforce_portfolio_constraints,
+)
+
+
+def test_apply_volatility_stop_loss_floor() -> None:
+    # 过窄止损（-2.8%）按默认 8% 下限展宽
+    assert apply_volatility_stop_loss_floor(100.0, 97.2, atr_14_pct=2.0) == 92.0
+    # 高波动标的（ATR=4.5%，2.5倍=11.25%）动态展宽
+    assert apply_volatility_stop_loss_floor(100.0, 95.0, atr_14_pct=4.5) == 88.75
+    # 已有止损更宽时保持原值
+    assert apply_volatility_stop_loss_floor(100.0, 86.0, atr_14_pct=2.0) == 86.0
+    # 极高 ATR 按 15% 上限封顶
+    assert apply_volatility_stop_loss_floor(100.0, 99.0, atr_14_pct=10.0) == 85.0
+    # 缺失止损价时使用下限价兜底
+    assert apply_volatility_stop_loss_floor(100.0, None, atr_14_pct=2.0) == 92.0
+
+
+def test_enforce_portfolio_constraints_guardrails() -> None:
+    verdicts = [
+        StockVerdictInput(stock_code="S1", current_price=10.0, rating="HIGH_RISK_AVOID", confidence_score=80, is_holding=True, current_position_pct=20.0),
+        StockVerdictInput(stock_code="S2", current_price=10.0, rating="HIGH_RISK_AVOID", confidence_score=75, is_holding=False),
+        StockVerdictInput(stock_code="S3", current_price=10.0, rating="BUY", confidence_score=65),
+        StockVerdictInput(stock_code="S4", current_price=10.0, rating="BUY", confidence_score=62),
+        StockVerdictInput(stock_code="S5", current_price=10.0, rating="WATCH", confidence_score=60),
+        StockVerdictInput(stock_code="S6", current_price=10.0, rating="WATCH", confidence_score=58),
+    ]
+    raw_plan = PortfolioAllocationPlan(
+        market_regime_view="BULLISH",
+        target_total_position_pct=98.0,
+        allocation_rationale="测试护栏",
+        orders=[
+            PortfolioAllocationOrder(stock_code="S1", action="HOLD", target_position_pct=20.0, priority=1),
+            PortfolioAllocationOrder(stock_code="S2", action="BUY", target_position_pct=25.0, priority=1),
+            PortfolioAllocationOrder(stock_code="S3", action="BUY", target_position_pct=45.0, priority=1),
+            PortfolioAllocationOrder(stock_code="S4", action="BUY", target_position_pct=30.0, priority=2),
+            PortfolioAllocationOrder(stock_code="S5", action="BUY", target_position_pct=30.0, priority=3),
+            PortfolioAllocationOrder(stock_code="S6", action="BUY", target_position_pct=25.0, priority=4),
+        ],
+    )
+    enforced = enforce_portfolio_constraints(
+        raw_plan,
+        verdicts,
+        max_holdings=3,
+        max_single_position_pct=30.0,
+        max_total_position_pct=85.0,
+    )
+    by_code = {o.stock_code: o for o in enforced.orders}
+    assert enforced.target_total_position_pct == 85.0
+    assert by_code["S1"].action == "SELL" and by_code["S1"].target_position_pct == 0.0
+    assert by_code["S2"].action == "SKIP" and by_code["S2"].target_position_pct == 0.0
+    assert by_code["S5"].action == "SKIP" and by_code["S5"].target_position_pct == 0.0
+    assert by_code["S6"].action == "SKIP" and by_code["S6"].target_position_pct == 0.0
+    active = [o for o in enforced.orders if o.target_position_pct > 0]
+    assert len(active) == 2
+    assert all(o.target_position_pct <= 30.0 for o in active)
+    assert sum(o.target_position_pct for o in active) <= 85.01
+
+
+def test_enforce_portfolio_constraints_with_fixed_holdings() -> None:
+    verdicts = [
+        StockVerdictInput(stock_code="N1", current_price=10.0, rating="BUY", confidence_score=75),
+        StockVerdictInput(stock_code="N2", current_price=10.0, rating="BUY", confidence_score=70),
+        StockVerdictInput(stock_code="N3", current_price=10.0, rating="BUY", confidence_score=65),
+    ]
+    raw_plan = PortfolioAllocationPlan(
+        market_regime_view="BULLISH",
+        target_total_position_pct=95.0,
+        allocation_rationale="方式 A 部分组合约束测试",
+        orders=[
+            PortfolioAllocationOrder(stock_code="N1", action="BUY", target_position_pct=25.0, priority=1),
+            PortfolioAllocationOrder(stock_code="N2", action="BUY", target_position_pct=25.0, priority=2),
+            PortfolioAllocationOrder(stock_code="N3", action="BUY", target_position_pct=20.0, priority=3),
+        ],
+    )
+    enforced = enforce_portfolio_constraints(
+        raw_plan,
+        verdicts,
+        max_holdings=5,
+        max_single_position_pct=30.0,
+        max_total_position_pct=95.0,
+        fixed_holdings_count=3,
+        fixed_position_pct=60.0,
+    )
+    by_code = {o.stock_code: o for o in enforced.orders}
+    # 最多持仓 5 只，既有未评估 3 只占槽，新买最多保留 2 只
+    assert by_code["N3"].action == "SKIP" and by_code["N3"].target_position_pct == 0.0
+    # 剩余仓位预算 = 95% - 60% = 35%，N1(25)+N2(25)=50 按比例缩放至 17.5+17.5=35
+    assert by_code["N1"].target_position_pct == 17.5
+    assert by_code["N2"].target_position_pct == 17.5
+    assert sum(o.target_position_pct for o in enforced.orders) == 35.0
+
+
+def test_portfolio_manager_allocate_and_neutral_prompt(monkeypatch) -> None:
+    for word in ("避免", "防止", "建议", "警惕", "勿"):
+        assert word not in PORTFOLIO_MANAGER_SYSTEM_PROMPT
+    assert "100% 满仓" in PORTFOLIO_MANAGER_SYSTEM_PROMPT
+    assert "60%–80%" in PORTFOLIO_MANAGER_SYSTEM_PROMPT
+    assert "80%–95%" in PORTFOLIO_MANAGER_SYSTEM_PROMPT
+    assert "未持仓 WATCH 标的保持观望" in PORTFOLIO_MANAGER_SYSTEM_PROMPT
+
+    captured: dict = {}
+
+    def _fake_generate(**kwargs):
+        captured.update(kwargs)
+        return PortfolioAllocationPlan(
+            market_regime_view="BULLISH",
+            target_total_position_pct=80.0,
+            allocation_rationale="指数多头，适度配仓并补位优质观察标的",
+            orders=[
+                PortfolioAllocationOrder(stock_code="STK001", action="BUY", target_position_pct=40.0, priority=1),
+                PortfolioAllocationOrder(stock_code="STK002", action="BUY", target_position_pct=25.0, priority=2),
+                PortfolioAllocationOrder(stock_code="STK003", action="BUY", target_position_pct=20.0, priority=3),
+            ],
+        )
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.judgement.portfolio_manager.generate_structured_output",
+        _fake_generate,
+    )
+
+    pm = PortfolioManagerAgent(model=MagicMock())
+    plan = pm.allocate(
+        market_regime={"total_count": 5000, "decline_ratio": 0.2},
+        account_summary={"total_equity": 1000000.0, "cash_pct": 100.0},
+        verdicts=[
+            StockVerdictInput(stock_code="STK001", current_price=50.0, rating="BUY", confidence_score=65),
+            StockVerdictInput(stock_code="STK002", current_price=30.0, rating="WATCH", confidence_score=62),
+            StockVerdictInput(stock_code="STK003", current_price=20.0, rating="HIGH_RISK_AVOID", confidence_score=78),
+        ],
+        max_holdings=5,
+        max_single_position_pct=30.0,
+        max_total_position_pct=95.0,
+    )
+    by_code = {o.stock_code: o for o in plan.orders}
+    assert captured["system_prompt"] == PORTFOLIO_MANAGER_SYSTEM_PROMPT
+    assert by_code["STK001"].target_position_pct == 30.0
+    assert by_code["STK002"].action == "SKIP" and by_code["STK002"].target_position_pct == 0.0
+    assert by_code["STK003"].action == "SKIP" and by_code["STK003"].target_position_pct == 0.0
+
+
+def test_build_two_tranche_buy_orders() -> None:
+    # 常规带限价 BUY：生成底仓档（open_only，70%）+ 回踩限价档（GTC，补足至 100%）
+    two = build_two_tranche_buy_orders(
+        stock_code="300502",
+        signal_price=100.0,
+        target_position_pct=20.0,
+        entry_price_high=99.0,
+        entry_price_low=96.0,
+        stop_loss_price=97.0,
+        target_profit_price=120.0,
+        atr_14_pct=4.0,
+        reason="PM_BUY(BUY)",
+    )
+    assert len(two) == 2
+    starter, limit_ord = two
+    assert starter["open_only"] is True
+    assert starter["target_position_pct"] == 14.0
+    assert starter["entry_price_high"] == 102.8  # 0.7 * 4.0% = 2.8% 高开上限
+    assert starter["stop_loss_price"] == 89.1  # max(2.5*4%, 8%) = 10% 止损缓冲基于 99.0
+    assert limit_ord["open_only"] is False
+    assert limit_ord["target_position_pct"] == 20.0
+    assert limit_ord["entry_price_high"] == 99.0
+
+    # 高开保护夹紧区间 [2.5%, 4.0%]
+    low_atr = build_two_tranche_buy_orders(
+        stock_code="600519",
+        signal_price=100.0,
+        target_position_pct=16.0,
+        entry_price_high=100.0,
+        atr_14_pct=1.0,
+    )
+    assert low_atr[0]["entry_price_high"] == 102.5
+    high_atr = build_two_tranche_buy_orders(
+        stock_code="300308",
+        signal_price=100.0,
+        target_position_pct=16.0,
+        entry_price_high=100.0,
+        atr_14_pct=8.0,
+    )
+    assert high_atr[0]["entry_price_high"] == 104.0
+
+    # 无裁判限价（如 WATCH 补位）时返回单笔带高开保护开盘单并自动补齐 15% 止盈目标
+    watch_buy = build_two_tranche_buy_orders(
+        stock_code="300750",
+        signal_price=100.0,
+        target_position_pct=12.0,
+        entry_price_high=None,
+        atr_14_pct=3.0,
+    )
+    assert len(watch_buy) == 1
+    assert watch_buy[0]["open_only"] is True
+    assert watch_buy[0]["target_position_pct"] == 12.0
+    assert watch_buy[0]["entry_price_high"] == 102.5
+    assert watch_buy[0]["target_profit_price"] == 115.0

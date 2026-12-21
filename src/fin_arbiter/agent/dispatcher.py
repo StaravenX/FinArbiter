@@ -42,6 +42,7 @@ from fin_arbiter.core.execution import (
     ExecutionContext,
     ExecutionControlSignal,
     execution_context_scope,
+    execution_stage_scope,
     get_current_execution_context,
     progress_emitter_scope,
     tool_call_scope,
@@ -58,15 +59,21 @@ from fin_arbiter.core.token_budget import (
     estimate_tool_definitions_tokens,
 )
 from fin_arbiter.records.advice import check_aggregate_cash_constraints
-from fin_arbiter.records.context import get_current_account_binding
+from fin_arbiter.records.context import AccountBinding, get_current_account_binding
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
+from fin_arbiter.research.data.market_data import normalize_stock_code
 from fin_arbiter.research.data.web_search import WebSearchResult
 from fin_arbiter.research.fact_store import (
     SessionFactStore,
     fact_reuse_scope,
     get_current_fact_store,
     get_thread_fact_store,
+)
+from fin_arbiter.research.judgement.portfolio_manager import (
+    PortfolioManagerAgent,
+    StockVerdictInput,
+    build_two_tranche_buy_orders,
 )
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult
@@ -445,12 +452,14 @@ class DispatcherAgent:
         enable_context_compaction: bool = True,
         context_budget: ContextBudget | None = None,
         summary_model: BaseChatModel | str | None = None,
+        portfolio_manager: PortfolioManagerAgent | None = None,
     ) -> None:
         self.executor = tool_executor or DispatchToolExecutor()
         self.tools = tools or self.executor.create_tools()
         self.checkpointer = checkpointer
         self.enable_context_compaction = enable_context_compaction
         self._context_budget = context_budget
+        self._portfolio_manager = portfolio_manager
 
         if isinstance(model, BaseChatModel):
             self.model: BaseChatModel = model
@@ -605,6 +614,7 @@ class DispatcherAgent:
         tool_rounds = 0
         screener_failed = False
         final_answer_text = ""
+        screening_market_breadth: dict[str, Any] | None = None
         agent_stream = None
         loop = asyncio.get_running_loop()
         progress_queue: asyncio.Queue[DispatchStreamEvent] = asyncio.Queue()
@@ -805,6 +815,12 @@ class DispatcherAgent:
                             )
                             tool_records.append(record)
                             if (
+                                tc_name == "filter_stocks"
+                                and isinstance(artifact_obj, ScreeningResult)
+                                and artifact_obj.market_breadth
+                            ):
+                                screening_market_breadth = dict(artifact_obj.market_breadth)
+                            if (
                                 _record_tool_artifact(
                                     tc_name, text_summary, artifact_obj, record, artifacts
                                 )
@@ -855,6 +871,19 @@ class DispatcherAgent:
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
         _apply_account_final_checks(artifacts)
+        binding = get_current_account_binding()
+        if binding is not None and artifacts.arbitration_reports:
+            yield DispatchStreamEvent(
+                event="tool_progress",
+                stage="组合配置",
+                message="正在结合绑定账户持仓与市场状态生成组合仓位方案...",
+            )
+            await self._run_portfolio_manager(
+                artifacts,
+                binding,
+                screening_market_breadth,
+                active_ctx,
+            )
         answer = render_final_answer(cleaned_text, artifacts, max_steps=resolved_steps)
 
         if self.checkpointer is not None:
@@ -913,3 +942,156 @@ class DispatcherAgent:
                 context_window=context_window,
             ).model_dump(),
         )
+
+    def _fetch_market_regime_snapshot(self) -> dict[str, Any]:
+        """获取轻量全市场状态简报，异常时降级为不可用占位。"""
+        try:
+            engine = self.executor.screener_engine
+            df = engine.get_market_snapshot()
+            breadth = engine.evaluate_market_breadth(
+                df,
+                include_index_trend=True,
+                include_industry_names=False,
+            )
+            if isinstance(breadth, dict) and breadth:
+                return breadth
+        except Exception as exc:
+            logger.warning("获取组合配置市场状态简报失败，降级为中性基准: %s", exc)
+        return {"status": "unavailable", "note": "全市场快照暂不可用，按中性基准评估"}
+
+    async def _run_portfolio_manager(
+        self,
+        artifacts: DispatchArtifacts,
+        binding: AccountBinding,
+        cached_market_breadth: dict[str, Any] | None,
+        active_ctx: ExecutionContext,
+    ) -> None:
+        """在绑定账户且本轮存在个股裁决时调用组合管理师生成方式 A 组合配置方案。"""
+        try:
+            latest_reports: dict[str, ArbitrationResult] = {}
+            for report in artifacts.arbitration_reports:
+                latest_reports[normalize_stock_code(report.stock_code)] = report
+
+            verdicts: list[StockVerdictInput] = []
+            for code, report in latest_reports.items():
+                dec = report.decision
+                hctx = report.holding_context
+                tech_fact = report.bundle.technical_fact if report.bundle is not None else None
+                memo = report.debate_record.memo if report.debate_record is not None else None
+                risk_warnings = list(memo.consensus_risk_factors[:3]) if memo is not None else []
+                verdicts.append(
+                    StockVerdictInput(
+                        stock_code=code,
+                        current_price=dec.current_price,
+                        rating=dec.rating.value,
+                        confidence_score=dec.confidence_score,
+                        is_holding=bool(hctx.is_holding) if hctx is not None else False,
+                        current_position_pct=float(hctx.current_position_pct or 0.0) if hctx is not None else 0.0,
+                        unrealized_pnl_pct=hctx.unrealized_pnl_pct if hctx is not None else None,
+                        atr_14_pct=tech_fact.atr_14_pct if tech_fact is not None else None,
+                        stop_loss_price=dec.stop_loss_price,
+                        target_profit_price=dec.target_profit_price,
+                        entry_price_low=dec.entry_price_low,
+                        entry_price_high=dec.entry_price_high,
+                        executive_summary=dec.executive_summary,
+                        risk_warnings=risk_warnings,
+                    )
+                )
+
+            evaluated_codes = set(latest_reports.keys())
+            fixed_positions = [
+                p for p in binding.snapshot.positions if normalize_stock_code(p.stock_code) not in evaluated_codes
+            ]
+            fixed_holdings_count = len(fixed_positions)
+            fixed_position_pct = round(
+                sum(float(p.position_pct or 0.0) for p in fixed_positions),
+                2,
+            )
+
+            total_equity = float(binding.snapshot.total_equity) if binding.snapshot.total_equity is not None else None
+            total_mv = (
+                float(binding.snapshot.total_market_value)
+                if binding.snapshot.total_market_value is not None
+                else None
+            )
+            cash_val = float(binding.snapshot.cash)
+            cash_pct = (
+                round(max(0.0, min(100.0, cash_val / total_equity * 100.0)), 2)
+                if total_equity and total_equity > 0
+                else None
+            )
+            total_pos_pct = (
+                round(max(0.0, min(100.0, total_mv / total_equity * 100.0)), 2)
+                if total_equity is not None and total_mv is not None and total_equity > 0
+                else None
+            )
+            account_summary: dict[str, Any] = {
+                "account_name": binding.account_name,
+                "account_mode": binding.account_mode,
+                "total_equity": total_equity,
+                "cash": cash_val,
+                "cash_pct": cash_pct,
+                "current_total_position_pct": total_pos_pct,
+                "total_holdings_count": len(binding.snapshot.positions),
+                "fixed_holdings_count": fixed_holdings_count,
+                "fixed_position_pct": fixed_position_pct,
+                "fixed_holdings": [
+                    {
+                        "stock_code": normalize_stock_code(p.stock_code),
+                        "quantity": p.quantity,
+                        "position_pct": float(p.position_pct) if p.position_pct is not None else None,
+                        "unrealized_pnl_pct": float(p.unrealized_pnl_pct)
+                        if p.unrealized_pnl_pct is not None
+                        else None,
+                    }
+                    for p in fixed_positions
+                ],
+            }
+
+            market_regime = (
+                cached_market_breadth
+                if cached_market_breadth is not None
+                else await asyncio.to_thread(self._fetch_market_regime_snapshot)
+            )
+            pm = self._portfolio_manager or PortfolioManagerAgent()
+
+            def _call_pm() -> Any:
+                with execution_context_scope(active_ctx), execution_stage_scope("portfolio_manager"):
+                    return pm.allocate(
+                        market_regime=market_regime,
+                        account_summary=account_summary,
+                        verdicts=verdicts,
+                        fixed_holdings_count=fixed_holdings_count,
+                        fixed_position_pct=fixed_position_pct,
+                    )
+
+            plan = await asyncio.to_thread(_call_pm)
+            artifacts.portfolio_plan = plan
+
+            buy_tranches: dict[str, list[dict[str, Any]]] = {}
+            for order in plan.orders:
+                if order.action != "BUY" or order.target_position_pct <= 0:
+                    continue
+                rep = latest_reports.get(order.stock_code)
+                if rep is None:
+                    continue
+                dec = rep.decision
+                tech_fact = rep.bundle.technical_fact if rep.bundle is not None else None
+                tranches = build_two_tranche_buy_orders(
+                    stock_code=order.stock_code,
+                    signal_price=dec.current_price,
+                    target_position_pct=order.target_position_pct,
+                    entry_price_high=dec.entry_price_high,
+                    entry_price_low=dec.entry_price_low,
+                    stop_loss_price=dec.stop_loss_price,
+                    target_profit_price=dec.target_profit_price,
+                    atr_14_pct=tech_fact.atr_14_pct if tech_fact is not None else None,
+                    reason=f"PM_BUY({dec.rating.value})",
+                )
+                if tranches:
+                    buy_tranches[order.stock_code] = tranches
+            artifacts.portfolio_buy_tranches = buy_tranches
+        except (asyncio.CancelledError, ExecutionControlSignal):
+            raise
+        except Exception as exc:
+            logger.warning("组合管理师配置执行失败，保留个股研判结果: %s", exc)
