@@ -52,6 +52,7 @@ class FundamentalFact(BaseModel):
 
     rd_expense_ratio: float | None = Field(default=None, description="研发费用占营收比(%)")
     industry_pe_median: float | None = Field(default=None, description="所属行业市盈率中位数")
+    earnings_preview: str | None = Field(default=None, description="最新业绩预告或业绩快报摘要")
     consensus_summary: str | None = Field(default=None, description="机构一致预期与目标价/盈利预测摘要")
     governance_and_business: str | None = Field(default=None, description="股东户数变动与主营业务经营补充")
     summary: str = Field(description="客观财务事实与排雷提炼")

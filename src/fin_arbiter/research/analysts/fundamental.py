@@ -122,6 +122,8 @@ class FundamentalAnalystAgent:
         extra_lines: list[str] = []
         if fact.industry_pe_median is not None:
             extra_lines.append(f"所属行业PE中位数: {fact.industry_pe_median} 倍")
+        if fact.earnings_preview:
+            extra_lines.append(f"最新业绩快报与预告: {fact.earnings_preview}")
         if fact.consensus_summary:
             extra_lines.append(f"机构一致预期与评级: {fact.consensus_summary}")
         if fact.governance_and_business:

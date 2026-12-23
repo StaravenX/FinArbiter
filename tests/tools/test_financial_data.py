@@ -280,6 +280,140 @@ def test_fetch_fundamental_fact_from_ftshare_and_hithink(monkeypatch):
     assert "速动比率=3.1" in fact.summary
 
 
+def test_fetch_fundamental_fact_enriches_preview_holders_and_industry_pe(monkeypatch):
+    import fin_arbiter.research.data.financial_data as fin_mod
+
+    monkeypatch.setattr(fin_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    monkeypatch.setattr(fin_mod.hithink_client, "_explicit_api_key", "")
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_financial_statements",
+        lambda code, as_of_date=None: {
+            "income": [{"year": 2025, "report_type": "annual", "publish_date": "2026-03-31", "t_revenue": "300e8", "cost": "180e8", "parcomp_n_profit": "100e8"}],
+            "balance": [{"year": 2025, "report_type": "annual", "publish_date": "2026-03-31", "t_assets": "500e8", "asset_liability_ratio": "30.0"}],
+            "cashflow": [{"year": 2025, "report_type": "annual", "publish_date": "2026-03-31", "net_oper_cash_flow": "105e8"}],
+        },
+    )
+    monkeypatch.setattr(fin_mod.ftshare_client, "fetch_stock_valuation_history", lambda code, years=5, as_of_date=None: [])
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_performance_express",
+        lambda code, as_of_date=None: [{"year": 2025, "report_type": "annual", "report_type_cn": "年报", "publish_date": "2026-02-28", "total_revenue_yoy": "60.2", "net_profit_yoy": "108.8", "roe": "36.0"}],
+    )
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_performance_forecast",
+        lambda code, as_of_date=None: [{"year": 2026, "report_type": "q1", "report_type_cn": "一季报", "publish_date": "2026-04-08", "forecast_subject": "归母净利润", "forecast_type": "预增", "forecast_value_min": "30e8", "forecast_value_max": "35e8", "yoy_change_min": "80", "yoy_change_max": "110"}],
+    )
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_holder_nums",
+        lambda code, as_of_date=None: [{"report_date": "2025-12-31", "publish_date": "2026-03-31", "holder_num": 150000, "holder_num_change_ratio": "-5.2", "ften_holder_ratio": "35.4"}],
+    )
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_top_float_holders",
+        lambda code, as_of_date=None: [{"publish_date": "2026-03-31", "fen_holders": [{"shareholder_name": "控股股东A", "share_ratio": "12.5", "change_type": "增持"}]}],
+    )
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "get_cached_market_snapshot",
+        lambda trade_date=None: pd.DataFrame(
+            [
+                {"stock_code": "300308", "industry": "通信设备", "pe_ttm": 50.0},
+                {"stock_code": "300502", "industry": "通信设备", "pe_ttm": 40.0},
+                {"stock_code": "002281", "industry": "通信设备", "pe_ttm": 30.0},
+            ]
+        ),
+    )
+
+    fact = fetch_fundamental_fact(stock_code="300308", as_of_date="2026-04-09")
+    assert fact.industry == "通信设备"
+    assert fact.industry_pe_median == 40.0
+    assert fact.earnings_preview is not None and "业绩快报" in fact.earnings_preview and "业绩预告" in fact.earnings_preview
+    assert fact.governance_and_business is not None and "股东户数150000" in fact.governance_and_business and "控股股东A" in fact.governance_and_business
+
+
 def test_fetch_fundamental_fact_requires_ftshare_key_without_df():
     with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
         fetch_fundamental_fact(stock_code="300308")
+
+
+def test_build_earnings_preview_normalizes_negative_base_direction(monkeypatch):
+    import fin_arbiter.research.data.financial_data as fin_mod
+
+    monkeypatch.setattr(fin_mod.ftshare_client, "fetch_performance_express", lambda code, as_of_date=None: [])
+    # 负基数扭亏但上游误标为“预减”（如 001309）
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_performance_forecast",
+        lambda code, as_of_date=None: [
+            {
+                "year": 2026,
+                "report_type": "q1",
+                "report_type_cn": "一季报",
+                "publish_date": "2026-04-01",
+                "forecast_subject": "归母净利润",
+                "forecast_type": "预减",
+                "forecast_value_min": "3150000000",
+                "forecast_value_max": "3650000000",
+                "yoy_change_min": "4659.42",
+                "yoy_change_max": "5383.14",
+                "last_year_value": "-69087700",
+            }
+        ],
+    )
+    txt1 = fin_mod._build_earnings_preview("001309", "2026-04-01", "2025-12-31")
+    assert txt1 is not None
+    assert "扭亏" in txt1 and "预减" not in txt1
+    assert "去年同期-0.69亿元" in txt1 and "同比+4659.4%~+5383.1%" in txt1
+
+    # 负基数扭亏且同比填 0 占位（如 002647）
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_performance_forecast",
+        lambda code, as_of_date=None: [
+            {
+                "year": 2025,
+                "report_type": "annual",
+                "report_type_cn": "年报",
+                "publish_date": "2026-01-31",
+                "forecast_subject": "归母净利润",
+                "forecast_type": "预减",
+                "forecast_value_min": "254000000",
+                "forecast_value_max": "380000000",
+                "yoy_change_min": "0",
+                "yoy_change_max": "0",
+                "last_year_value": "-832988300",
+            }
+        ],
+    )
+    txt2 = fin_mod._build_earnings_preview("002647", "2026-04-16", "2025-12-31")
+    assert txt2 is not None
+    assert "扭亏" in txt2 and "预减" not in txt2
+    assert "去年同期-8.33亿元" in txt2 and "+0.0%" not in txt2
+
+    # 负基数增亏但上游误标为“预增”
+    monkeypatch.setattr(
+        fin_mod.ftshare_client,
+        "fetch_performance_forecast",
+        lambda code, as_of_date=None: [
+            {
+                "year": 2025,
+                "report_type": "annual",
+                "report_type_cn": "年报",
+                "publish_date": "2026-01-24",
+                "forecast_subject": "归母净利润",
+                "forecast_type": "预增",
+                "forecast_value_min": "-1150000000",
+                "forecast_value_max": "-770000000",
+                "yoy_change_min": "0",
+                "yoy_change_max": "0",
+                "last_year_value": "-215339900",
+            }
+        ],
+    )
+    txt3 = fin_mod._build_earnings_preview("002647", "2026-04-16", "2025-12-31")
+    assert txt3 is not None
+    assert "增亏" in txt3 and "预增" not in txt3
+    assert "去年同期-2.15亿元" in txt3 and "+0.0%" not in txt3

@@ -4,6 +4,8 @@
 基于四大分析师客观研报事实暴露风险盲区与预期差，产出结构化多空博弈备忘录。
 """
 
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -44,12 +46,12 @@ BULL_RESEARCHER_SYSTEM = """你是一名资深买方多头策略研究员。
 """
 
 BEAR_RESEARCHER_SYSTEM = """你是一名风险研究员。
-你的核心职责是检验多方假设，识别底稿支持的下行风险与压力情景。
+你的核心职责是基于给定的客观研报事实底稿，识别标的的下行风险与压力情景，并在第二轮核验多方一辩假设。
 
 【工作准则】
 1. 财务、估值和技术测算以事实底稿中的当期数据为准。
-2. 基于底稿客观审查多方假设在基本面质量、估值与业绩匹配度、技术结构与量价、资金流向及政策事件维度的潜在风险。
-3. 证据要求：第一轮列出底稿支持的主要风险，第二轮依据第一轮和事实底稿分析多方回应。
+2. 基于底稿客观审查标的在基本面质量、估值与业绩匹配度、技术结构与量价、资金流向及政策事件维度的潜在风险。
+3. 证据要求：第一轮基于底稿独立列出主要风险，第二轮依据第一轮观点与事实底稿回应多方陈述。
 4. 聚焦风险证据、压力情景与看空证伪边界；交易评级、价格与仓位由综合评估环节给出。
 5. 依据事实客观评估风险；数据源未披露的常规字段（如缺失指标）仅作信息边界标注，不作为负面风险扣分项。
 """
@@ -337,23 +339,21 @@ class BearResearcher:
         self,
         stock_code: str,
         facts_summary: str,
-        round1_bull: str,
         *,
         supplementary_facts: str | None = None,
         memory_evidence: str | None = None,
         playbook_text: str | None = None,
     ) -> str:
-        """第一轮分析：检查多方观点，说明主要风险。"""
-        debate_history = f"【多方第一轮观点】:\n{round1_bull}"
+        """第一轮独立立论：基于底稿独立识别主要风险。"""
         task_instruction = (
-            "【第一轮空头质询与风险审查要求】:\n"
-            "请基于事实底稿，针对多方陈述开展风险审查：\n"
-            "1. 检验多方在基本面盈利持续性、成长假设与估值匹配度上的薄弱环节；\n"
-            "2. 审查技术形态、乖离波动、量价配合与资金流向中的潜在风险特征；\n"
-            "3. 揭示公告、政策或基本面事实底稿中存在的实质性风险点；\n"
-            "4. 评估主要下行情景及关键支撑失效时的下行幅度。\n"
+            "【第一轮空头风险立论要求】:\n"
+            "请基于事实底稿，独立阐述本标的的主要下行风险。按以下维度结构化陈述（仅展开底稿有事实支撑的维度）:\n"
+            "1. 基本面盈利持续性、成长假设与估值匹配度上的薄弱环节\n"
+            "2. 技术形态、乖离波动、量价配合与资金流向中的潜在风险特征\n"
+            "3. 公告、政策或基本面事实底稿中存在的实质性风险点\n"
+            "4. 主要下行情景及关键支撑失效时的下行幅度\n"
             "【分析要求】\n"
-            "- 一辩全面列出观点原则：第一轮列出底稿支持的主要风险，第二轮针对已有观点回应。\n"
+            "- 一辩全面列出观点原则：第一轮基于底稿独立列出主要风险，第二轮针对已有观点回应。\n"
             "- 论据使用事实底稿提供的数据与事件。\n"
             "- 聚焦风险分析，交易决策由综合评估环节给出。\n"
             "（字数控制在 400~600 字，表达清晰，突出重点）"
@@ -362,7 +362,6 @@ class BearResearcher:
             base_system=BEAR_RESEARCHER_SYSTEM,
             stock_code=stock_code,
             facts_summary=facts_summary,
-            debate_history=debate_history,
             task_instruction=task_instruction,
             supplementary_facts=supplementary_facts,
             memory_evidence=memory_evidence,
@@ -382,24 +381,22 @@ class BearResearcher:
         facts_summary: str,
         round1_bull: str,
         round1_bear: str,
-        round2_bull: str,
         *,
         supplementary_facts: str | None = None,
         memory_evidence: str | None = None,
         playbook_text: str | None = None,
     ) -> str:
-        """第二轮终局质询：针对多头的防守进行最终施压与下行空间定性。"""
+        """第二轮交叉回应：针对多方第一轮陈述进行核验与下行定性。"""
         debate_history = (
-            f"【多方第一轮观点】:\n{round1_bull}\n\n"
-            f"【空头一辩已列出观点要点（辩论范围界限）】:\n{round1_bear}\n\n"
-            f"【多头第二轮最新回应】:\n{round2_bull}"
+            f"【第一轮多方陈述】:\n{round1_bull}\n\n"
+            f"【第一轮你的风险陈述（辩论范围界限）】:\n{round1_bear}"
         )
         task_instruction = (
-            "【第二轮空头终局质询任务】:\n"
-            "请针对多头的第二轮最新防守分析多方回应并评估下行情景：\n"
-            "1. 核验论证：指出多头第二轮答辩中与底稿数据不符或假设偏乐观之处；\n"
+            "【第二轮空头交叉回应任务】:\n"
+            "请针对多方第一轮陈述开展核验并评估下行情景：\n"
+            "1. 核验论证：指出多方一辩中与底稿数据不符或假设偏乐观之处；\n"
             "2. 压力情景测算：以事实底稿中的当期财务、估值和价格数据为基准；\n"
-            "3. 证据范围：依据第一轮观点和事实底稿分析多方回应；\n"
+            "3. 证据范围：依据第一轮观点和事实底稿回应多方陈述；\n"
             "4. 风险定性与看空边界：客观界定下行敞口属于基本面/趋势实质受损还是短期波动分歧，并诚实说明在何种具体信号出现时本看空担忧将被证伪或出清。\n"
             "【表达要求】直接阐述压力测算与风险依据，控制在 350—450 字；交易决策由综合评估环节给出。"
         )
@@ -470,22 +467,28 @@ class DebateArena:
             holding_context=holding_context,
         )
 
-        # 第一轮分析：多头立论与空头质询
-        round1_bull = self.bull_researcher.present_argument(
-            stock_code=stock_code,
-            facts_summary=core_facts,
-            supplementary_facts=supplementary_facts,
-            memory_evidence=memory_evidence,
-            playbook_text=playbook_text,
-        )
-        round1_bear = self.bear_researcher.cross_examine(
-            stock_code=stock_code,
-            facts_summary=core_facts,
-            round1_bull=round1_bull,
-            supplementary_facts=supplementary_facts,
-            memory_evidence=memory_evidence,
-            playbook_text=playbook_text,
-        )
+        # 第一轮分析：多空并发独立立论
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_bull1 = pool.submit(
+                contextvars.copy_context().run,
+                self.bull_researcher.present_argument,
+                stock_code=stock_code,
+                facts_summary=core_facts,
+                supplementary_facts=supplementary_facts,
+                memory_evidence=memory_evidence,
+                playbook_text=playbook_text,
+            )
+            f_bear1 = pool.submit(
+                contextvars.copy_context().run,
+                self.bear_researcher.cross_examine,
+                stock_code=stock_code,
+                facts_summary=core_facts,
+                supplementary_facts=supplementary_facts,
+                memory_evidence=memory_evidence,
+                playbook_text=playbook_text,
+            )
+            round1_bull = f_bull1.result()
+            round1_bear = f_bear1.result()
         round1 = DebateRound(
             round_num=1,
             bull_statement=round1_bull,
@@ -494,30 +497,36 @@ class DebateArena:
         emit_tool_progress(
             sub_stage="debate_round",
             stage="多空分析",
-            message="第 1 轮多空立论与质询完成",
+            message="第 1 轮多空独立立论完成",
             data={"stock_code": stock_code, "round": 1},
         )
 
-        # 第二轮分析：多头答辩与空头施压
-        round2_bull = self.bull_researcher.rebut_and_defend(
-            stock_code=stock_code,
-            facts_summary=core_facts,
-            round1_bull=round1_bull,
-            round1_bear=round1_bear,
-            supplementary_facts=supplementary_facts,
-            memory_evidence=memory_evidence,
-            playbook_text=playbook_text,
-        )
-        round2_bear = self.bear_researcher.final_pushback(
-            stock_code=stock_code,
-            facts_summary=core_facts,
-            round1_bull=round1_bull,
-            round1_bear=round1_bear,
-            round2_bull=round2_bull,
-            supplementary_facts=supplementary_facts,
-            memory_evidence=memory_evidence,
-            playbook_text=playbook_text,
-        )
+        # 第二轮分析：多空并发交叉回应对方一辩
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_bull2 = pool.submit(
+                contextvars.copy_context().run,
+                self.bull_researcher.rebut_and_defend,
+                stock_code=stock_code,
+                facts_summary=core_facts,
+                round1_bull=round1_bull,
+                round1_bear=round1_bear,
+                supplementary_facts=supplementary_facts,
+                memory_evidence=memory_evidence,
+                playbook_text=playbook_text,
+            )
+            f_bear2 = pool.submit(
+                contextvars.copy_context().run,
+                self.bear_researcher.final_pushback,
+                stock_code=stock_code,
+                facts_summary=core_facts,
+                round1_bull=round1_bull,
+                round1_bear=round1_bear,
+                supplementary_facts=supplementary_facts,
+                memory_evidence=memory_evidence,
+                playbook_text=playbook_text,
+            )
+            round2_bull = f_bull2.result()
+            round2_bear = f_bear2.result()
         round2 = DebateRound(
             round_num=2,
             bull_statement=round2_bull,
@@ -526,7 +535,7 @@ class DebateArena:
         emit_tool_progress(
             sub_stage="debate_round",
             stage="多空分析",
-            message="第 2 轮多空答辩完成，正在提炼多空备忘录...",
+            message="第 2 轮多空交叉回应完成，正在提炼多空备忘录...",
             data={"stock_code": stock_code, "round": 2},
         )
 

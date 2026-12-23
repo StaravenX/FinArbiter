@@ -234,6 +234,8 @@ def _build_fundamental_summary(fact: FundamentalFact) -> str:
 
     if fact.industry_pe_median is not None:
         parts.append(f"行业PE中位数={fact.industry_pe_median}")
+    if fact.earnings_preview:
+        parts.append(f"业绩前瞻: {fact.earnings_preview}。")
     if fact.consensus_summary:
         parts.append(f"机构预期: {fact.consensus_summary}。")
     if fact.governance_and_business:
@@ -270,6 +272,169 @@ def _compute_dividend_yield(
     if cash_per_10 <= 0:
         return None
     return round((cash_per_10 / 10.0) / latest_price * 100.0, 2)
+
+
+def _build_earnings_preview(
+    clean_code: str,
+    as_of_date: str | None,
+    report_period: str,
+) -> str | None:
+    """结合最新业绩快报与业绩预告生成简洁前瞻摘要（strict PIT）。"""
+    ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+    min_pub = (date.fromisoformat(ref_iso) - timedelta(days=180)).isoformat()
+    parts: list[str] = []
+
+    def _is_relevant(row: dict[str, Any]) -> bool:
+        pub = str(row.get("publish_date") or "")
+        if pub and pub < min_pub:
+            return False
+        yr = row.get("year")
+        rt = str(row.get("report_type") or "").lower()
+        suf, _ = _REPORT_TYPE_MAP.get(rt, ("12-31", "4"))
+        return not (yr and report_period and f"{yr}-{suf}" < report_period)
+
+    try:
+        express_rows = ftshare_client.fetch_performance_express(clean_code, as_of_date=as_of_date)
+        rel_exp = [r for r in express_rows if _is_relevant(r)]
+        if rel_exp:
+            row = rel_exp[-1]
+            rlabel = f"{row.get('year')}{row.get('report_type_cn') or row.get('report_type') or ''}"
+            seg = [f"[业绩快报 {row.get('publish_date') or ''} · {rlabel}]"]
+            if (rev_yoy := _to_float(row.get("total_revenue_yoy"))) is not None:
+                seg.append(f"营收同比{rev_yoy:+.2f}%")
+            if (np_yoy := _to_float(row.get("net_profit_yoy"))) is not None:
+                seg.append(f"归母净利同比{np_yoy:+.2f}%")
+            if (roe_v := _to_float(row.get("roe"))) is not None:
+                seg.append(f"ROE={roe_v:.2f}%")
+            parts.append(" ".join(seg))
+    except Exception as exc:
+        logger.debug("获取 %s 业绩快报失败: %s", clean_code, exc)
+
+    try:
+        forecast_rows = ftshare_client.fetch_performance_forecast(clean_code, as_of_date=as_of_date)
+        rel_fc = [r for r in forecast_rows if _is_relevant(r)]
+        if rel_fc:
+            row = rel_fc[-1]
+            rlabel = f"{row.get('year')}{row.get('report_type_cn') or row.get('report_type') or ''}"
+            ftype = str(row.get("forecast_type") or "").strip()
+            subj = str(row.get("forecast_subject") or "净利润").strip()
+            vmin = _to_float(row.get("forecast_value_min"))
+            vmax = _to_float(row.get("forecast_value_max"))
+            ymin = _to_float(row.get("yoy_change_min"))
+            ymax = _to_float(row.get("yoy_change_max"))
+            ly = _to_float(row.get("last_year_value"))
+            if vmin is not None and vmax is not None and ly is not None:
+                mid = (vmin + vmax) / 2.0
+                if ly < 0 and vmin > 0:
+                    ftype = "扭亏"
+                elif ly < 0 and vmax < 0:
+                    ftype = "减亏" if mid > ly else ("增亏" if mid < ly else "续亏")
+                elif ly > 0 and vmax < 0:
+                    ftype = "首亏"
+                elif ly > 0 and vmin >= 0:
+                    if mid > ly and ftype not in {"预增", "略增"}:
+                        ftype = "预增"
+                    elif mid < ly and ftype not in {"预减", "略减"}:
+                        ftype = "预减"
+            seg = [f"[业绩预告 {row.get('publish_date') or ''} · {rlabel}] {subj}{ftype}"]
+            if vmin is not None and vmax is not None:
+                seg.append(f"{vmin / 1e8:.2f}~{vmax / 1e8:.2f}亿元")
+            is_placeholder_yoy = (
+                ymin == 0.0
+                and ymax == 0.0
+                and ly is not None
+                and vmin is not None
+                and vmax is not None
+                and abs((vmin + vmax) / 2.0 - ly) > 1e-6
+            )
+            detail_parts: list[str] = []
+            if ly is not None and ly < 0:
+                detail_parts.append(f"去年同期{ly / 1e8:.2f}亿元")
+            if ymin is not None and ymax is not None and not is_placeholder_yoy:
+                detail_parts.append(f"同比{ymin:+.1f}%~{ymax:+.1f}%")
+            if detail_parts:
+                seg.append(f"({'，'.join(detail_parts)})")
+            parts.append(" ".join(seg))
+    except Exception as exc:
+        logger.debug("获取 %s 业绩预告失败: %s", clean_code, exc)
+
+    return "；".join(parts) if parts else None
+
+
+def _build_holder_governance_summary(
+    clean_code: str,
+    as_of_date: str | None,
+) -> str | None:
+    """结合股东人数与十大流通股东构建筹码集中度摘要（strict PIT）。"""
+    parts: list[str] = []
+    try:
+        holder_rows = ftshare_client.fetch_holder_nums(clean_code, as_of_date=as_of_date)
+        if holder_rows:
+            latest = holder_rows[-1]
+            hnum = latest.get("holder_num")
+            chg = _to_float(latest.get("holder_num_change_ratio"))
+            rep_d = latest.get("report_date") or latest.get("publish_date") or ""
+            seg = f"截至{rep_d}股东户数{hnum}" if hnum is not None else ""
+            if seg and chg is not None:
+                seg += f"(较上期{chg:+.2f}%)"
+            if (ften_r := _to_float(latest.get("ften_holder_ratio"))) is not None:
+                seg = f"{seg}，前十大流通占比{ften_r:.2f}%" if seg else f"前十大流通占比{ften_r:.2f}%"
+            if seg:
+                parts.append(seg)
+    except Exception as exc:
+        logger.debug("获取 %s 股东人数失败: %s", clean_code, exc)
+
+    try:
+        ften_rows = ftshare_client.fetch_top_float_holders(clean_code, as_of_date=as_of_date)
+        if ften_rows:
+            latest = ften_rows[-1]
+            holders = latest.get("fen_holders") or []
+            if isinstance(holders, list) and holders:
+                top_items: list[str] = []
+                for h in holders[:3]:
+                    if not isinstance(h, dict):
+                        continue
+                    hname = str(h.get("shareholder_name") or "").strip()
+                    hratio = _to_float(h.get("share_ratio"))
+                    htype = str(h.get("change_type") or "").strip()
+                    if hname:
+                        r_txt = f"{hratio:.2f}%" if hratio is not None else ""
+                        t_txt = f"/{htype}" if htype else ""
+                        top_items.append(f"{hname}({r_txt}{t_txt})")
+                if top_items:
+                    parts.append("前三大流通股东: " + "、".join(top_items))
+    except Exception as exc:
+        logger.debug("获取 %s 十大流通股东失败: %s", clean_code, exc)
+
+    return "；".join(parts) if parts else None
+
+
+def _lookup_industry_pe_from_cache(
+    clean_code: str,
+    industry: str | None,
+    as_of_date: str | None,
+) -> tuple[str | None, float | None]:
+    """从本地缓存快照只读补齐行业名称与同行业正 PE 中位数（零网络请求）。"""
+    resolved_ind = industry
+    try:
+        snap = ftshare_client.get_cached_market_snapshot(as_of_date)
+    except Exception:
+        return resolved_ind, None
+    if snap is None or snap.empty or "stock_code" not in snap.columns:
+        return resolved_ind, None
+    if not resolved_ind and "industry" in snap.columns:
+        match = snap[snap["stock_code"].astype(str) == clean_code]
+        if not match.empty and pd.notna(match.iloc[0]["industry"]):
+            cand = str(match.iloc[0]["industry"]).strip()
+            resolved_ind = cand or None
+    if not resolved_ind or "industry" not in snap.columns or "pe_ttm" not in snap.columns:
+        return resolved_ind, None
+    peers = snap[(snap["industry"].astype(str) == resolved_ind) & snap["pe_ttm"].notna()]
+    pos_pe = pd.to_numeric(peers["pe_ttm"], errors="coerce")
+    pos_pe = pos_pe[pos_pe > 0]
+    if len(pos_pe) < 3:
+        return resolved_ind, None
+    return resolved_ind, round(float(pos_pe.median()), 2)
 
 
 def _fetch_from_ftshare(
@@ -451,12 +616,29 @@ def _fetch_from_ftshare(
 
     roe_ttm = round(pb / pe_ttm * 100.0, 2) if (pe_ttm and pe_ttm > 0 and pb and pb > 0) else None
     dividend_yield = _compute_dividend_yield(clean_code, latest_price, as_of_date)
+    resolved_industry, industry_pe_median = _lookup_industry_pe_from_cache(clean_code, industry, as_of_date)
+    with ThreadPoolExecutor(max_workers=2) as extra_pool:
+        f_preview = extra_pool.submit(
+            contextvars.copy_context().run,
+            _build_earnings_preview,
+            clean_code,
+            as_of_date,
+            report_period,
+        )
+        f_holder = extra_pool.submit(
+            contextvars.copy_context().run,
+            _build_holder_governance_summary,
+            clean_code,
+            as_of_date,
+        )
+        earnings_preview = f_preview.result()
+        governance_and_business = f_holder.result()
 
     fact = FundamentalFact(
         stock_code=display_name,
         pe_ttm_source=pe_ttm_source,
         pe_ttm_date=pe_ttm_date,
-        industry=industry,
+        industry=resolved_industry,
         report_period=report_period,
         market_cap_bn=market_cap_bn,
         pe_ttm=pe_ttm,
@@ -483,6 +665,9 @@ def _fetch_from_ftshare(
         operating_cash_flow_bn=operating_cash_flow_bn,
         cash_to_profit_ratio=cash_to_profit_ratio,
         rd_expense_ratio=rd_expense_ratio,
+        industry_pe_median=industry_pe_median,
+        earnings_preview=earnings_preview,
+        governance_and_business=governance_and_business,
         summary="",
     )
     fact.summary = _build_fundamental_summary(fact)

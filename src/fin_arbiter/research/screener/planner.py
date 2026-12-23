@@ -148,6 +148,10 @@ class ScreenerPlannerAgent:
             "style_spreads",
             "top_industries_20d",
             "industry_dispersion_20d",
+            "market_sentiment_stats",
+            "northbound_amount_bn",
+            "exchange_margin",
+            "top_concepts_1d",
         )
         if not any(k in market_breadth for k in extended_keys):
             return (
@@ -218,6 +222,38 @@ class ScreenerPlannerAgent:
                 "- 领跌行业(20日): "
                 + "、".join(f"{it['industry']}({it['avg_pct_20d']:+.2f}%)" for it in bot_inds)
             )
+        if m_stats := market_breadth.get("market_sentiment_stats"):
+            s_parts = []
+            if m_stats.get("limit_up_count") is not None or m_stats.get("limit_down_count") is not None:
+                s_parts.append(f"涨停 {m_stats.get('limit_up_count', '-')} / 跌停 {m_stats.get('limit_down_count', '-')}")
+            if m_stats.get("max_boards") is not None:
+                s_parts.append(f"最高连板 {m_stats['max_boards']}")
+            if m_stats.get("break_rate") is not None:
+                s_parts.append(f"炸板率 {float(m_stats['break_rate']) * 100:.1f}%")
+            if m_stats.get("promo_rate_2") is not None:
+                s_parts.append(f"2板晋级率 {float(m_stats['promo_rate_2']) * 100:.1f}%")
+            if m_stats.get("prev_zt_perf") is not None:
+                s_parts.append(f"昨日涨停溢价 {float(m_stats['prev_zt_perf']):+.2f}%")
+            if s_parts:
+                lines.append("- 短线情绪指标: " + " | ".join(s_parts))
+        capital_parts: list[str] = []
+        if market_breadth.get("northbound_amount_bn") is not None:
+            capital_parts.append(f"北向成交 {market_breadth['northbound_amount_bn']:.1f}亿元")
+        if (mg := market_breadth.get("exchange_margin")) and mg.get("balance_bn") is not None:
+            seg = f"两融余额 {mg['balance_bn']:.0f}亿元"
+            if mg.get("delta_5d_bn") is not None:
+                seg += f"(5日{mg['delta_5d_bn']:+.0f}亿元)"
+            capital_parts.append(seg)
+        if capital_parts:
+            lines.append("- 全市场资金面: " + " | ".join(capital_parts))
+        if top_concepts := market_breadth.get("top_concepts_1d"):
+            c_parts: list[str] = []
+            for it in top_concepts:
+                detail = [f"主力{it['main_net_bn']:+.2f}亿"]
+                if it.get("change_rate") is not None:
+                    detail.insert(0, f"{it['change_rate']:+.2f}%")
+                c_parts.append(f"{it['board_name']}({', '.join(detail)})")
+            lines.append("- 当日概念资金前3: " + "、".join(c_parts))
         return "\n".join(lines) + "\n"
 
     def adjust_strategy(

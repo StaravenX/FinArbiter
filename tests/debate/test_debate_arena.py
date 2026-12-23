@@ -119,7 +119,14 @@ def test_debate_arena_mock_flow() -> None:
     r2_bull = AIMessage(content="【多方答辩】拨备充足已完全吸收不良冲击，证伪条件为破 60 日均线。")
     r2_bear = AIMessage(content="【空方施压】若经济复苏不及预期，下行仍有 15% 估值下探空间。")
 
-    mock_model.invoke.side_effect = [r1_bull, r1_bear, r2_bull, r2_bear]
+    def _route_invoke(messages, **_kwargs):
+        sys_text = messages[0].content
+        user_text = messages[1].content
+        if "多头策略研究员" in sys_text:
+            return r2_bull if "第二轮多头回应要求" in user_text else r1_bull
+        return r2_bear if "第二轮空头交叉回应任务" in user_text else r1_bear
+
+    mock_model.invoke.side_effect = _route_invoke
     structured = MagicMock()
     structured.invoke.return_value = {
         "raw": AIMessage(
@@ -173,12 +180,24 @@ def test_debate_prompts_distinguish_tactical_valuation_from_structural_breakdown
     }
 
     mock_model = MagicMock()
-    mock_model.invoke.side_effect = [
-        AIMessage(content="r1_bull"),
-        AIMessage(content="r1_bear"),
-        AIMessage(content="r2_bull"),
-        AIMessage(content="r2_bear"),
-    ]
+    captured: dict[str, str] = {}
+
+    def _route_invoke(messages, **_kwargs):
+        sys_text = messages[0].content
+        user_text = messages[1].content
+        if "多头策略研究员" in sys_text:
+            if "第二轮多头回应要求" in user_text:
+                captured["r2_bull_user"] = user_text
+                return AIMessage(content="r2_bull")
+            captured["r1_bull_user"] = user_text
+            return AIMessage(content="r1_bull")
+        if "第二轮空头交叉回应任务" in user_text:
+            captured["r2_bear_user"] = user_text
+            return AIMessage(content="r2_bear")
+        captured["r1_bear_user"] = user_text
+        return AIMessage(content="r1_bear")
+
+    mock_model.invoke.side_effect = _route_invoke
     structured = MagicMock()
     structured.invoke.return_value = {
         "raw": AIMessage(
@@ -201,8 +220,11 @@ def test_debate_prompts_distinguish_tactical_valuation_from_structural_breakdown
 
     assert record.memo.dominant_side == "BALANCED"
 
-    final_pushback_messages = mock_model.invoke.call_args_list[3].args[0]
-    pushback_user_text = final_pushback_messages[1].content
+    assert "r1_bull" not in captured["r1_bear_user"]
+    assert "r1_bear" not in captured["r1_bull_user"]
+    pushback_user_text = captured["r2_bear_user"]
+    assert "r1_bull" in pushback_user_text
+    assert "r2_bull" not in pushback_user_text
     assert "基本面/趋势实质受损" in pushback_user_text
     assert "短期波动分歧" in pushback_user_text
     assert "证伪或出清" in pushback_user_text

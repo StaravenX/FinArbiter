@@ -454,16 +454,61 @@ class FtShareClient:
         df.attrs["pe_basis"] = "TTM"
         df.attrs["trade_date"] = iso
 
+        # 附加当日停牌标记（失败时默认为空集合，不影响快照主流程）
+        suspended_codes: set[str] = set()
+        try:
+            suspended_codes = self.fetch_suspension_list(iso)
+        except Exception as exc:
+            logger.debug("获取 %s 停牌列表失败: %s", iso, exc)
+        df["is_suspended"] = df["stock_code"].isin(suspended_codes)
+
         # 仅将已收盘的历史快照写入本地文件，避免盘中快照被固化
         if cache_file is not None and trade_date is not None:
             try:
                 cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+                cache_file.write_text(json.dumps(df.to_dict(orient="records"), ensure_ascii=False), encoding="utf-8")
             except Exception as exc:
                 logger.warning("写入行情快照缓存失败 %s: %s", cache_file, exc)
 
         self._set_cached(mem_key, df)
         return df.copy()
+
+    def get_cached_market_snapshot(self, trade_date: str | None = None) -> pd.DataFrame | None:
+        """仅读取内存或本地磁盘缓存的全市场快照，不发起网络请求。"""
+        iso = _normalize_date_str(trade_date) if trade_date else ""
+        if iso:
+            mem_key = ("market_snapshot", iso)
+            ok, cached_df = self._get_cached(mem_key)
+            if ok and isinstance(cached_df, pd.DataFrame) and not cached_df.empty:
+                return cached_df.copy()
+            cache_file = self._snapshot_cache_path(iso)
+            if cache_file is not None and cache_file.exists():
+                try:
+                    raw_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                    df = pd.DataFrame(raw_payload)
+                    if not df.empty:
+                        self._set_cached(mem_key, df)
+                        return df.copy()
+                except Exception as exc:
+                    logger.debug("读取本地行情快照缓存失败 %s: %s", cache_file, exc)
+            return None
+
+        # 未指定日期时仅复用内存中最新一份已缓存快照
+        with self._lock:
+            now = time.monotonic()
+            candidates = [
+                (key[1], val)
+                for key, (ts, val) in self._cache.items()
+                if len(key) == 2
+                and key[0] == "market_snapshot"
+                and (now - ts) < self.cache_ttl
+                and isinstance(val, pd.DataFrame)
+                and not val.empty
+            ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: str(pair[0]), reverse=True)
+        return candidates[0][1].copy()
 
     def fetch_stock_valuation_history(
         self,
@@ -805,8 +850,518 @@ class FtShareClient:
         except Exception as exc:
             logger.debug("获取 %s 限售解禁失败: %s", code, exc)
 
+        try:
+            for row in self.fetch_shareholder_changes(code, as_of_date=ref_iso, lookback_days=90, limit=2):
+                adate = str(row.get("announcement_date") or row.get("change_end_date") or "")
+                holder = str(row.get("holder_name") or "股东").strip()
+                action = str(row.get("shareholding_change_info") or "变动").strip()
+                qty = _to_float(row.get("change_quantity"))
+                qty_str = f" {qty / 10000.0:.2f} 万股" if qty is not None and qty > 0 else ""
+                events.append(f"[股东增减持 {adate}] {holder} {action}{qty_str}")
+        except Exception as exc:
+            logger.debug("获取 %s 股东增减持失败: %s", code, exc)
+
+        try:
+            for row in self.fetch_executive_changes(code, as_of_date=ref_iso, lookback_days=90, limit=2):
+                ndate = str(row.get("notice_date") or row.get("change_date") or "")
+                exec_name = str(row.get("executive_name") or row.get("changer") or "董监高").strip()
+                pos = str(row.get("position") or "").strip()
+                direction = str(row.get("change_direction") or "变动").strip()
+                shares = _to_float(row.get("change_shares"))
+                amt = _to_float(row.get("change_amount"))
+                detail_parts = []
+                if shares is not None and abs(shares) > 0:
+                    detail_parts.append(f"{abs(shares) / 10000.0:.2f} 万股")
+                if amt is not None and abs(amt) > 0:
+                    detail_parts.append(f"约 {abs(amt) / 10000.0:.1f} 万元")
+                detail = f"（{'，'.join(detail_parts)}）" if detail_parts else ""
+                pos_str = f"({pos})" if pos else ""
+                events.append(f"[董监高变动 {ndate}] {exec_name}{pos_str} {direction}{detail}")
+        except Exception as exc:
+            logger.debug("获取 %s 董监高变动失败: %s", code, exc)
+
+        try:
+            b_rows = self.fetch_stock_block_trades(code, as_of_date=ref_iso)
+            if b_rows:
+                tot_vol = sum(_to_float(r.get("volume")) or 0.0 for r in b_rows)
+                prems = [p for r in b_rows if (p := _to_float(r.get("premium_rate"))) is not None]
+                avg_prem = round(sum(prems) / len(prems) * 100.0, 2) if prems else None
+                inst_buy = any("机构" in str(r.get("buyer_name") or "") for r in b_rows)
+                prem_str = f"，平均折溢价 {avg_prem:+.2f}%" if avg_prem is not None else ""
+                inst_str = "，买方含机构专用" if inst_buy else ""
+                events.append(
+                    f"[大宗交易 {ref_iso}] 共 {len(b_rows)} 笔，合计 {tot_vol / 10000.0:.2f} 万股{prem_str}{inst_str}"
+                )
+        except Exception as exc:
+            logger.debug("获取 %s 大宗交易失败: %s", code, exc)
+
+        try:
+            for row in self.fetch_major_contracts(code, as_of_date=ref_iso, lookback_days=180, limit=2):
+                rdate = str(row.get("dim_rdate") or row.get("sign_date") or "")
+                ctype = str(row.get("contract_type_name") or "重大合同").strip()
+                cname = str(row.get("contract_name") or "").strip()
+                amt = _to_float(row.get("amounts"))
+                amt_str = f"，金额 {amt / 1e8:.2f} 亿元" if amt is not None and amt > 0 else ""
+                events.append(f"[重大合同 {rdate}] {ctype}：{cname}{amt_str}")
+        except Exception as exc:
+            logger.debug("获取 %s 重大合同失败: %s", code, exc)
+
         self._set_cached(key, events)
         return list(events)
+
+    def fetch_performance_forecast(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取单股业绩预告列表，按 publish_date <= as_of_date 过滤并升序排列。"""
+        symbol = to_ftshare_symbol(stock_code)
+        cutoff = _normalize_date_str(as_of_date) if as_of_date else ""
+        key = ("performance_forecast", symbol, cutoff or "latest")
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request("api/v1/market/data/finance/stock-performance-forecast", {"stock_code": symbol})
+        rows, _, _ = _extract_rows_and_pages(body)
+        order_map = {"q1": 1, "q2": 2, "half": 2, "q3": 3, "q4": 4, "annual": 4}
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            pub = _normalize_date_str(r.get("publish_date"))
+            if cutoff and pub and pub > cutoff:
+                continue
+            filtered.append({**r, "publish_date": pub})
+        filtered.sort(
+            key=lambda x: (
+                int(x.get("year") or 0),
+                order_map.get(str(x.get("report_type") or "").lower(), 0),
+                str(x.get("publish_date") or ""),
+            )
+        )
+        self._set_cached(key, filtered)
+        return list(filtered)
+
+    def fetch_performance_express(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取单股业绩快报列表，按 publish_date <= as_of_date 过滤并升序排列。"""
+        symbol = to_ftshare_symbol(stock_code)
+        cutoff = _normalize_date_str(as_of_date) if as_of_date else ""
+        key = ("performance_express", symbol, cutoff or "latest")
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request("api/v1/market/data/finance/stock-performance-express", {"stock_code": symbol})
+        rows, _, _ = _extract_rows_and_pages(body)
+        order_map = {"q1": 1, "q2": 2, "half": 2, "q3": 3, "q4": 4, "annual": 4}
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            pub = _normalize_date_str(r.get("publish_date"))
+            if cutoff and pub and pub > cutoff:
+                continue
+            filtered.append({**r, "publish_date": pub})
+        filtered.sort(
+            key=lambda x: (
+                int(x.get("year") or 0),
+                order_map.get(str(x.get("report_type") or "").lower(), 0),
+                str(x.get("publish_date") or ""),
+            )
+        )
+        self._set_cached(key, filtered)
+        return list(filtered)
+
+    def fetch_holder_nums(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取单股历次股东人数记录，按 publish_date <= as_of_date 过滤并升序排列。"""
+        symbol = to_ftshare_symbol(stock_code)
+        cutoff = _normalize_date_str(as_of_date) if as_of_date else ""
+        key = ("holder_nums", symbol, cutoff or "latest")
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request("api/v1/market/data/holder/stock-holder-nums", {"stock_code": symbol})
+        rows, _, _ = _extract_rows_and_pages(body)
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            pub = _normalize_date_str(r.get("publish_date"))
+            rep = _normalize_date_str(r.get("report_date"))
+            pit_date = pub or rep
+            if cutoff and pit_date and pit_date > cutoff:
+                continue
+            filtered.append({**r, "publish_date": pub, "report_date": rep})
+        filtered.sort(key=lambda x: (str(x.get("report_date") or ""), str(x.get("publish_date") or "")))
+        self._set_cached(key, filtered)
+        return list(filtered)
+
+    def fetch_top_float_holders(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取单股十大流通股东历史记录，按 publish_date <= as_of_date 过滤并升序排列。"""
+        symbol = to_ftshare_symbol(stock_code)
+        cutoff = _normalize_date_str(as_of_date) if as_of_date else ""
+        key = ("top_float_holders", symbol, cutoff or "latest")
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request("api/v1/market/data/holder/stock-holder-ften", {"stock_code": symbol})
+        rows, _, _ = _extract_rows_and_pages(body)
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            pub = _normalize_date_str(r.get("publish_date"))
+            if cutoff and pub and pub > cutoff:
+                continue
+            filtered.append({**r, "publish_date": pub})
+        filtered.sort(key=lambda x: str(x.get("publish_date") or ""))
+        self._set_cached(key, filtered)
+        return list(filtered)
+
+    def fetch_shareholder_changes(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+        lookback_days: int = 90,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """获取单股近 lookback_days 天股东增减持公告事件（按日期降序）。"""
+        symbol = to_ftshare_symbol(stock_code)
+        ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+        min_iso = (date.fromisoformat(ref_iso) - timedelta(days=max(1, lookback_days))).isoformat()
+        key = ("shareholder_changes", symbol, ref_iso, lookback_days, limit)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v1/market/data/holder/stock-share-chg",
+            {"stock_code": symbol, "page": 1, "page_size": 30},
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            ann = _normalize_date_str(r.get("announcement_date"))
+            end_d = _normalize_date_str(r.get("change_end_date"))
+            ev_date = ann or end_d
+            if not ev_date or ev_date > ref_iso or ev_date < min_iso:
+                continue
+            filtered.append({**r, "announcement_date": ann, "change_end_date": end_d})
+        filtered.sort(key=lambda x: str(x.get("announcement_date") or x.get("change_end_date") or ""), reverse=True)
+        res = filtered[:limit]
+        self._set_cached(key, res)
+        return list(res)
+
+    def fetch_executive_changes(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+        lookback_days: int = 90,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """获取单股近 lookback_days 天董监高持股变动记录（按公告日降序）。"""
+        code = normalize_code(stock_code)
+        ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+        start_dt = date.fromisoformat(ref_iso) - timedelta(days=max(1, lookback_days))
+        key = ("executive_changes", code, start_dt.isoformat(), ref_iso, limit)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v1/market/data/holder/stock-ggmx",
+            {
+                "stock_code": code,
+                "start_date": start_dt.strftime("%Y%m%d"),
+                "end_date": ref_iso.replace("-", ""),
+                "page": 1,
+                "page_size": 20,
+            },
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            nd = _normalize_date_str(r.get("notice_date"))
+            cd = _normalize_date_str(r.get("change_date"))
+            ev_date = nd or cd
+            if not ev_date or ev_date > ref_iso:
+                continue
+            filtered.append({**r, "notice_date": nd, "change_date": cd})
+        filtered.sort(key=lambda x: str(x.get("notice_date") or x.get("change_date") or ""), reverse=True)
+        res = filtered[:limit]
+        self._set_cached(key, res)
+        return list(res)
+
+    def fetch_block_trades(self, trade_date: str | None = None) -> list[dict[str, Any]]:
+        """获取指定交易日全市场大宗交易明细（按日缓存）。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("block_trades", iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        rows = self._fetch_all_pages(
+            "api/v1/market/data/block-trades",
+            {"date": iso.replace("-", "")},
+            page_size=_MAX_PAGE_SIZE,
+            max_workers=4,
+        )
+        self._set_cached(key, rows)
+        return list(rows)
+
+    def fetch_stock_block_trades(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """筛选指定股票当日大宗交易记录。"""
+        code = normalize_code(stock_code)
+        rows = self.fetch_block_trades(trade_date=as_of_date)
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            raw_sym = str(r.get("symbol") or "").strip()
+            try:
+                if normalize_code(raw_sym) == code:
+                    matched.append(r)
+            except ValueError:
+                continue
+        return matched
+
+    def fetch_major_contracts(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+        lookback_days: int = 180,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """获取单股近 lookback_days 天重大合同记录（按披露日降序）。"""
+        code = normalize_code(stock_code)
+        ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+        min_iso = (date.fromisoformat(ref_iso) - timedelta(days=max(1, lookback_days))).isoformat()
+        key = ("major_contracts", code, ref_iso, lookback_days, limit)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v1/market/data/corporate/contract/by-symbol",
+            {"symbol": code, "page": 1, "page_size": 20},
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            rdate = _normalize_date_str(r.get("dim_rdate"))
+            sdate = _normalize_date_str(r.get("sign_date"))
+            ev_date = rdate or sdate
+            if not ev_date or ev_date > ref_iso or ev_date < min_iso:
+                continue
+            filtered.append({**r, "dim_rdate": rdate, "sign_date": sdate})
+        filtered.sort(key=lambda x: str(x.get("dim_rdate") or x.get("sign_date") or ""), reverse=True)
+        res = filtered[:limit]
+        self._set_cached(key, res)
+        return list(res)
+
+    def fetch_stock_announcements(
+        self,
+        stock_code: str,
+        *,
+        as_of_date: str | None = None,
+        lookback_days: int = 30,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """获取单股近 lookback_days 天官方公告列表（strict PIT，按时间降序）。"""
+        code = normalize_code(stock_code)
+        ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+        start_dt = date.fromisoformat(ref_iso) - timedelta(days=max(1, lookback_days))
+        key = ("stock_announcements", code, start_dt.isoformat(), ref_iso, limit)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v2/market/data/announcements/market-announcements",
+            {
+                "stock_code": code,
+                "start_date": start_dt.strftime("%Y%m%d"),
+                "end_date": ref_iso.replace("-", ""),
+                "page": 1,
+                "page_size": max(limit, 20),
+            },
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            d_str = _normalize_date_str(r.get("announcement_time"))
+            if not d_str or d_str > ref_iso:
+                continue
+            title = str(r.get("announcement_title") or "").strip()
+            if not title:
+                continue
+            cats = r.get("categories")
+            cat_str = str(cats[0]).strip() if isinstance(cats, list) and cats else "公告"
+            items.append({"date": d_str, "category": cat_str, "title": title})
+        items.sort(key=lambda x: x["date"], reverse=True)
+        res = items[:limit]
+        self._set_cached(key, res)
+        return list(res)
+
+    def fetch_lhb_stock_details(
+        self,
+        stock_code: str,
+        *,
+        trade_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取指定交易日单股龙虎榜全量买卖席位明细。"""
+        symbol = to_ftshare_symbol(stock_code)
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("lhb_stock_details", symbol, iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v1/market/data/abnormal-trading-details-full",
+            {"trade_date": iso.replace("-", ""), "stock_code": symbol, "page": 1, "page_size": 10},
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        self._set_cached(key, rows)
+        return list(rows)
+
+    def fetch_sector_fund_flow(
+        self,
+        trade_date: str | None = None,
+        *,
+        board_type: str = "industry",
+    ) -> list[dict[str, Any]]:
+        """获取指定交易日东方财富板块资金流列表（main_net 单位为亿元）。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("sector_fund_flow", board_type, iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        rows = self._fetch_all_pages(
+            "api/v1/market/data/eastmoney-sector-flow",
+            {"board_type": board_type, "trade_date": iso.replace("-", "")},
+            page_size=500,
+            max_workers=4,
+        )
+        self._set_cached(key, rows)
+        return list(rows)
+
+    def fetch_all_board_daily_ohlc(self, trade_date: str | None = None) -> list[dict[str, Any]]:
+        """获取指定交易日东方财富全部板块（行业/概念/地域）日线 OHLC 与涨跌幅。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        compact = iso.replace("-", "")
+        key = ("all_board_daily_ohlc", iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        rows = self._fetch_all_pages(
+            "api/v1/market/data/eastmoney-all-board-daily-ohlc",
+            {"start_date": compact, "end_date": compact},
+            page_size=500,
+            max_workers=4,
+        )
+        self._set_cached(key, rows)
+        return list(rows)
+
+    def fetch_market_sentiment(self, trade_date: str | None = None) -> dict[str, Any] | None:
+        """获取指定交易日全市场涨跌停与情绪汇总指标。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("market_sentiment", iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return dict(val) if isinstance(val, dict) else None
+        body = self._request("api/v1/market/data/market-sentiment", {"trade_date": iso.replace("-", "")})
+        data = body.get("data")
+        result = dict(data) if isinstance(data, dict) else None
+        self._set_cached(key, result)
+        return dict(result) if result is not None else None
+
+    def fetch_northbound_flow(self, trade_date: str | None = None) -> dict[str, Any] | None:
+        """获取指定交易日北向资金成交总额与分通道明细。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("northbound_flow", iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return dict(val) if isinstance(val, dict) else None
+        body = self._request("api/v1/market/data/northbound", {"date": iso.replace("-", "")})
+        data = body.get("data")
+        result = dict(data) if isinstance(data, dict) else None
+        self._set_cached(key, result)
+        return dict(result) if result is not None else None
+
+    def fetch_exchange_margin_summary(
+        self,
+        *,
+        days: int = 5,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """获取沪深北交易所合并后的日度两融汇总（单位亿元，按日期降序）。"""
+        end_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+        start_dt = date.fromisoformat(end_iso) - timedelta(days=max(days * 2 + 5, 15))
+        key = ("exchange_margin_summary", start_dt.isoformat(), end_iso, days)
+        ok, val = self._get_cached(key)
+        if ok:
+            return list(val)
+        body = self._request(
+            "api/v1/market/data/exchange-margin-summaries",
+            {
+                "start_date": start_dt.strftime("%Y%m%d"),
+                "end_date": end_iso.replace("-", ""),
+                "page": 1,
+                "page_size": 100,
+            },
+        )
+        rows, _, _ = _extract_rows_and_pages(body)
+        by_date: dict[str, dict[str, float]] = {}
+        for r in rows:
+            td = _normalize_date_str(r.get("trade_date"))
+            if not td or td > end_iso:
+                continue
+            bucket = by_date.setdefault(td, {"rzye": 0.0, "rzmre": 0.0})
+            if (rzye := _to_float(r.get("rzye"))) is not None:
+                bucket["rzye"] += rzye
+            if (rzmre := _to_float(r.get("rzmre"))) is not None:
+                bucket["rzmre"] += rzmre
+        res = [
+            {
+                "trade_date": td,
+                "rzye_bn": round(vals["rzye"] / 1e8, 2),
+                "rzmre_bn": round(vals["rzmre"] / 1e8, 2),
+            }
+            for td, vals in sorted(by_date.items(), key=lambda pair: pair[0], reverse=True)
+        ][:days]
+        self._set_cached(key, res)
+        return list(res)
+
+    def fetch_suspension_list(self, trade_date: str | None = None) -> set[str]:
+        """获取指定交易日停牌股票 6 位代码集合。"""
+        iso = _normalize_date_str(trade_date) if trade_date else self.get_latest_trade_date()
+        key = ("suspension_list", iso)
+        ok, val = self._get_cached(key)
+        if ok:
+            return set(val)
+        rows = self._fetch_all_pages(
+            "api/v1/market/data/suspension-list",
+            {"trade_date": iso.replace("-", "")},
+            page_size=_MAX_PAGE_SIZE,
+            max_workers=2,
+        )
+        codes: set[str] = set()
+        for r in rows:
+            raw_sym = str(r.get("symbol") or "").strip()
+            try:
+                codes.add(normalize_code(raw_sym))
+            except ValueError:
+                continue
+        self._set_cached(key, codes)
+        return set(codes)
 
     def fetch_global_indices(self, *, as_of_date: str | None = None) -> list[str]:
         """获取全球核心外盘指数最新或截至基准日的收盘涨跌幅快照。"""

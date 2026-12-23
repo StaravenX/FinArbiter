@@ -134,12 +134,33 @@ def fetch_stock_notices(
     max_pages: int = 2,
     as_of_date: str | None = None,
 ) -> list[dict[str, Any]]:
-    """获取标的官方公告列表，支持按 as_of_date 截断。"""
+    """获取标的官方公告列表，优先同花顺，缺失或不足时由 FtShare 免费公告接口补齐。"""
     _ = max_pages
     clean_code = normalize_stock_code(stock_code)
-    if not hithink_client.is_enabled:
-        return []
-    return hithink_client.fetch_stock_notices(clean_code, limit=max_items, as_of_date=as_of_date)
+    items: list[dict[str, Any]] = []
+    if hithink_client.is_enabled:
+        try:
+            items = list(hithink_client.fetch_stock_notices(clean_code, limit=max_items, as_of_date=as_of_date))
+        except Exception as exc:
+            logger.debug("同花顺公告获取 %s 失败，尝试 FtShare 公告: %s", clean_code, exc)
+    if len(items) < max_items and ftshare_client.is_enabled:
+        try:
+            ft_items = ftshare_client.fetch_stock_announcements(
+                clean_code,
+                as_of_date=as_of_date,
+                limit=max_items,
+            )
+            seen = {(str(x.get("date") or ""), str(x.get("title") or "").strip()) for x in items}
+            for x in ft_items:
+                key = (str(x.get("date") or ""), str(x.get("title") or "").strip())
+                if key not in seen:
+                    seen.add(key)
+                    items.append(x)
+                if len(items) >= max_items:
+                    break
+        except Exception as exc:
+            logger.debug("FtShare 公告补齐 %s 失败: %s", clean_code, exc)
+    return items[:max_items]
 
 
 def fetch_news_fact(

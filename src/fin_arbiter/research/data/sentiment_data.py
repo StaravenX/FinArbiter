@@ -33,10 +33,50 @@ def fetch_lhb_statistic(
     stock_code: str,
     as_of_date: str | None = None,
 ) -> dict[str, Any] | None:
-    """查询指定交易日龙虎榜总览中是否包含目标标的。"""
+    """查询指定交易日龙虎榜信息，优先拉取买卖席位明细并汇总机构/北向动向。"""
     clean_code = normalize_stock_code(stock_code)
     if not ftshare_client.is_enabled:
         return None
+    try:
+        details = ftshare_client.fetch_lhb_stock_details(clean_code, trade_date=as_of_date)
+    except Exception as exc:
+        logger.debug("获取龙虎榜席位明细异常: %s", exc)
+        details = []
+
+    if details:
+        row = details[0]
+        reasons = row.get("reasons")
+        reason_str = "；".join(str(r).strip() for r in reasons if str(r).strip()) if isinstance(reasons, list) else "异动上榜"
+        inst_buy_cnt = inst_sell_cnt = 0
+        inst_net_yuan = nb_net_yuan = 0.0
+        for side_key, is_buy in (("top_buyers", True), ("top_sellers", False)):
+            seats = row.get(side_key) or []
+            if not isinstance(seats, list):
+                continue
+            for seat in seats:
+                if not isinstance(seat, dict):
+                    continue
+                stype = str(seat.get("seat_type") or "").lower()
+                net_val = _to_float(seat.get("net")) or 0.0
+                if stype == "institution":
+                    inst_net_yuan += net_val
+                    if is_buy:
+                        inst_buy_cnt += 1
+                    else:
+                        inst_sell_cnt += 1
+                elif stype == "northbound":
+                    nb_net_yuan += net_val
+        return {
+            "上榜原因": reason_str or "异动上榜",
+            "涨跌幅": _to_float(row.get("change_rate")),
+            "成交额": _to_float(row.get("turnover")),
+            "净买额": _to_float(row.get("net_buy")),
+            "机构买方席位数": inst_buy_cnt,
+            "机构卖方席位数": inst_sell_cnt,
+            "机构净额_万元": round(inst_net_yuan / 10000.0, 2) if (inst_buy_cnt or inst_sell_cnt) else None,
+            "北向净额_万元": round(nb_net_yuan / 10000.0, 2) if nb_net_yuan else None,
+        }
+
     try:
         rows = ftshare_client.fetch_lhb_overview(trade_date=as_of_date)
     except Exception as exc:
@@ -117,6 +157,49 @@ def _compute_margin_summary(
     return buy_3d_wan, buy_5d_wan, buy_20d_wan, "，".join(parts)
 
 
+def _match_board_row(target_name: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """按精确、去“概念”后缀或前缀包含规则匹配东方财富板块记录。"""
+    target = target_name.strip()
+    if not target:
+        return None
+    for row in rows:
+        bname = str(row.get("board_name") or "").strip()
+        if not bname:
+            continue
+        bcore = bname.removesuffix("概念").strip()
+        if bname == target or bcore == target:
+            return row
+    for row in rows:
+        bname = str(row.get("board_name") or "").strip()
+        if bname and (target.startswith(bname) or bname.startswith(target)):
+            return row
+    return None
+
+
+def _format_board_metric(
+    label: str,
+    flow_row: dict[str, Any] | None,
+    ohlc_by_code: dict[str, dict[str, Any]],
+) -> str | None:
+    if flow_row is None:
+        return None
+    bcode = str(flow_row.get("board_code") or "").strip()
+    bname = str(flow_row.get("board_name") or label).strip()
+    ohlc = ohlc_by_code.get(bcode) if bcode else None
+    chg = _to_float(ohlc.get("change_rate")) if ohlc else None
+    s_net = _to_float(flow_row.get("main_net"))
+    s_pct = _to_float(flow_row.get("main_pct"))
+    metrics: list[str] = []
+    if chg is not None:
+        metrics.append(f"涨跌{chg:+.2f}%")
+    if s_net is not None:
+        pct_txt = f"({s_pct:+.2f}%)" if s_pct is not None else ""
+        metrics.append(f"主力{s_net:+.2f}亿元{pct_txt}")
+    if not metrics:
+        return None
+    return f"{label}[{bname}]{'/'.join(metrics)}"
+
+
 def fetch_sentiment_fact(
     stock_code: str,
     flow_data: list[dict[str, Any]] | pd.DataFrame | None = None,
@@ -170,10 +253,64 @@ def fetch_sentiment_fact(
 
     cate_na = float(latest_flow.get("cate_na", 0.0))
     cate_ra = float(latest_flow.get("cate_ra", 0.0)) * 100.0
+    sector_parts: list[str] = []
     if cate_na or cate_ra:
-        sector_sentiment = f"所属板块当日主力净流入 {cate_na / 10000.0:+.2f} 万元，净流入占比 {cate_ra:+.2f}%"
-    else:
-        sector_sentiment = None
+        sector_parts.append(f"所属板块当日主力净流入 {cate_na / 10000.0:+.2f} 万元，净流入占比 {cate_ra:+.2f}%")
+    elif flow_data is None and ftshare_client.is_enabled:
+        try:
+            snap = ftshare_client.get_cached_market_snapshot(as_of_date)
+            ind_name = ""
+            concepts: list[str] = []
+            if snap is not None and not snap.empty and "stock_code" in snap.columns:
+                m = snap[snap["stock_code"].astype(str) == clean_code]
+                if not m.empty:
+                    snap_row = m.iloc[0]
+                    if "industry" in snap.columns and pd.notna(snap_row["industry"]):
+                        ind_name = str(snap_row["industry"]).strip()
+                    if "concept_sectors" in snap.columns and isinstance(snap_row["concept_sectors"], list):
+                        concepts = [str(c).strip() for c in snap_row["concept_sectors"] if str(c).strip()]
+
+            if ind_name or concepts:
+                ohlc_by_code: dict[str, dict[str, Any]] = {}
+                try:
+                    for r in ftshare_client.fetch_all_board_daily_ohlc(trade_date=as_of_date):
+                        bcode = str(r.get("board_code") or "").strip()
+                        if bcode:
+                            ohlc_by_code[bcode] = r
+                except Exception as exc:
+                    logger.debug("获取 %s 板块日线 OHLC 失败: %s", clean_code, exc)
+
+                if ind_name:
+                    sec_rows = ftshare_client.fetch_sector_fund_flow(trade_date=as_of_date, board_type="industry")
+                    matched_sec = _match_board_row(ind_name, sec_rows)
+                    if ind_text := _format_board_metric("行业", matched_sec, ohlc_by_code):
+                        sector_parts.append(ind_text)
+
+                if concepts:
+                    try:
+                        concept_rows = ftshare_client.fetch_sector_fund_flow(
+                            trade_date=as_of_date, board_type="concept"
+                        )
+                        seen_codes: set[str] = set()
+                        for cname in concepts:
+                            matched_c = _match_board_row(cname, concept_rows)
+                            if matched_c is None:
+                                continue
+                            bcode = str(matched_c.get("board_code") or "").strip()
+                            if bcode and bcode in seen_codes:
+                                continue
+                            if c_text := _format_board_metric("概念", matched_c, ohlc_by_code):
+                                if bcode:
+                                    seen_codes.add(bcode)
+                                sector_parts.append(c_text)
+                            if len(seen_codes) >= 3:
+                                break
+                    except Exception as exc:
+                        logger.debug("获取 %s 概念板块资金流失败: %s", clean_code, exc)
+        except Exception as exc:
+            logger.debug("获取 %s 板块资金与涨跌失败: %s", clean_code, exc)
+
+    sector_sentiment = "；".join(sector_parts) if sector_parts else None
 
     if main_net_inflow_3d > 0 and main_inflow_pct_3d >= 2.0:
         market_sentiment = "BULLISH"
@@ -202,8 +339,17 @@ def fetch_sentiment_fact(
         if lhb_info:
             reason = lhb_info["上榜原因"]
             turnover = lhb_info.get("成交额")
-            amt_str = f"，成交额 {turnover / 1e8:.2f} 亿元" if turnover else ""
-            lhb_summary = f"当日现身龙虎榜：{reason}{amt_str}"
+            parts = [f"当日现身龙虎榜：{reason}"]
+            if turnover:
+                parts.append(f"成交额 {turnover / 1e8:.2f} 亿元")
+            if lhb_info.get("机构净额_万元") is not None:
+                parts.append(
+                    f"机构席位买{lhb_info.get('机构买方席位数', 0)}/卖{lhb_info.get('机构卖方席位数', 0)}"
+                    f"（净额 {lhb_info['机构净额_万元']:+.2f} 万元）"
+                )
+            if lhb_info.get("北向净额_万元") is not None:
+                parts.append(f"沪深股通席位净额 {lhb_info['北向净额_万元']:+.2f} 万元")
+            lhb_summary = "，".join(parts)
         else:
             lhb_summary = "近期未现身龙虎榜异动名单，交投以常规博弈为主"
     else:

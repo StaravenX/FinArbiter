@@ -199,3 +199,61 @@ def test_fetch_sentiment_fact_ftshare_pipeline(monkeypatch):
 def test_fetch_sentiment_fact_requires_ftshare_key_without_flow():
     with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
         fetch_sentiment_fact(stock_code="300308")
+
+
+def test_fetch_sentiment_fact_lhb_details_and_sector_flow(monkeypatch):
+    import fin_arbiter.research.data.sentiment_data as sent_mod
+
+    monkeypatch.setattr(sent_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_stock_fund_flow",
+        lambda code, days=20, as_of_date=None: [{"opendate": "2026-04-09", "netamount": 20000000.0, "ratioamount": 0.03}],
+    )
+    monkeypatch.setattr(sent_mod.ftshare_client, "fetch_margin_details", lambda code, days=10, as_of_date=None: [])
+    monkeypatch.setattr(sent_mod.ftshare_client, "fetch_hot_rank", lambda code, trade_date=None: (None, None))
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_lhb_stock_details",
+        lambda code, trade_date=None: [
+            {
+                "reasons": ["日涨幅偏离值达7%"],
+                "turnover": 5e8,
+                "top_buyers": [
+                    {"seat_type": "institution", "net": 30000000.0},
+                    {"seat_type": "northbound", "net": 15000000.0},
+                ],
+                "top_sellers": [{"seat_type": "institution", "net": -10000000.0}],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "get_cached_market_snapshot",
+        lambda trade_date=None: pd.DataFrame(
+            [{"stock_code": "300308", "industry": "通信设备", "concept_sectors": ["CPO"]}]
+        ),
+    )
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_sector_fund_flow",
+        lambda trade_date=None, board_type="industry": (
+            [{"board_code": "BK1128", "board_name": "CPO概念", "main_net": "5.88", "main_pct": "0.30"}]
+            if board_type == "concept"
+            else [{"board_code": "BK0448", "board_name": "通信设备", "main_net": "15.2", "main_pct": "2.4"}]
+        ),
+    )
+    monkeypatch.setattr(
+        sent_mod.ftshare_client,
+        "fetch_all_board_daily_ohlc",
+        lambda trade_date=None: [
+            {"board_code": "BK0448", "board_name": "通信设备", "change_rate": "1.80"},
+            {"board_code": "BK1128", "board_name": "CPO概念", "change_rate": "2.35"},
+        ],
+    )
+    fact = fetch_sentiment_fact(stock_code="300308", as_of_date="2026-04-09")
+    assert "机构席位买1/卖1（净额 +2000.00 万元）" in (fact.lhb_summary or "")
+    assert "沪深股通席位净额 +1500.00 万元" in (fact.lhb_summary or "")
+    assert "行业[通信设备]涨跌+1.80%/主力+15.20亿元(+2.40%)" in (fact.sector_sentiment or "")
+    assert "概念[CPO概念]涨跌+2.35%/主力+5.88亿元(+0.30%)" in (fact.sector_sentiment or "")
+    assert "全市场主力" not in (fact.sector_sentiment or "")

@@ -507,6 +507,86 @@ class QuantScreenerEngine:
             if index_trends:
                 result["index_trends"] = index_trends
 
+            # 补充全市场情绪、北向与两融汇总（单接口异常静默降级）
+            from fin_arbiter.research.data.ftshare import _to_float, ftshare_client
+
+            if ftshare_client.is_enabled:
+                try:
+                    sent_data = ftshare_client.fetch_market_sentiment(trade_date=as_of_date)
+                    if sent_data:
+                        stats: dict[str, Any] = {}
+                        for k in (
+                            "limit_up_count",
+                            "limit_down_count",
+                            "max_boards",
+                            "break_rate",
+                            "promo_rate_2",
+                            "prev_zt_perf",
+                        ):
+                            if sent_data.get(k) is not None:
+                                stats[k] = sent_data[k]
+                        if stats:
+                            result["market_sentiment_stats"] = stats
+                except Exception as exc:
+                    logger.debug("获取全市场情绪指标失败: %s", exc)
+
+                try:
+                    nb_data = ftshare_client.fetch_northbound_flow(trade_date=as_of_date)
+                    if nb_data and (tot_nb := _to_float(nb_data.get("total_amount"))) is not None:
+                        result["northbound_amount_bn"] = round(tot_nb / 1e8, 2)
+                except Exception as exc:
+                    logger.debug("获取北向成交额失败: %s", exc)
+
+                try:
+                    mg_rows = ftshare_client.fetch_exchange_margin_summary(days=5, as_of_date=as_of_date)
+                    if mg_rows:
+                        bal_now = mg_rows[0].get("rzye_bn")
+                        bal_prev = mg_rows[-1].get("rzye_bn")
+                        result["exchange_margin"] = {
+                            "balance_bn": bal_now,
+                            "delta_5d_bn": round(bal_now - bal_prev, 2)
+                            if (bal_now is not None and bal_prev is not None and len(mg_rows) > 1)
+                            else None,
+                        }
+                except Exception as exc:
+                    logger.debug("获取全市场两融汇总失败: %s", exc)
+
+                try:
+                    c_flows = ftshare_client.fetch_sector_fund_flow(
+                        trade_date=as_of_date, board_type="concept"
+                    )
+                    if c_flows:
+                        ohlc_map: dict[str, dict[str, Any]] = {}
+                        try:
+                            for r in ftshare_client.fetch_all_board_daily_ohlc(trade_date=as_of_date):
+                                bcode = str(r.get("board_code") or "").strip()
+                                if bcode:
+                                    ohlc_map[bcode] = r
+                        except Exception as exc:
+                            logger.debug("获取板块日线 OHLC 失败: %s", exc)
+                        ranked_c = sorted(
+                            (r for r in c_flows if _to_float(r.get("main_net")) is not None),
+                            key=lambda r: _to_float(r.get("main_net")) or 0.0,
+                            reverse=True,
+                        )
+                        top_concepts: list[dict[str, Any]] = []
+                        for r in ranked_c[:3]:
+                            bcode = str(r.get("board_code") or "").strip()
+                            ohlc = ohlc_map.get(bcode)
+                            item: dict[str, Any] = {
+                                "board_name": str(r.get("board_name") or bcode).strip(),
+                                "main_net_bn": round(_to_float(r.get("main_net")) or 0.0, 2),
+                            }
+                            if (mp := _to_float(r.get("main_pct"))) is not None:
+                                item["main_pct"] = round(mp, 2)
+                            if ohlc and (cr := _to_float(ohlc.get("change_rate"))) is not None:
+                                item["change_rate"] = round(cr, 2)
+                            top_concepts.append(item)
+                        if top_concepts:
+                            result["top_concepts_1d"] = top_concepts
+                except Exception as exc:
+                    logger.debug("获取概念板块资金流前3失败: %s", exc)
+
         return result
 
     def resolve_stock_code(
@@ -770,6 +850,8 @@ class QuantScreenerEngine:
             )
 
         mask = (df["current_price"] > 0) & df["stock_code"].ne("") & df["pct_change_1d"].notna()
+        if "is_suspended" in df.columns:
+            mask = mask & (~df["is_suspended"].fillna(False).astype(bool))
         if strategy.exclude_st and "stock_name" in df.columns:
             st_mask = df["stock_name"].str.contains(r"ST|\*ST|退", case=False, regex=True, na=False)
             mask = mask & (~st_mask)

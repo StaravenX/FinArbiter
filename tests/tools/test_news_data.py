@@ -201,3 +201,27 @@ def test_fetch_global_macro_flashes_fallback_without_keyword_filter(monkeypatch)
     assert len(flashes) == 2
     assert flashes[0] == "[同花顺 12-08 06:30] 美联储议息纪要释放偏鹰信号：市场下调明年降息预期。"
     assert flashes[1] == "[同花顺 12-08 09:15] 【国内黄金消费迎旺季】近期金饰销量同比回升。"
+
+
+def test_fetch_stock_notices_backfills_from_ftshare_announcements(monkeypatch):
+    import fin_arbiter.research.data.news_data as news_mod
+
+    monkeypatch.setattr(news_mod.hithink_client, "_explicit_api_key", "ht-key")
+    monkeypatch.setattr(news_mod.ftshare_client, "_explicit_api_key", "ft-key")
+    monkeypatch.setattr(
+        news_mod.hithink_client,
+        "fetch_stock_notices",
+        lambda code, limit=5, as_of_date=None: [{"date": "2026-04-08", "category": "公告", "title": "董事会决议"}],
+    )
+    monkeypatch.setattr(
+        news_mod.ftshare_client,
+        "fetch_stock_announcements",
+        lambda code, as_of_date=None, lookback_days=30, limit=8: [
+            {"date": "2026-04-08", "category": "board", "title": "董事会决议"},
+            {"date": "2026-04-07", "category": "buyback", "title": "回购进展公告"},
+        ],
+    )
+
+    notices = news_mod.fetch_stock_notices("300308", max_items=5, as_of_date="2026-04-09")
+    assert len(notices) == 2
+    assert [n["title"] for n in notices] == ["董事会决议", "回购进展公告"]

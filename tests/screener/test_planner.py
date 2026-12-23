@@ -254,3 +254,31 @@ def test_adjust_strategy_includes_breadth_and_factor_quantiles(monkeypatch):
     user_prompt = captured["user_prompt"]
     assert "5日上涨占比 72.0%" in user_prompt
     assert "pe_ttm(P50=22.5, P80=38.0)" in user_prompt
+
+
+def test_format_market_breadth_prompt_includes_sentiment_and_capital():
+    rendered = ScreenerPlannerAgent._format_market_breadth_prompt(
+        {
+            "total_count": 5000,
+            "decline_ratio": 0.4,
+            "market_sentiment_stats": {
+                "limit_up_count": 53,
+                "limit_down_count": 2,
+                "max_boards": 5,
+                "break_rate": 0.25,
+                "promo_rate_2": 0.12,
+                "prev_zt_perf": 1.85,
+            },
+            "northbound_amount_bn": 2593.2,
+            "exchange_margin": {"balance_bn": 19000.0, "delta_5d_bn": 120.0},
+            "top_concepts_1d": [
+                {"board_name": "CPO概念", "change_rate": 2.35, "main_net_bn": 5.88},
+            ],
+        }
+    )
+    assert "涨停 53 / 跌停 2" in rendered
+    assert "炸板率 25.0%" in rendered
+    assert "大盘主力" not in rendered
+    assert "北向成交 2593.2亿元" in rendered
+    assert "两融余额 19000亿元(5日+120亿元)" in rendered
+    assert "当日概念资金前3: CPO概念(+2.35%, 主力+5.88亿)" in rendered
