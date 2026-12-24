@@ -315,6 +315,30 @@ def enforce_portfolio_constraints(
     )
 
 
+def _format_regime_for_pm(market_regime: dict[str, Any]) -> dict[str, Any]:
+    """存在多周期趋势指标时剔除单日涨跌比字段，并将趋势与广度键前置。"""
+    trend_keys = ("index_trends", "adv_20d_ratio", "median_pct_20d", "adv_5d_ratio", "median_pct_5d")
+    if not any(k in market_regime for k in trend_keys):
+        return market_regime
+
+    drop_keys = {
+        "decline_count",
+        "decline_ratio",
+        "median_pct_1d",
+        "market_sentiment_stats",
+        "top_concepts_1d",
+    }
+    ordered_keys = (*trend_keys, "style_spreads")
+    cleaned: dict[str, Any] = {}
+    for key in ordered_keys:
+        if key in market_regime:
+            cleaned[key] = market_regime[key]
+    for key, val in market_regime.items():
+        if key not in drop_keys and key not in cleaned:
+            cleaned[key] = val
+    return cleaned
+
+
 class PortfolioManagerAgent:
     """组合管理师智能体。负责组合总仓位设定、跨股配权与持仓轮换。"""
 
@@ -361,7 +385,7 @@ class PortfolioManagerAgent:
             f"- 单票仓位上限: {max_single_position_pct:.1f}%\n"
             f"- 总仓位上限: {max_total_position_pct:.1f}%\n"
             f"{fixed_line}\n"
-            f"【当前市场状态简报】:\n{json.dumps(market_regime, ensure_ascii=False, indent=2)}\n\n"
+            f"【当前市场状态简报】:\n{json.dumps(_format_regime_for_pm(market_regime), ensure_ascii=False, indent=2)}\n\n"
             f"【当前账户状态】:\n{json.dumps(account_summary, ensure_ascii=False, indent=2)}\n\n"
             f"【本期全部标的个股决议（共 {len(verdicts)} 只）】:\n"
             f"{json.dumps([v.model_dump() for v in verdicts], ensure_ascii=False, indent=2)}\n\n"

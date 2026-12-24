@@ -208,12 +208,15 @@ def test_planner_prompts_align_valuation_sorting_and_anti_chase(monkeypatch):
 
     assert "不设默认硬上下限" in compile_sys and "正值下限" in compile_sys
     assert "pe_ttm" in compile_sys and "bias_ma20" in compile_sys and "rsi_14" in compile_sys
-    assert "factor_weights" in compile_sys and "4–6" in compile_sys and "流动性下限" in compile_sys
+    assert "factor_weights" in compile_sys and "3–5" in compile_sys and "流动性下限" in compile_sys
+    assert "industry_neutral" in compile_sys and "momentum_20d_ex_5d" in compile_sys
     assert "根据策略风格" in compile_user and "MANDATORY" in compile_user
     assert "收紧门槛" in adjust_sys and "SECONDARY" in adjust_sys
     for prompt_text in (compile_sys, adjust_sys):
         for word in ("避免", "防止", "建议", "警惕", "勿"):
             assert word not in prompt_text
+    for field_info in ScreenerStrategy.model_fields.values():
+        assert "防止" not in (field_info.description or "")
 
 
 def test_format_market_breadth_prompt_includes_adv_5d_ratio():
@@ -221,15 +224,81 @@ def test_format_market_breadth_prompt_includes_adv_5d_ratio():
         {
             "total_count": 5000,
             "decline_ratio": 0.73,
+            "median_pct_1d": -1.5,
             "median_pct_5d": 1.2,
             "adv_5d_ratio": 0.625,
             "median_pct_20d": 2.1,
             "adv_20d_ratio": 0.58,
+            "index_trends": {
+                "sh000300": {"name": "沪深300", "pct_20d": 6.21, "pct_5d": 0.44, "above_ma20": True}
+            },
+            "market_sentiment_stats": {"limit_up_count": 78, "break_rate": 0.2},
+            "top_concepts_1d": [{"board_name": "CPO概念", "change_rate": 2.35, "main_net_bn": 5.88}],
         }
     )
-    assert "当日下跌占比 73.0%" in rendered
+    assert rendered.index("宽基趋势") < rendered.index("多周期广度与活跃度")
+    assert "当日下跌占比" not in rendered
+    assert "当日中位涨跌" not in rendered
+    assert "短线情绪指标" not in rendered
+    assert "当日概念资金前3" not in rendered
     assert "5日上涨占比 62.5%" in rendered
     assert "20日上涨占比 58.0%" in rendered
+
+    single_day = ScreenerPlannerAgent._format_market_breadth_prompt(
+        {"total_count": 5000, "decline_ratio": 0.73}
+    )
+    assert "下跌股票占比 73.0%" in single_day
+
+
+def test_adjust_strategy_locks_core_fields_and_dedupes_criteria(monkeypatch):
+    strategy = ScreenerStrategy(
+        strategy_name="原策略",
+        target_industry="电子",
+        exclude_st=True,
+        trend_filter=True,
+        allow_relaxation=False,
+        sort_by="composite_score",
+        factor_weights={"implied_roe": 0.4, "momentum_20d": 0.6},
+        industry_neutral=True,
+        min_candidates=3,
+        max_candidates=5,
+    )
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.planner.generate_structured_output",
+        lambda **kwargs: ScreenerStrategy(
+            strategy_name="调参策略",
+            target_industry="银行",
+            exclude_st=False,
+            trend_filter=False,
+            allow_relaxation=True,
+            sort_by="amount",
+            factor_weights={"value": 1.0},
+            industry_neutral=False,
+            min_candidates=1,
+            max_candidates=10,
+            criteria=[
+                ScreenerFactorCriteria(factor_name="pe_ttm", operator=FactorOperator.GT, value=0),
+                ScreenerFactorCriteria(factor_name="amount", operator=FactorOperator.GTE, value=1e8),
+                ScreenerFactorCriteria(factor_name="pe_ttm", operator=FactorOperator.GT, value=5),
+            ],
+        ),
+    )
+    planner = ScreenerPlannerAgent(model=MagicMock())
+    adjusted = planner.adjust_strategy(strategy, 20, action="TIGHTEN")
+
+    assert adjusted.target_industry == "电子"
+    assert adjusted.exclude_st is True
+    assert adjusted.trend_filter is True
+    assert adjusted.allow_relaxation is False
+    assert adjusted.sort_by == "composite_score"
+    assert adjusted.factor_weights == {"implied_roe": 0.4, "momentum_20d": 0.6}
+    assert adjusted.industry_neutral is True
+    assert adjusted.min_candidates == 3
+    assert adjusted.max_candidates == 5
+    assert [(c.factor_name, c.operator, c.value) for c in adjusted.criteria] == [
+        ("amount", FactorOperator.GTE, 1e8),
+        ("pe_ttm", FactorOperator.GT, 5),
+    ]
 
 
 def test_adjust_strategy_includes_breadth_and_factor_quantiles(monkeypatch):

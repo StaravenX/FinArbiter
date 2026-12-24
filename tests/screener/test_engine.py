@@ -226,7 +226,7 @@ def test_compute_multifactor_score_supports_momentum_20d_and_5d() -> None:
     assert scores_5d.iloc[2] == pytest.approx(33.33, abs=0.01)
 
 
-def test_standardize_and_low_volatility_combined_score() -> None:
+def test_standardize_and_low_volatility_combined_score(caplog: pytest.LogCaptureFixture) -> None:
     engine = QuantScreenerEngine()
     raw = pd.DataFrame(
         [
@@ -237,8 +237,146 @@ def test_standardize_and_low_volatility_combined_score() -> None:
     )
     std = engine.get_market_snapshot(raw)
     assert "momentum_20d" in std.columns and "momentum_5d" in std.columns
-    assert "momentum_20d_ex_5d" not in std.columns
+    assert "momentum_20d_ex_5d" in std.columns
+    ex5 = engine.compute_multifactor_score(std, factor_weights={"momentum_20d_ex_5d": 1.0})
+    assert ex5.iloc[2] == pytest.approx(100.0)
+    assert ex5.iloc[0] == pytest.approx(33.33, abs=0.01)
+
     lv = engine.compute_multifactor_score(std, factor_weights={"low_volatility": 1.0})
     assert lv.iloc[0] == pytest.approx(100.0)
     assert lv.iloc[2] == pytest.approx(33.33, abs=0.01)
-    assert engine.compute_multifactor_score(std, factor_weights={"low_turnover": 1.0}).nunique() == 3
+
+    with caplog.at_level("WARNING", logger="fin_arbiter.research.screener.engine"):
+        fallback = engine.compute_multifactor_score(std, factor_weights={"low_turnover": 1.0})
+    assert fallback.nunique() == 3
+    assert "未识别因子权重键" in caplog.text
+
+
+def test_compute_multifactor_score_industry_neutral_shrinkage_with_reference_df() -> None:
+    """industry_neutral 默认关闭；开启后基于 reference_df 全市场做平滑收缩排名。"""
+    rows = []
+    # 银行桶（5 只，低 PE/PB 高隐含 ROE）
+    for i in range(5):
+        rows.append(
+            {
+                "stock_code": f"60100{i}",
+                "current_price": 10.0,
+                "pct_change_1d": 0.0,
+                "pe_ttm": 5.0 + i,
+                "pb": 0.6 + i * 0.1,
+                "industry": "国有大型银行" if i < 3 else "城商行",
+            }
+        )
+    # 科技桶（5 只，整体高 PE/PB，但第 0 只在科技内估值最优）
+    for i in range(5):
+        rows.append(
+            {
+                "stock_code": f"30000{i}",
+                "current_price": 20.0,
+                "pct_change_1d": 0.0,
+                "pe_ttm": 30.0 + i * 10.0,
+                "pb": 4.0 + i * 1.0,
+                "industry": "半导体",
+            }
+        )
+    # 小行业桶（2 只，经平滑收缩介于纯行业内排名与全局排名之间）
+    for i in range(2):
+        rows.append(
+            {
+                "stock_code": f"60090{i}",
+                "current_price": 15.0,
+                "pct_change_1d": 0.0,
+                "pe_ttm": 200.0 + i * 50.0,
+                "pb": 20.0 + i * 5.0,
+                "industry": "稀缺行业",
+            }
+        )
+    full_std = QuantScreenerEngine().get_market_snapshot(pd.DataFrame(rows))
+    sub_df = full_std.iloc[[5, 10, 11]].copy()
+
+    global_val = QuantScreenerEngine.compute_multifactor_score(
+        full_std, factor_weights={"value": 1.0}, industry_neutral=False
+    )
+    neutral_full = QuantScreenerEngine.compute_multifactor_score(
+        full_std, factor_weights={"value": 1.0}, industry_neutral=True, reference_df=full_std
+    )
+    neutral_sub = QuantScreenerEngine.compute_multifactor_score(
+        sub_df, factor_weights={"value": 1.0}, industry_neutral=True, reference_df=full_std
+    )
+    assert neutral_full.iloc[5] > global_val.iloc[5]
+    # reference_df 使过滤后子集得分与全市场预计算一致
+    assert neutral_sub.loc[5] == pytest.approx(neutral_full.loc[5])
+    assert neutral_sub.loc[10] == pytest.approx(neutral_full.loc[10])
+    # 小行业第一名(index 10)平滑收缩后高于全局最低档，但低于 100 分（无硬阈值悬崖）
+    assert global_val.iloc[10] < neutral_full.iloc[10] < 100.0
+
+
+def test_history_review_batched_backfill_skips_filled_industry_and_preserves_order() -> None:
+    """分批递补复筛跳过已满额行业，跨批次补齐并维持阶段一优先级顺序。"""
+    market_df = pd.DataFrame(
+        [
+            {"代码": "300001", "名称": "半导体A", "最新价": 50.0, "涨跌幅": 3.0, "成交额": 9e8, "行业": "半导体"},
+            {"代码": "300002", "名称": "半导体B", "最新价": 40.0, "涨跌幅": 2.0, "成交额": 8e8, "行业": "半导体"},
+            {"代码": "600001", "名称": "医药A", "最新价": 30.0, "涨跌幅": 1.0, "成交额": 7e8, "行业": "医药"},
+            {"代码": "600002", "名称": "医药B", "最新价": 28.0, "涨跌幅": 1.0, "成交额": 6e8, "行业": "医药"},
+            {"代码": "000001", "名称": "机械A", "最新价": 25.0, "涨跌幅": 1.0, "成交额": 5e8, "行业": "机械"},
+        ]
+    )
+    fetched: list[str] = []
+
+    def _mock_kline(code: str) -> pd.DataFrame:
+        fetched.append(code)
+        dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-04-30", periods=80)]
+        closes = [100.0 - i * 0.8 for i in range(80)] if code == "600001" else [50.0 + i * 0.5 for i in range(80)]
+        return pd.DataFrame({"date": dates, "close": closes})
+
+    engine = QuantScreenerEngine(
+        kline_fetcher=_mock_kline,
+        trend_pool_limit=10,
+        trend_batch_size=2,
+        trend_max_workers=1,
+    )
+    strategy = ScreenerStrategy(
+        strategy_name="分批递补测试",
+        trend_filter=True,
+        sort_by="amount",
+        sort_ascending=False,
+        max_per_industry=1,
+        max_candidates=3,
+    )
+    candidates = engine.execute_filter(strategy, market_df=market_df)
+    assert [c.stock_code for c in candidates] == ["300001", "600002", "000001"]
+    assert "300002" not in fetched
+
+
+def test_two_stage_industry_diversification_allows_backfill() -> None:
+    """二阶段趋势复筛踢掉行业第 1 名后，第 2 名可递补进入且最终仍遵守 max_per_industry。"""
+    market_df = pd.DataFrame(
+        [
+            {"代码": "300001", "名称": "半导体A", "最新价": 50.0, "涨跌幅": 3.0, "成交额": 9e8, "行业": "半导体"},
+            {"代码": "300002", "名称": "半导体B", "最新价": 40.0, "涨跌幅": 2.0, "成交额": 8e8, "行业": "半导体"},
+            {"代码": "300003", "名称": "半导体C", "最新价": 30.0, "涨跌幅": 1.0, "成交额": 7e8, "行业": "半导体"},
+            {"代码": "600001", "名称": "医药A", "最新价": 20.0, "涨跌幅": 1.5, "成交额": 6e8, "行业": "医药"},
+        ]
+    )
+
+    def _mock_kline(code: str) -> pd.DataFrame:
+        dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-04-30", periods=80)]
+        if code == "300001":
+            # 明确中期下跌趋势：收盘 < MA20 < MA60，MA20 斜率为负，20日跌幅为负
+            closes = [100.0 - i * 0.8 for i in range(80)]
+        else:
+            closes = [50.0 + i * 0.5 for i in range(80)]
+        return pd.DataFrame({"date": dates, "close": closes})
+
+    engine = QuantScreenerEngine(kline_fetcher=_mock_kline, trend_pool_limit=10, trend_max_workers=1)
+    strategy = ScreenerStrategy(
+        strategy_name="两阶段分散递补测试",
+        trend_filter=True,
+        sort_by="amount",
+        sort_ascending=False,
+        max_per_industry=1,
+    )
+    candidates = engine.execute_filter(strategy, market_df=market_df)
+    codes = [c.stock_code for c in candidates]
+    assert codes == ["300002", "600001"]

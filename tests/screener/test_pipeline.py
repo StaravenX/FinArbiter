@@ -446,3 +446,85 @@ def test_screener_pipeline_loosens_on_partial_pool_and_minor_unavailable():
     assert call_args.kwargs["action"] == "LOOSEN"
     assert isinstance(call_args.kwargs["market_breadth"], dict)
     assert isinstance(call_args.kwargs["factor_quantiles"], dict)
+
+
+def test_composite_score_skips_tighten_and_caps_directly(mock_market_dataset):
+    """composite_score 排序模式下命中超上限直接 CAP 截断，命中不足仍正常触发 LOOSEN。"""
+    mock_planner = MagicMock(spec=ScreenerPlannerAgent)
+    over_strategy = ScreenerStrategy(
+        strategy_name="综合打分多头策略",
+        target_industry="半导体",
+        sort_by="composite_score",
+        factor_weights={"momentum_20d": 0.5, "implied_roe": 0.5},
+        min_candidates=2,
+        max_candidates=4,
+        criteria=[
+            ScreenerFactorCriteria(
+                factor_name="amount",
+                operator=FactorOperator.GTE,
+                value=50000000.0,
+                priority=FactorPriority.MANDATORY,
+            )
+        ],
+    )
+    mock_planner.compile_strategy.return_value = over_strategy
+    pipeline = AdaptiveScreenerPipeline(planner=mock_planner)
+
+    res = pipeline.run("筛选半导体综合强势标的", custom_df=mock_market_dataset)
+    assert len(res.candidates) == 4
+    assert [it.action for it in res.iterations] == ["INITIAL", "CAP"]
+    mock_planner.adjust_strategy.assert_not_called()
+
+    under_strategy = over_strategy.model_copy(
+        update={
+            "criteria": [
+                ScreenerFactorCriteria(
+                    factor_name="amount",
+                    operator=FactorOperator.GTE,
+                    value=1e12,
+                    priority=FactorPriority.SECONDARY,
+                )
+            ]
+        }
+    )
+    mock_planner.compile_strategy.return_value = under_strategy
+    mock_planner.adjust_strategy.return_value = over_strategy
+    res_loose = pipeline.run("筛选半导体综合强势标的", custom_df=mock_market_dataset)
+    assert len(res_loose.candidates) == 4
+    assert [it.action for it in res_loose.iterations] == ["INITIAL", "LOOSEN", "CAP"]
+    assert mock_planner.adjust_strategy.call_args.kwargs["action"] == "LOOSEN"
+
+
+def test_pipeline_reuses_external_breadth_and_caps_candidates(mock_market_dataset):
+    """验证 run 复用外部 market_breadth、钳制 max_candidates_cap，且多周期摘要展示上涨占比。"""
+    mock_planner = MagicMock(spec=ScreenerPlannerAgent)
+    mock_planner.compile_strategy.return_value = ScreenerStrategy(
+        strategy_name="外部广度测试",
+        target_industry="半导体",
+        sort_by="composite_score",
+        factor_weights={"implied_roe": 1.0},
+        min_candidates=3,
+        max_candidates=8,
+        criteria=[],
+    )
+    engine = QuantScreenerEngine()
+    engine.evaluate_market_breadth = MagicMock(side_effect=AssertionError("不应重复计算广度"))
+    pipeline = AdaptiveScreenerPipeline(engine=engine, planner=mock_planner)
+
+    ext_breadth = {
+        "total_count": 5000,
+        "decline_ratio": 0.72,
+        "adv_20d_ratio": 0.585,
+        "adv_5d_ratio": 0.542,
+    }
+    res = pipeline.run(
+        "筛选半导体标的",
+        custom_df=mock_market_dataset,
+        market_breadth=ext_breadth,
+        max_candidates_cap=5,
+    )
+    assert res.strategy.max_candidates == 5
+    assert len(res.candidates) == 5
+    assert "20日上涨占比 58.5%" in res.summary
+    assert "5日上涨占比 54.2%" in res.summary
+    assert "下跌占比" not in res.summary

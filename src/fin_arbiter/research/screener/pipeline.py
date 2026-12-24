@@ -49,12 +49,12 @@ class AdaptiveScreenerPipeline:
         dict[str, Any] | None,
     ]:
         """执行单轮策略筛选并提取覆盖度诊断、元数据与因子分位数。"""
-        pool_limit = self.engine.trend_pool_limit if self._uses_history(strategy) else 20
-        preview_limit = max(strategy.max_candidates + 1, pool_limit)
+        preview_limit = max(strategy.max_candidates + 1, 20)
         stats = self.engine.filter_with_stats(
             strategy=strategy,
             market_df=market_df,
             preview_limit=preview_limit,
+            include_breadth=False,
         )
         return (
             stats["candidates"],
@@ -70,19 +70,28 @@ class AdaptiveScreenerPipeline:
         max_iterations: int = 2,
         trend_filter: bool | None = None,
         allow_relaxation: bool | None = None,
+        market_breadth: dict[str, Any] | None = None,
+        max_candidates_cap: int | None = None,
     ) -> ScreeningResult:
         """执行端到端自适应选股流程。"""
         market_df = self.engine.get_market_snapshot(custom_df)
-        market_breadth = self.engine.evaluate_market_breadth(
-            market_df,
-            include_index_trend=(custom_df is None),
-        )
+        if market_breadth is None:
+            market_breadth = self.engine.evaluate_market_breadth(
+                market_df,
+                include_index_trend=(custom_df is None),
+            )
         strategy = self.planner.compile_strategy(
             user_query,
             market_breadth,
             trend_filter=trend_filter,
             allow_relaxation=allow_relaxation,
         )
+        if max_candidates_cap is not None and max_candidates_cap >= 1:
+            strategy.min_candidates = max(1, min(int(strategy.min_candidates), max_candidates_cap))
+            strategy.max_candidates = max(
+                strategy.min_candidates,
+                min(int(strategy.max_candidates), max_candidates_cap),
+            )
 
         candidates, trend_diagnostics, snapshot_metadata, factor_quantiles = self._execute_screening(
             strategy, market_df
@@ -104,11 +113,15 @@ class AdaptiveScreenerPipeline:
             if strategy.min_candidates <= count <= strategy.max_candidates:
                 break
 
-            current_round += 1
             if count > strategy.max_candidates:
+                # 综合打分排序模式下直接按排序截断，不通过加严硬门槛压缩候选池
+                if strategy.sort_by == "composite_score":
+                    break
+                current_round += 1
                 action = "TIGHTEN"
                 detail_tpl = "初筛命中 {before} 只过多，加严门槛收敛至 {after} 只"
             else:
+                current_round += 1
                 if not strategy.allow_relaxation:
                     iterations.append(
                         FeedbackIteration(
@@ -179,15 +192,18 @@ class AdaptiveScreenerPipeline:
         count = len(candidates)
         if count > strategy.max_candidates:
             candidates = candidates[: strategy.max_candidates]
+            cap_detail = (
+                f"按 {strategy.sort_by} 综合排序保留前 {strategy.max_candidates} 只"
+                if strategy.sort_by == "composite_score"
+                else f"调参轮次耗尽仍命中 {count} 只，按 {strategy.sort_by} 保留前 {strategy.max_candidates} 只"
+            )
             iterations.append(
                 FeedbackIteration(
                     round_num=current_round + 1,
                     action="CAP",
                     candidate_count_before=count,
                     candidate_count_after=len(candidates),
-                    adjustment_details=(
-                        f"调参轮次耗尽仍命中 {count} 只，按 {strategy.sort_by} 保留前 {strategy.max_candidates} 只"
-                    ),
+                    adjustment_details=cap_detail,
                 )
             )
 
@@ -225,7 +241,15 @@ class AdaptiveScreenerPipeline:
         count = len(candidates)
         parts = [f"【选股初筛完成】命中数量: {count} 只"]
         if market_breadth:
-            parts.append(f"全市场广度: 下跌占比 {market_breadth.get('decline_ratio', 0.0) * 100:.1f}%")
+            multi_parts: list[str] = []
+            if market_breadth.get("adv_20d_ratio") is not None:
+                multi_parts.append(f"20日上涨占比 {market_breadth['adv_20d_ratio'] * 100:.1f}%")
+            if market_breadth.get("adv_5d_ratio") is not None:
+                multi_parts.append(f"5日上涨占比 {market_breadth['adv_5d_ratio'] * 100:.1f}%")
+            if multi_parts:
+                parts.append("全市场广度: " + " / ".join(multi_parts))
+            else:
+                parts.append(f"全市场广度: 下跌占比 {market_breadth.get('decline_ratio', 0.0) * 100:.1f}%")
 
         if snapshot_metadata:
             source = snapshot_metadata.get("source")

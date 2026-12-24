@@ -204,3 +204,52 @@ def test_build_two_tranche_buy_orders() -> None:
     assert watch_buy[0]["target_position_pct"] == 12.0
     assert watch_buy[0]["entry_price_high"] == 102.5
     assert watch_buy[0]["target_profit_price"] == 115.0
+
+
+def test_portfolio_manager_strips_single_day_breadth_when_multi_period_present(monkeypatch) -> None:
+    captured: list[str] = []
+
+    def _fake_generate(**kwargs):
+        captured.append(kwargs["user_prompt"])
+        return PortfolioAllocationPlan(
+            market_regime_view="BULLISH",
+            target_total_position_pct=70.0,
+            allocation_rationale="测试",
+            orders=[PortfolioAllocationOrder(stock_code="S1", action="BUY", target_position_pct=20.0, priority=1)],
+        )
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.judgement.portfolio_manager.generate_structured_output",
+        _fake_generate,
+    )
+    pm = PortfolioManagerAgent(model=MagicMock())
+    verdicts = [StockVerdictInput(stock_code="S1", current_price=10.0, rating="BUY", confidence_score=70)]
+
+    pm.allocate(
+        market_regime={
+            "total_count": 5000,
+            "decline_count": 3700,
+            "decline_ratio": 0.74,
+            "median_pct_1d": -1.3,
+            "adv_20d_ratio": 0.58,
+            "index_trends": {"sh000300": {"pct_20d": 5.5, "pct_5d": 1.1}},
+            "market_sentiment_stats": {"limit_up_count": 78, "break_rate": 0.2},
+            "top_concepts_1d": [{"board_name": "商业航天", "main_net_bn": 75.6}],
+        },
+        account_summary={"total_equity": 1000000.0},
+        verdicts=verdicts,
+    )
+    assert "decline_ratio" not in captured[0]
+    assert "decline_count" not in captured[0]
+    assert "median_pct_1d" not in captured[0]
+    assert "market_sentiment_stats" not in captured[0]
+    assert "top_concepts_1d" not in captured[0]
+    assert "index_trends" in captured[0]
+    assert "adv_20d_ratio" in captured[0]
+
+    pm.allocate(
+        market_regime={"total_count": 5000, "decline_ratio": 0.74},
+        account_summary={"total_equity": 1000000.0},
+        verdicts=verdicts,
+    )
+    assert "decline_ratio" in captured[1]

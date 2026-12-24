@@ -30,6 +30,17 @@ from fin_arbiter.research.screener.schema import (
     ScreeningCandidate,
 )
 
+COMPOSITE_FACTORS = frozenset(
+    {
+        "implied_roe",
+        "value",
+        "momentum_20d",
+        "momentum_5d",
+        "momentum_20d_ex_5d",
+        "low_volatility",
+    }
+)
+
 HISTORY_FACTORS = frozenset(
     {
         "pct_change_5d",
@@ -63,7 +74,8 @@ class QuantScreenerEngine:
     def __init__(
         self,
         cache_ttl_seconds: int = 300,
-        trend_pool_limit: int = 30,
+        trend_pool_limit: int = 120,
+        trend_batch_size: int = 30,
         trend_max_workers: int = 6,
         trend_cache_ttl_seconds: int | None = None,
         history_days: int = 180,
@@ -71,10 +83,13 @@ class QuantScreenerEngine:
     ) -> None:
         if type(trend_pool_limit) is not int or trend_pool_limit <= 0:
             raise ValueError("trend_pool_limit 必须为正整数")
+        if type(trend_batch_size) is not int or trend_batch_size <= 0:
+            raise ValueError("trend_batch_size 必须为正整数")
         if type(trend_max_workers) is not int or trend_max_workers <= 0:
             raise ValueError("trend_max_workers 必须为正整数")
         self.cache_ttl = cache_ttl_seconds
         self.trend_pool_limit = trend_pool_limit
+        self.trend_batch_size = trend_batch_size
         self.trend_max_workers = trend_max_workers
         self.trend_cache_ttl = (
             cache_ttl_seconds if trend_cache_ttl_seconds is None else trend_cache_ttl_seconds
@@ -222,6 +237,15 @@ class QuantScreenerEngine:
             res["momentum_20d"] = res["pct_change_20d_snap"].round(2)
         if "pct_change_5d_snap" in res.columns:
             res["momentum_5d"] = res["pct_change_5d_snap"].round(2)
+        if "pct_change_20d_snap" in res.columns and "pct_change_5d_snap" in res.columns:
+            denom = 1.0 + res["pct_change_5d_snap"] / 100.0
+            valid_ex = denom > 0
+            mom_ex5 = pd.Series(float("nan"), index=res.index, dtype=float)
+            mom_ex5.loc[valid_ex] = (
+                ((1.0 + res.loc[valid_ex, "pct_change_20d_snap"] / 100.0) / denom.loc[valid_ex] - 1.0)
+                * 100.0
+            ).round(2)
+            res["momentum_20d_ex_5d"] = mom_ex5
 
         if "stock_name" not in res.columns:
             res["stock_name"] = res["stock_code"]
@@ -263,24 +287,50 @@ class QuantScreenerEngine:
                 keep_mask.append(False)
         return df.loc[keep_mask].copy()
 
-    @staticmethod
+    @classmethod
     def compute_multifactor_score(
+        cls,
         df: pd.DataFrame,
         factor_weights: dict[str, float] | None = None,
+        *,
+        industry_neutral: bool = False,
+        reference_df: pd.DataFrame | None = None,
+        shrinkage_k: float = 10.0,
     ) -> pd.Series:
         """按动态权重对可用因子截面百分位加权打分（0-100 分）；未指定时中性等权。"""
         if df.empty:
             return pd.Series(dtype=float, index=df.index)
 
+        ref_df = (
+            reference_df
+            if (reference_df is not None and not reference_df.empty and df.index.isin(reference_df.index).all())
+            else df
+        )
+        use_industry = industry_neutral and "industry" in ref_df.columns
+        buckets = ref_df["industry"].map(cls._normalize_industry_bucket) if use_industry else None
+
+        def _pct_rank(series: pd.Series, *, neutralize: bool = False) -> pd.Series:
+            if neutralize and buckets is not None:
+                global_rank = series.rank(pct=True)
+                group_rank = series.groupby(buckets).rank(pct=True)
+                valid_counts = series.notna().groupby(buckets).transform("sum")
+                weight = (valid_counts / (valid_counts + shrinkage_k)).where(buckets != "", 0.0)
+                return (weight * group_rank.fillna(global_rank) + (1.0 - weight) * global_rank).reindex(df.index)
+            return series.rank(pct=True).reindex(df.index)
+
+        def _pick_series(col: str, *, use_ref: bool = False) -> pd.Series | None:
+            src = ref_df if (use_ref and col in ref_df.columns) else df
+            return src[col] if col in src.columns else None
+
         factor_series: dict[str, pd.Series] = {}
-        if "implied_roe" in df.columns:
-            factor_series["implied_roe"] = df["implied_roe"].rank(pct=True)
+        if (roe_s := _pick_series("implied_roe", use_ref=industry_neutral)) is not None:
+            factor_series["implied_roe"] = _pct_rank(roe_s, neutralize=industry_neutral)
 
         val_parts: list[pd.Series] = []
-        if "pe_ttm" in df.columns:
-            val_parts.append((1.0 / df["pe_ttm"].where(df["pe_ttm"] > 0)).rank(pct=True))
-        if "pb" in df.columns:
-            val_parts.append((1.0 / df["pb"].where(df["pb"] > 0)).rank(pct=True))
+        if (pe_s := _pick_series("pe_ttm", use_ref=industry_neutral)) is not None:
+            val_parts.append(_pct_rank(1.0 / pe_s.where(pe_s > 0), neutralize=industry_neutral))
+        if (pb_s := _pick_series("pb", use_ref=industry_neutral)) is not None:
+            val_parts.append(_pct_rank(1.0 / pb_s.where(pb_s > 0), neutralize=industry_neutral))
         if val_parts:
             factor_series["value"] = pd.concat(val_parts, axis=1).mean(axis=1, skipna=True)
 
@@ -288,6 +338,13 @@ class QuantScreenerEngine:
             factor_series["momentum_20d"] = df["pct_change_20d_snap"].rank(pct=True)
         if "pct_change_5d_snap" in df.columns and df["pct_change_5d_snap"].notna().any():
             factor_series["momentum_5d"] = df["pct_change_5d_snap"].rank(pct=True)
+        if "momentum_20d_ex_5d" in df.columns and df["momentum_20d_ex_5d"].notna().any():
+            factor_series["momentum_20d_ex_5d"] = df["momentum_20d_ex_5d"].rank(pct=True)
+        elif "pct_change_20d_snap" in df.columns and "pct_change_5d_snap" in df.columns:
+            denom = 1.0 + df["pct_change_5d_snap"] / 100.0
+            ex5 = ((1.0 + df["pct_change_20d_snap"] / 100.0) / denom.where(denom > 0) - 1.0) * 100.0
+            if ex5.notna().any():
+                factor_series["momentum_20d_ex_5d"] = ex5.rank(pct=True)
 
         low_vol_parts: list[pd.Series] = []
         if "turnover_rate" in df.columns:
@@ -302,6 +359,9 @@ class QuantScreenerEngine:
 
         selected_weights: dict[str, float] = {}
         if factor_weights:
+            unknown_keys = sorted(k for k in factor_weights if k not in COMPOSITE_FACTORS)
+            if unknown_keys:
+                logger.warning("composite_score 忽略未识别因子权重键: %s", unknown_keys)
             for key, raw_w in factor_weights.items():
                 if key not in factor_series:
                     continue
@@ -311,6 +371,8 @@ class QuantScreenerEngine:
                     continue
                 if isfinite(w) and w > 0:
                     selected_weights[key] = w
+            if not selected_weights:
+                logger.warning("composite_score 未解析到有效正权重，回退等权打分: %s", factor_weights)
         if not selected_weights:
             selected_weights = {key: 1.0 for key in factor_series}
 
@@ -632,10 +694,12 @@ class QuantScreenerEngine:
         strategy: ScreenerStrategy,
         market_df: pd.DataFrame | None = None,
         preview_limit: int = 10,
+        *,
+        include_breadth: bool = True,
     ) -> dict[str, Any]:
-        """执行向量化初筛并计算关键因子分位数统计与市场广度。"""
+        """执行向量化初筛并计算关键因子分位数统计与可选市场广度。"""
         df = self.get_market_snapshot(market_df)
-        market_breadth = self.evaluate_market_breadth(df)
+        market_breadth = self.evaluate_market_breadth(df) if include_breadth else None
         candidates, trend_diagnostics, industry_meta = self._run_screening(strategy=strategy, df=df)
         matched_count = len(candidates)
 
@@ -773,7 +837,13 @@ class QuantScreenerEngine:
                 matched_dict["float_market_cap_bn"] = fmcap
             if amp is not None:
                 matched_dict["amplitude_1d"] = amp
-            for opt_col in ("implied_roe", "momentum_20d", "momentum_5d", "composite_score"):
+            for opt_col in (
+                "implied_roe",
+                "momentum_20d",
+                "momentum_5d",
+                "momentum_20d_ex_5d",
+                "composite_score",
+            ):
                 if opt_col in row and pd.notna(row.get(opt_col)):
                     matched_dict[opt_col] = float(row[opt_col])
             if source:
@@ -849,13 +919,15 @@ class QuantScreenerEngine:
                 {"target_industry": None, "industry_source": None},
             )
 
-        mask = (df["current_price"] > 0) & df["stock_code"].ne("") & df["pct_change_1d"].notna()
+        base_mask = (df["current_price"] > 0) & df["stock_code"].ne("") & df["pct_change_1d"].notna()
         if "is_suspended" in df.columns:
-            mask = mask & (~df["is_suspended"].fillna(False).astype(bool))
+            base_mask = base_mask & (~df["is_suspended"].fillna(False).astype(bool))
         if strategy.exclude_st and "stock_name" in df.columns:
             st_mask = df["stock_name"].str.contains(r"ST|\*ST|退", case=False, regex=True, na=False)
-            mask = mask & (~st_mask)
+            base_mask = base_mask & (~st_mask)
+        base_df = df[base_mask]
 
+        mask = base_mask.copy()
         resolved_industry = None
         industry_source = None
         if strategy.target_industry and strategy.target_industry.strip():
@@ -877,25 +949,38 @@ class QuantScreenerEngine:
         if filtered_df.empty:
             return [], self._empty_trend_diagnostics(need_history), industry_meta
 
+        is_history_sort = strategy.sort_by in HISTORY_FACTORS
         if strategy.sort_by == "composite_score":
+            use_neutral = bool(strategy.industry_neutral) and not bool(
+                strategy.target_industry and strategy.target_industry.strip()
+            )
             filtered_df["composite_score"] = self.compute_multifactor_score(
                 filtered_df,
                 factor_weights=strategy.factor_weights,
+                industry_neutral=use_neutral,
+                reference_df=base_df if use_neutral else None,
             )
             sort_col = "composite_score"
             sort_asc = strategy.sort_ascending
-        elif strategy.sort_by not in HISTORY_FACTORS and strategy.sort_by in filtered_df.columns:
+        elif not is_history_sort and strategy.sort_by in filtered_df.columns:
             sort_col = strategy.sort_by
             sort_asc = strategy.sort_ascending
         else:
+            # 排序键为二阶段 K 线因子时，阶段一先按成交额降序预筛候选池，复筛后再重排
             sort_col = "amount" if "amount" in filtered_df.columns else "pct_change_1d"
             sort_asc = False
         filtered_df.sort_values(by=sort_col, ascending=sort_asc, na_position="last", inplace=True)
         if strategy.max_per_industry is not None:
-            filtered_df = self.diversify_by_industry(
-                filtered_df,
-                max_per_industry=strategy.max_per_industry,
-            )
+            if not need_history:
+                filtered_df = self.diversify_by_industry(
+                    filtered_df,
+                    max_per_industry=strategy.max_per_industry,
+                )
+            elif is_history_sort:
+                filtered_df = self.diversify_by_industry(
+                    filtered_df,
+                    max_per_industry=max(strategy.max_per_industry * 2, 4),
+                )
 
         coarse_candidates = self._build_candidates(
             filtered_df=filtered_df,
@@ -916,14 +1001,42 @@ class QuantScreenerEngine:
             coarse_candidates,
             strategy=strategy,
             history_criteria=history_criteria,
+            target_count=(None if is_history_sort else strategy.max_candidates + 1),
         )
-        if strategy.sort_by in HISTORY_FACTORS and passed_candidates:
+        if is_history_sort and passed_candidates:
             passed_candidates = self._sort_candidates_by_factor(
                 passed_candidates,
                 strategy.sort_by,
                 strategy.sort_ascending,
             )
+            if strategy.max_per_industry is not None:
+                passed_candidates = self._diversify_candidates_by_industry(
+                    passed_candidates,
+                    max_per_industry=strategy.max_per_industry,
+                )
         return passed_candidates, trend_diag, industry_meta
+
+    @classmethod
+    def _diversify_candidates_by_industry(
+        cls,
+        candidates: list[ScreeningCandidate],
+        max_per_industry: int,
+    ) -> list[ScreeningCandidate]:
+        """保持候选排序，按归并后的行业桶限制单行业最多保留标的数。"""
+        if max_per_industry < 1:
+            return candidates
+        counts: dict[str, int] = {}
+        kept: list[ScreeningCandidate] = []
+        for cand in candidates:
+            bucket = cls._normalize_industry_bucket(cand.matched_factors.get("industry"))
+            if not bucket:
+                kept.append(cand)
+                continue
+            cur = counts.get(bucket, 0)
+            if cur < max_per_industry:
+                counts[bucket] = cur + 1
+                kept.append(cand)
+        return kept
 
     @staticmethod
     def _sort_candidates_by_factor(
@@ -942,16 +1055,48 @@ class QuantScreenerEngine:
         coarse_candidates: list[ScreeningCandidate],
         strategy: ScreenerStrategy,
         history_criteria: list[ScreenerFactorCriteria],
+        *,
+        target_count: int | None = None,
     ) -> tuple[list[ScreeningCandidate], dict[str, Any]]:
-        """对粗筛前排受限候选池执行历史日 K 线趋势与多维时序因子复筛。"""
+        """对粗筛候选按批次递补执行历史日 K 线趋势与多维时序因子复筛。"""
         coarse_count = len(coarse_candidates)
-        review_pool = coarse_candidates[: self.trend_pool_limit]
-        reviewed_count = len(review_pool)
-        unreviewed_count = max(0, coarse_count - reviewed_count)
+        max_review = min(coarse_count, self.trend_pool_limit)
+        batch_size = min(self.trend_batch_size, self.trend_pool_limit)
+        apply_industry_quota = target_count is not None and strategy.max_per_industry is not None
 
-        unique_codes = list(dict.fromkeys(c.stock_code for c in review_pool))
-        outcomes: dict[str, tuple[str, dict[str, Any] | None, str | None]] = {}
-        if unique_codes:
+        reviewed_indices: set[int] = set()
+        passed_pairs: list[tuple[int, ScreeningCandidate]] = []
+        passed_bucket_counts: dict[str, int] = {}
+        rejected_reasons: dict[str, str] = {}
+        unavailable_reasons: dict[str, str] = {}
+
+        while len(reviewed_indices) < max_review and (
+            target_count is None or len(passed_pairs) < target_count
+        ):
+            remaining_budget = max_review - len(reviewed_indices)
+            batch_limit = min(batch_size, remaining_budget)
+            batch_items: list[tuple[int, ScreeningCandidate]] = []
+            batch_bucket_counts: dict[str, int] = {}
+
+            for idx, cand in enumerate(coarse_candidates):
+                if idx in reviewed_indices:
+                    continue
+                if apply_industry_quota and strategy.max_per_industry is not None:
+                    bucket = self._normalize_industry_bucket(cand.matched_factors.get("industry"))
+                    if bucket:
+                        quota = strategy.max_per_industry - passed_bucket_counts.get(bucket, 0)
+                        if batch_bucket_counts.get(bucket, 0) >= quota:
+                            continue
+                        batch_bucket_counts[bucket] = batch_bucket_counts.get(bucket, 0) + 1
+                batch_items.append((idx, cand))
+                if len(batch_items) >= batch_limit:
+                    break
+
+            if not batch_items:
+                break
+
+            unique_codes = list(dict.fromkeys(c.stock_code for _, c in batch_items))
+            outcomes: dict[str, tuple[str, dict[str, Any] | None, str | None]] = {}
             workers = min(self.trend_max_workers, len(unique_codes))
             if workers <= 1:
                 for code in unique_codes:
@@ -965,82 +1110,91 @@ class QuantScreenerEngine:
                     for code, fut in futures.items():
                         outcomes[code] = fut.result()
 
-        passed_candidates: list[ScreeningCandidate] = []
-        rejected_reasons: dict[str, str] = {}
-        unavailable_reasons: dict[str, str] = {}
+            for idx, cand in batch_items:
+                reviewed_indices.add(idx)
+                status, metrics, err_msg = outcomes[cand.stock_code]
+                if status != "ok" or metrics is None:
+                    unavailable_reasons[cand.stock_code] = err_msg or "历史行情不可用"
+                    continue
 
-        for cand in review_pool:
-            status, metrics, err_msg = outcomes[cand.stock_code]
-            if status != "ok" or metrics is None:
-                unavailable_reasons[cand.stock_code] = err_msg or "历史行情不可用"
-                continue
+                hist_date = str(metrics["history_trade_date"])
+                hist_close = float(metrics["history_close"])
+                ma20 = float(metrics["ma20"])
+                ma60 = float(metrics["ma60"])
+                slope_5d = float(metrics["ma20_slope_5d"])
+                ret_20d = float(metrics["pct_change_20d"])
 
-            hist_date = str(metrics["history_trade_date"])
-            hist_close = float(metrics["history_close"])
-            ma20 = float(metrics["ma20"])
-            ma60 = float(metrics["ma60"])
-            slope_5d = float(metrics["ma20_slope_5d"])
-            ret_20d = float(metrics["pct_change_20d"])
+                if strategy.trend_filter and metrics["is_downtrend"]:
+                    rejected_reasons[cand.stock_code] = (
+                        f"处于中期下跌趋势（历史收盘 {hist_close:.2f}元@{hist_date} "
+                        f"< MA20 {ma20:.2f} < MA60 {ma60:.2f}，"
+                        f"MA20五日斜率 {slope_5d:+.2f}% < 0，20日涨幅 {ret_20d:+.2f}% < 0）"
+                    )
+                    continue
 
-            if strategy.trend_filter and metrics["is_downtrend"]:
-                rejected_reasons[cand.stock_code] = (
-                    f"处于中期下跌趋势（历史收盘 {hist_close:.2f}元@{hist_date} "
-                    f"< MA20 {ma20:.2f} < MA60 {ma60:.2f}，"
-                    f"MA20五日斜率 {slope_5d:+.2f}% < 0，20日涨幅 {ret_20d:+.2f}% < 0）"
+                failed_crit = next(
+                    (
+                        crit
+                        for crit in history_criteria
+                        if not self._matches_scalar_criterion(metrics.get(crit.factor_name), crit)
+                    ),
+                    None,
                 )
-                continue
+                if failed_crit is not None:
+                    actual_val = metrics.get(failed_crit.factor_name)
+                    rejected_reasons[cand.stock_code] = (
+                        f"未满足历史因子 {failed_crit.factor_name} "
+                        f"({failed_crit.operator.value} {failed_crit.value}，实际={actual_val})"
+                    )
+                    continue
 
-            failed_crit = next(
-                (
-                    crit
-                    for crit in history_criteria
-                    if not self._matches_scalar_criterion(metrics.get(crit.factor_name), crit)
-                ),
-                None,
-            )
-            if failed_crit is not None:
-                actual_val = metrics.get(failed_crit.factor_name)
-                rejected_reasons[cand.stock_code] = (
-                    f"未满足历史因子 {failed_crit.factor_name} "
-                    f"({failed_crit.operator.value} {failed_crit.value}，实际={actual_val})"
+                if apply_industry_quota and strategy.max_per_industry is not None:
+                    bucket = self._normalize_industry_bucket(cand.matched_factors.get("industry"))
+                    if bucket:
+                        if passed_bucket_counts.get(bucket, 0) >= strategy.max_per_industry:
+                            continue
+                        passed_bucket_counts[bucket] = passed_bucket_counts.get(bucket, 0) + 1
+
+                cand.matched_factors.update(
+                    {
+                        k: v
+                        for k, v in metrics.items()
+                        if k != "is_downtrend" and v is not None
+                    }
                 )
-                continue
+                if strategy.trend_filter:
+                    cand.matched_factors["trend_filter_passed"] = True
 
-            cand.matched_factors.update(
-                {
-                    k: v
-                    for k, v in metrics.items()
-                    if k != "is_downtrend" and v is not None
-                }
-            )
-            if strategy.trend_filter:
-                cand.matched_factors["trend_filter_passed"] = True
+                extra_parts = [
+                    f"5日涨幅={metrics['pct_change_5d']:+.2f}%",
+                    f"MA20乖离={metrics['bias_ma20']:+.2f}%",
+                    f"RSI14={metrics['rsi_14']:.1f}",
+                ]
+                if metrics.get("vol_ratio_5d") is not None:
+                    extra_parts.append(f"5日量比={metrics['vol_ratio_5d']:.2f}")
+                if strategy.trend_filter:
+                    rationale_prefix = (
+                        f"中期下跌趋势剔除复筛通过（历史收盘 {hist_close:.2f}元@{hist_date}, "
+                        f"MA20={ma20:.2f}, MA60={ma60:.2f}, "
+                        f"MA20五日斜率={slope_5d:+.2f}%, 20日涨幅={ret_20d:+.2f}%）"
+                    )
+                    history_rationale = f"{rationale_prefix}；{'，'.join(extra_parts)}"
+                else:
+                    history_rationale = (
+                        f"周期K线复筛通过（{hist_date}, 20日涨幅={ret_20d:+.2f}%, {'，'.join(extra_parts)}）"
+                    )
 
-            extra_parts = [
-                f"5日涨幅={metrics['pct_change_5d']:+.2f}%",
-                f"MA20乖离={metrics['bias_ma20']:+.2f}%",
-                f"RSI14={metrics['rsi_14']:.1f}",
-            ]
-            if metrics.get("vol_ratio_5d") is not None:
-                extra_parts.append(f"5日量比={metrics['vol_ratio_5d']:.2f}")
-            if strategy.trend_filter:
-                rationale_prefix = (
-                    f"中期下跌趋势剔除复筛通过（历史收盘 {hist_close:.2f}元@{hist_date}, "
-                    f"MA20={ma20:.2f}, MA60={ma60:.2f}, "
-                    f"MA20五日斜率={slope_5d:+.2f}%, 20日涨幅={ret_20d:+.2f}%）"
+                cand.selection_rationale = (
+                    f"{cand.selection_rationale}；{history_rationale}"
+                    if cand.selection_rationale
+                    else history_rationale
                 )
-                history_rationale = f"{rationale_prefix}；{'，'.join(extra_parts)}"
-            else:
-                history_rationale = (
-                    f"周期K线复筛通过（{hist_date}, 20日涨幅={ret_20d:+.2f}%, {'，'.join(extra_parts)}）"
-                )
+                passed_pairs.append((idx, cand))
 
-            cand.selection_rationale = (
-                f"{cand.selection_rationale}；{history_rationale}"
-                if cand.selection_rationale
-                else history_rationale
-            )
-            passed_candidates.append(cand)
+        passed_pairs.sort(key=lambda item: item[0])
+        passed_candidates = [cand for _, cand in passed_pairs]
+        reviewed_count = len(reviewed_indices)
+        unreviewed_count = max(0, coarse_count - reviewed_count)
 
         diagnostics = {
             "enabled": True,
