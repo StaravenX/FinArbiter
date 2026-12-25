@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.llm import generate_structured_output, get_chat_model
@@ -87,6 +87,22 @@ class PortfolioAllocationPlan(BaseModel):
     target_total_position_pct: float = Field(ge=0.0, le=100.0, description="组合目标股票总仓位(%)")
     allocation_rationale: str = Field(default="", description="总仓位与横向配权理由")
     orders: list[PortfolioAllocationOrder] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_required_stock_codes(self, info: ValidationInfo) -> PortfolioAllocationPlan:
+        ctx = info.context
+        if not isinstance(ctx, dict):
+            return self
+        required = ctx.get("required_stock_codes")
+        if not required:
+            return self
+        present = {o.stock_code for o in self.orders}
+        missing = [code for code in required if code not in present]
+        if missing:
+            raise ValueError(
+                f"orders 缺少以下标的的配置指令，请补齐全部标的: {', '.join(missing)}"
+            )
+        return self
 
 
 def apply_volatility_stop_loss_floor(
@@ -423,6 +439,7 @@ class PortfolioManagerAgent:
             response_model=PortfolioAllocationPlan,
             model=self.model,
             temperature=0.1,
+            validation_context={"required_stock_codes": [v.stock_code for v in verdicts]},
         )
         return enforce_portfolio_constraints(
             raw_plan,

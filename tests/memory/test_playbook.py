@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from fin_arbiter.core.config import settings
 from fin_arbiter.memory.models import AgentMemory
 from fin_arbiter.memory.playbook import (
+    PLAYBOOK_DISTILL_SYSTEM_PROMPT,
     _DistillAction,
     _DistillPlan,
     approve_playbook_rule,
@@ -660,3 +661,125 @@ def test_single_reflect_triggers_auto_distill_on_threshold(
     actives = list_playbook_rules(db_session, status=PlaybookStatus.ACTIVE)
     assert len(actives) == 1
     assert actives[0].rule_text == "突破前高须伴随量能温和放大"
+
+
+def test_playbook_lesson_type_filter_regime_and_validation(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 PROCESS_OR_DATA_NOTE 剔除、体制硬过滤、字段上限校验、默认配置与零引导词。"""
+    from pydantic import ValidationError
+
+    from fin_arbiter.core.config import Settings
+
+    for env_key in ("PLAYBOOK_MAX_ACTIVE_RULES", "PLAYBOOK_PROMPT_MAX_CHARS"):
+        monkeypatch.delenv(env_key, raising=False)
+    assert settings.playbook_max_active_rules == 8
+    assert settings.playbook_prompt_max_chars == 1600
+    assert Settings.playbook_max_active_rules == 8
+    assert Settings.playbook_prompt_max_chars == 1600
+
+    for word in ("避免", "防止", "建议", "警惕", "勿"):
+        assert word not in PLAYBOOK_DISTILL_SYSTEM_PROMPT
+
+    with pytest.raises(ValidationError):
+        _DistillAction(operation=PlaybookOperation.ADD, rule_text="x" * 161)
+    with pytest.raises(ValidationError):
+        _DistillAction(operation=PlaybookOperation.ADD, rule_text="合规规则", applicable_scope="s" * 65)
+    with pytest.raises(ValidationError):
+        _DistillAction(
+            operation=PlaybookOperation.ADD,
+            rule_text="合规规则",
+            invalidation_conditions=["c1", "c2", "c3"],
+        )
+
+    # 仅含 PROCESS_OR_DATA_NOTE 的记忆应被 select_distillable_memories 剔除
+    m_note = _seed_analyzed_memory(db_session, lesson="结算口径仅作记录", avail_offset_hours=1)
+    m_note.structured_analysis = {
+        **(m_note.structured_analysis or {}),
+        "reusable_lessons": [
+            {
+                "lesson": "结算口径说明",
+                "lesson_type": "PROCESS_OR_DATA_NOTE",
+                "confidence": "HIGH",
+                "applicability_conditions": [],
+                "invalidation_conditions": [],
+                "evidence_ids": [],
+            }
+        ],
+    }
+    m_rule = _seed_analyzed_memory(db_session, lesson="回调至支撑位再分批承接", avail_offset_hours=2)
+    dec = db_session.get(DecisionArchive, m_rule.decision_id)
+    assert dec is not None
+    dec.report_payload = {**(dec.report_payload or {}), "market_regime_label": "BULLISH"}
+    db_session.flush()
+
+    t_check = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    selected = select_distillable_memories(db_session, as_of=t_check)
+    assert [m.id for m, _ in selected] == [m_rule.id]
+
+    # 蒸馏 prompt 附带 market_regime_label，且准则持久化 applicable_regime
+    captured_prompts: list[str] = []
+
+    def _capture_gen(**kwargs):
+        captured_prompts.append(kwargs["user_prompt"])
+        return _DistillPlan(
+            actions=[
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="强势趋势中回踩均线分批布局",
+                    applicable_scope="趋势股",
+                    applicable_regime="BULLISH",
+                    invalidation_conditions=["量价背离"],
+                    source_memory_ids=[str(m_rule.id)],
+                )
+            ]
+        )
+
+    monkeypatch.setattr("fin_arbiter.memory.playbook.generate_structured_output", _capture_gen)
+    distill_res = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(memory_ids=[m_rule.id], auto_approve=True, as_of=t_check),
+        model=object(),
+    )
+    assert "体制: BULLISH" in captured_prompts[0]
+    bull_rule = distill_res.activated_rules[0]
+    assert bull_rule.applicable_regime == "BULLISH"
+
+    all_rule = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="严格执行单笔止损预算",
+            applicable_regime="ALL",
+            as_of=t_check,
+        ),
+    )
+
+    bull_list = list_playbook_rules(
+        db_session, status=PlaybookStatus.ACTIVE, as_of=t_check, current_regime="BULLISH"
+    )
+    assert {r.rule_id for r in bull_list} == {bull_rule.rule_id, all_rule.rule_id}
+
+    bear_list = list_playbook_rules(
+        db_session, status=PlaybookStatus.ACTIVE, as_of=t_check, current_regime="BEARISH"
+    )
+    assert [r.rule_id for r in bear_list] == [all_rule.rule_id]
+
+    bear_prompt, bear_ids = render_active_playbook_prompt(
+        db_session, as_of=t_check, current_regime="BEARISH"
+    )
+    assert bear_prompt is not None
+    assert bear_ids == [all_rule.rule_id]
+    assert "体制: ALL" in bear_prompt
+    assert bull_rule.rule_text not in bear_prompt
+
+    # 更新与回滚保留/透传 applicable_regime
+    updated = update_playbook_rule(
+        db_session,
+        bull_rule.id,
+        PlaybookUpdateRequest(applicable_regime="NEUTRAL", as_of=t_check + timedelta(minutes=5)),
+    )
+    assert updated.applicable_regime == "NEUTRAL"
+    rb = rollback_playbook_rule(
+        db_session, updated.id, as_of=t_check + timedelta(minutes=10)
+    )
+    assert rb.restored_rules[0].applicable_regime == "BULLISH"

@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
@@ -31,6 +31,7 @@ from fin_arbiter.memory.schema import (
 )
 from fin_arbiter.memory.service import InvalidMemoryOperationError, MemoryNotFoundError
 from fin_arbiter.records.ledger import ensure_utc
+from fin_arbiter.records.models import DecisionArchive
 
 logger = logging.getLogger(__name__)
 
@@ -38,23 +39,23 @@ _NOISE_CATEGORIES = {"MARKET_CHANCE", "UNATTRIBUTED"}
 _RULE_ID_RE = re.compile(r"^PB-(\d+)$")
 
 PLAYBOOK_DISTILL_SYSTEM_PROMPT = (
-    "你是一名投资研究系统的全局准则提炼人员。请基于现有生效准则与增量高质量个案复盘教训，"
-    "输出结构化的 Playbook 演进操作计划。\n"
-    "【核心原则】\n"
-    "1. 只提炼跨标的、可复用的高纪律交易与风控经验，严禁写入单只股票代码或短期价位。\n"
-    "2. 禁止生成试图绕过或修改程序级硬风控护栏（T+1、账本校验、ATR 止损底线）的规则。\n"
-    "3. 优先 MERGE（合并相似规则）、REVISE（修正细化旧规则）或 RETIRE（淘汰过时失效规则），"
-    "控制生效总数在上限以内，避免盲目 ADD 导致膨胀。\n"
-    "4. 每条规则文本须精炼直接，并附带清晰适用范围（applicable_scope）与失效条件（invalidation_conditions）。\n"
-    "5. source_memory_ids 只能引用本次提供的记忆 ID 白名单，target_rule_ids 只能引用现有 ACTIVE 规则编号。"
+    "你是一名投资研究系统的全局准则提炼人员。消费方为未来多空辩论与终审裁决。\n"
+    "基于现有生效准则与增量高质量个案复盘教训，输出结构化的 Playbook 演进操作计划。\n"
+    "【核心契约】\n"
+    "1. 仅提炼跨多样本、事前可执行的投研分析、入场节奏、风控与赔率准则；不写入单只股票代码、具体价位、复盘方法、结算口径或脱敏/缺失说明；不覆盖程序级硬风控护栏（T+1、账本校验、ATR 止损底线）。\n"
+    "2. 按适用市场体制标注 applicable_regime：跨体制通用的风控或估值核验标注 ALL，行情体制强相关的节奏准则标注对应的 BULLISH、NEUTRAL 或 BEARISH。\n"
+    "3. 原子化格式：单条聚焦单一主题，rule_text 控制在 100 字以内（硬上限 160 字），applicable_scope 控制在 40 字以内（硬上限 64 字），invalidation_conditions 最多 2 条。\n"
+    "4. 依据现有准则的 helpful_count / contradicted_count 净反馈优先执行 MERGE（合并相似规则）、REVISE（修正细化旧规则）、RETIRE（淘汰失效或净负规则）；缺乏跨样本共性时返回空动作列表 actions=[]。\n"
+    "5. source_memory_ids 仅引用本次提供的记忆 ID 白名单，target_rule_ids 仅引用现有 ACTIVE 规则编号。"
 )
 
 
 class _DistillAction(BaseModel):
     operation: PlaybookOperation
-    rule_text: str = Field(default="")
-    applicable_scope: str = Field(default="ALL", max_length=128)
-    invalidation_conditions: list[str] = Field(default_factory=list)
+    rule_text: str = Field(default="", max_length=160)
+    applicable_scope: str = Field(default="ALL", max_length=64)
+    applicable_regime: Literal["ALL", "BULLISH", "NEUTRAL", "BEARISH"] = "ALL"
+    invalidation_conditions: list[str] = Field(default_factory=list, max_length=2)
     target_rule_ids: list[str] = Field(default_factory=list)
     source_memory_ids: list[str] = Field(default_factory=list)
     rationale: str = Field(default="")
@@ -71,6 +72,7 @@ def _to_playbook_response(row: AgentPlaybookRule) -> PlaybookRuleResponse:
         version=row.version,
         rule_text=row.rule_text,
         applicable_scope=row.applicable_scope,
+        applicable_regime=row.applicable_regime,  # type: ignore[arg-type]
         invalidation_conditions=list(row.invalidation_conditions or []),
         source_memory_ids=list(row.source_memory_ids or []),
         operation=PlaybookOperation(row.operation),
@@ -142,7 +144,8 @@ def select_distillable_memories(
         qualified = [
             lesson
             for lesson in (analysis.get("reusable_lessons") or [])
-            if str(lesson.get("confidence") or "").upper() in ("HIGH", "MEDIUM")
+            if str(lesson.get("lesson_type") or "TRADING_RULE").upper() == "TRADING_RULE"
+            and str(lesson.get("confidence") or "").upper() in ("HIGH", "MEDIUM")
             and str(lesson.get("lesson") or "").strip()
         ]
         if not qualified:
@@ -158,8 +161,9 @@ def list_playbook_rules(
     *,
     status: PlaybookStatus | None = None,
     as_of: datetime | None = None,
+    current_regime: str | None = None,
 ) -> list[PlaybookRuleResponse]:
-    """查询全局准则；传入 as_of 时按 PIT 时点精确还原历史生效版本。"""
+    """查询全局准则；传入 as_of 时按 PIT 时点精确还原历史生效版本，传入 current_regime 时硬过滤体制。"""
     stmt = select(AgentPlaybookRule)
     if as_of is not None and (status is None or status == PlaybookStatus.ACTIVE):
         as_of_utc = ensure_utc(as_of) or as_of
@@ -171,6 +175,10 @@ def list_playbook_rules(
     elif status is not None:
         stmt = stmt.where(AgentPlaybookRule.status == status.value)
 
+    norm_regime = (current_regime or "").strip().upper()
+    if norm_regime in {"BULLISH", "NEUTRAL", "BEARISH"}:
+        stmt = stmt.where(AgentPlaybookRule.applicable_regime.in_(("ALL", norm_regime)))
+
     rows = list(session.execute(stmt).scalars().all())
     return [_to_playbook_response(r) for r in _sort_rules(rows)]
 
@@ -180,10 +188,16 @@ def render_active_playbook_prompt(
     *,
     as_of: datetime | None = None,
     max_chars: int | None = None,
+    current_regime: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """按净有效分稳定排序并严控字符预算渲染生效中的 Playbook 文本块。"""
     char_budget = settings.playbook_prompt_max_chars if max_chars is None else max_chars
-    rules = list_playbook_rules(session, status=PlaybookStatus.ACTIVE, as_of=as_of)
+    rules = list_playbook_rules(
+        session,
+        status=PlaybookStatus.ACTIVE,
+        as_of=as_of,
+        current_regime=current_regime,
+    )
     if not rules:
         return None, []
 
@@ -197,7 +211,10 @@ def render_active_playbook_prompt(
     for r in rules:
         conds = "；".join(r.invalidation_conditions) if r.invalidation_conditions else ""
         suffix = f"（失效条件: {conds}）" if conds else ""
-        entry = f"- [{r.rule_id} v{r.version} | 适用: {r.applicable_scope}] {r.rule_text}{suffix}"
+        entry = (
+            f"- [{r.rule_id} v{r.version} | 体制: {r.applicable_regime} | 适用: {r.applicable_scope}] "
+            f"{r.rule_text}{suffix}"
+        )
         sep = 1 if lines else 0
         if used_len + sep + len(entry) > char_budget:
             continue
@@ -372,6 +389,7 @@ def create_playbook_rule(
         version=1,
         rule_text=text,
         applicable_scope=request.applicable_scope.strip() or "ALL",
+        applicable_regime=request.applicable_regime,
         invalidation_conditions=list(request.invalidation_conditions),
         source_memory_ids=[],
         operation=PlaybookOperation.ADD.value,
@@ -405,6 +423,7 @@ def update_playbook_rule(
     if (
         request.rule_text is None
         and request.applicable_scope is None
+        and request.applicable_regime is None
         and request.invalidation_conditions is None
         and request.rationale is None
     ):
@@ -421,6 +440,12 @@ def update_playbook_rule(
     if request.applicable_scope is not None:
         new_scope = request.applicable_scope.strip() or "ALL"
 
+    new_regime = (
+        request.applicable_regime
+        if request.applicable_regime is not None
+        else row.applicable_regime
+    )
+
     new_conds = (
         list(request.invalidation_conditions)
         if request.invalidation_conditions is not None
@@ -432,6 +457,7 @@ def update_playbook_rule(
     if row.status == PlaybookStatus.DRAFT.value:
         row.rule_text = new_text
         row.applicable_scope = new_scope
+        row.applicable_regime = new_regime
         row.invalidation_conditions = new_conds
         row.rationale = new_rationale
         row.updated_at = ts
@@ -449,6 +475,7 @@ def update_playbook_rule(
         version=new_ver,
         rule_text=new_text,
         applicable_scope=new_scope,
+        applicable_regime=new_regime,
         invalidation_conditions=new_conds,
         source_memory_ids=list(row.source_memory_ids or []),
         operation=PlaybookOperation.REVISE.value,
@@ -542,6 +569,7 @@ def rollback_playbook_rule(
             version=new_ver,
             rule_text=old.rule_text,
             applicable_scope=old.applicable_scope,
+            applicable_regime=old.applicable_regime,
             invalidation_conditions=list(old.invalidation_conditions or []),
             source_memory_ids=list(old.source_memory_ids or []),
             operation=PlaybookOperation.REVISE.value,
@@ -626,10 +654,23 @@ def distill_playbook(
     active_by_id = {r.rule_id: r for r in active_rows}
 
     active_lines = [
-        f"- [{r.rule_id} v{r.version} | 适用: {r.applicable_scope} | 正反:{r.helpful_count}/{r.contradicted_count}] "
+        f"- [{r.rule_id} v{r.version} | 体制: {r.applicable_regime} | 适用: {r.applicable_scope} | 正反:{r.helpful_count}/{r.contradicted_count}] "
         f"{r.rule_text}"
         for r in active_rows
     ] or ["（当前无生效准则）"]
+
+    dec_ids = list({m.decision_id for m, _ in selected})
+    regime_by_decision: dict[uuid.UUID, str] = {}
+    if dec_ids:
+        dec_rows = session.execute(
+            select(DecisionArchive.id, DecisionArchive.report_payload).where(
+                DecisionArchive.id.in_(dec_ids)
+            )
+        ).all()
+        for did, payload in dec_rows:
+            label = (payload or {}).get("market_regime_label") if isinstance(payload, dict) else None
+            if label:
+                regime_by_decision[did] = str(label).strip().upper()
 
     valid_mem_ids = [str(m.id) for m, _ in selected]
     valid_mem_set = set(valid_mem_ids)
@@ -639,7 +680,11 @@ def distill_playbook(
             f"[{le.get('confidence')}] {le.get('lesson')} (适用: {', '.join(le.get('applicability_conditions') or []) or '通用'})"
             for le in lessons
         )
-        lesson_lines.append(f"- [memory_id: {mem.id} | 行业: {mem.industry} | 策略: {mem.strategy}] {items_text}")
+        regime_label = regime_by_decision.get(mem.decision_id)
+        regime_tag = f" | 体制: {regime_label}" if regime_label else ""
+        lesson_lines.append(
+            f"- [memory_id: {mem.id}{regime_tag} | 行业: {mem.industry} | 策略: {mem.strategy}] {items_text}"
+        )
 
     user_prompt = (
         f"当前 ACTIVE 准则数量: {len(active_rows)} / 上限 {max_active_rules}。\n\n"
@@ -685,6 +730,7 @@ def distill_playbook(
                         version=ver,
                         rule_text=text or f"淘汰失效准则 {tid}",
                         applicable_scope=active_by_id[tid].applicable_scope,
+                        applicable_regime=active_by_id[tid].applicable_regime,
                         invalidation_conditions=act.invalidation_conditions,
                         source_memory_ids=srcs,
                         operation=PlaybookOperation.RETIRE.value,
@@ -726,6 +772,7 @@ def distill_playbook(
                 version=ver,
                 rule_text=text,
                 applicable_scope=scope,
+                applicable_regime=act.applicable_regime,
                 invalidation_conditions=act.invalidation_conditions,
                 source_memory_ids=srcs,
                 operation=act.operation.value,

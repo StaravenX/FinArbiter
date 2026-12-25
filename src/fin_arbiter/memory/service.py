@@ -433,7 +433,7 @@ def settle_memory(
         memory.due_at = effective_due_at
 
     if overall_status == MemoryStatus.SETTLED:
-        _apply_playbook_feedback_for_decision(
+        apply_playbook_feedback_for_decision(
             session=session,
             decision=decision,
             outcome=advice_res.outcome,
@@ -565,7 +565,7 @@ def generate_memory_reflection(
     return _to_response(memory)
 
 
-def _apply_playbook_feedback_for_decision(
+def apply_playbook_feedback_for_decision(
     *,
     session: Session,
     decision: DecisionArchive,
@@ -574,7 +574,7 @@ def _apply_playbook_feedback_for_decision(
     snapshot_payload: dict[str, Any],
     now: datetime,
 ) -> None:
-    """观察结算完成后，按决策携带的 Playbook 凭据自动回写正负反馈计数（幂等防重）。"""
+    """观察结算完成后，按决策携带的 Playbook 凭据自动回写正负反馈计数（幂等防重）并对 AUTO 准则执行负反馈熔断。"""
     if prev_snapshot and prev_snapshot.get("playbook_feedback_applied"):
         snapshot_payload["playbook_feedback_applied"] = True
         return
@@ -606,6 +606,13 @@ def _apply_playbook_feedback_for_decision(
             rule.helpful_count += 1
         else:
             rule.contradicted_count += 1
+        if (
+            rule.approved_by == "AUTO"
+            and (rule.helpful_count + rule.contradicted_count) >= 4
+            and rule.contradicted_count > rule.helpful_count
+        ):
+            rule.status = PlaybookStatus.RETIRED.value
+            rule.retired_at = now
         rule.updated_at = now
     snapshot_payload["playbook_feedback_applied"] = True
 
@@ -735,6 +742,7 @@ def fetch_memory_evidence_for_judge(
     industry: str | None = None,
     strategy: str | None = None,
     query_text: str | None = None,
+    current_regime: str | None = None,
     embedder: EmbedderFn | None = None,
 ) -> JudgeMemoryEvidence:
     """在辩论与终审阶段按点时分离检索全局 Playbook 与场景化历史个案经验。"""
@@ -785,7 +793,9 @@ def fetch_memory_evidence_for_judge(
 
         from fin_arbiter.memory.playbook import render_active_playbook_prompt
 
-        playbook_text, playbook_rule_ids = render_active_playbook_prompt(s, as_of=as_of)
+        playbook_text, playbook_rule_ids = render_active_playbook_prompt(
+            s, as_of=as_of, current_regime=current_regime
+        )
         resp = search_memories(
             s,
             MemorySearchQuery(
@@ -799,10 +809,6 @@ def fetch_memory_evidence_for_judge(
             ),
             embedder=embedder,
         )
-        if not playbook_text and not resp.items:
-            return JudgeMemoryEvidence(
-                provenance=MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY"),
-            )
 
         rag_text: str | None = None
         hit_ids: list[str] = []
@@ -810,7 +816,11 @@ def fetch_memory_evidence_for_judge(
             blocks: list[str] = []
             for it in resp.items:
                 m = it.memory
+                is_same_stock = m.stock_code == stock_code
+                if not is_same_stock and m.reflection_type != ReflectionType.ANALYZED:
+                    continue
                 hit_ids.append(str(m.id))
+                scope_tag = "【同标的历史】" if is_same_stock else "【跨标的相似情景参考，非当前标的】"
                 label = (
                     f"模型可追溯复盘 ({m.model_name or 'LLM'})"
                     if m.reflection_type == ReflectionType.ANALYZED
@@ -818,18 +828,24 @@ def fetch_memory_evidence_for_judge(
                 )
                 reason_tag = f" | 召回: {'、'.join(it.match_reasons)}" if it.match_reasons else ""
                 lines = [
-                    f"- [{label} | 标的: {m.stock_code} | 评级: {m.rating}{reason_tag}] {m.summary or ''}"
+                    f"- {scope_tag}[{label} | 标的: {m.stock_code} | 评级: {m.rating}{reason_tag}] {m.summary or ''}"
                 ]
                 if m.evidence_limitations:
                     lines.append(f"  局限提示: {'；'.join(m.evidence_limitations)}")
                 blocks.append("\n".join(lines))
 
-            rag_text = (
-                "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
-                + "\n\n".join(blocks)
+            if blocks:
+                rag_text = (
+                    "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
+                    + "\n\n".join(blocks)
+                )
+                if len(rag_text) > ctx.max_chars:
+                    rag_text = rag_text[: ctx.max_chars - 3] + "..."
+
+        if not playbook_text and not hit_ids:
+            return JudgeMemoryEvidence(
+                provenance=MemoryProvenanceRecord(use_memory=True, as_of=as_of, status="EMPTY"),
             )
-            if len(rag_text) > ctx.max_chars:
-                rag_text = rag_text[: ctx.max_chars - 3] + "..."
 
         combined_text = "\n\n".join(part for part in (playbook_text, rag_text) if part) or None
         return JudgeMemoryEvidence(

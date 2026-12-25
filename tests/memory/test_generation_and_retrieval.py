@@ -13,6 +13,7 @@ from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.core.schema import StockHoldingContext
 from fin_arbiter.memory.evidence import collect_subsequent_evidence
 from fin_arbiter.memory.generation import (
+    REFLECTION_SYSTEM_PROMPT,
     EvidenceCatalog,
     EvidenceItem,
     EvidenceValidationError,
@@ -422,11 +423,13 @@ def test_evidence_catalog_extracts_invalidation_triggers_and_four_dim_pack(db_se
     assert {"REVIEW_CONDITIONS", "INVALIDATION_TRIGGERS"} <= orig_sources
     assert {"OBSERVATION_BAR_SUMMARY", "SUBSEQUENT_MARKET", "SUBSEQUENT_FUND_FLOW", "SUBSEQUENT_NOTICES"} <= subs_sources
     assert "OBSERVATION_BAR" not in subs_sources
+    assert "SETTLEMENT_ACTUAL" not in subs_sources
     assert catalog.missing_dimensions == ["观察期联网突发事件未采集"]
 
     rendered = catalog.format_for_prompt()
     assert "<MISSING_DIMENSIONS>" in rendered
     assert "一季度扣非增速低于5%" in rendered
+    assert "NOT_EXECUTED" not in rendered
 
     analysis = StructuredReflectionAnalysis(
         judgment_reviews=[
@@ -439,9 +442,40 @@ def test_evidence_catalog_extracts_invalidation_triggers_and_four_dim_pack(db_se
             )
         ],
         outcome_evaluation=OutcomeEvaluation(outcome_type="MISSED_OPPORTUNITY", narrative="观望踏空"),
-        process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.FLAWED, narrative="低估业绩催化", evidence_ids=["ORIG_04", "SUBS_06"]),
+        process_evaluation=ProcessEvaluation(process_quality=ProcessQuality.FLAWED, narrative="低估业绩催化", evidence_ids=["ORIG_04", "SUBS_05"]),
+        reusable_lessons=[],
     )
     validate_reflection_analysis(analysis, catalog)
+
+    # 存在真实成交时应保留 SETTLEMENT_ACTUAL 证据条目
+    mem_row.actual_result = {
+        **(mem_row.actual_result or {}),
+        "status": "SETTLED",
+        "has_linked_trades": True,
+        "executed_quantity": 100,
+    }
+    catalog_with_trade = build_evidence_catalog(
+        mem_row, decision, research, now=datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    )
+    assert "SETTLEMENT_ACTUAL" in {it.source for it in catalog_with_trade.get_by_category("SUBSEQUENT")}
+
+
+def test_reflection_prompt_and_lesson_type_contract():
+    """验证复盘提示词不包含趋向性引导词且 lesson_type 默认兼容。"""
+    for word in ("避免", "防止", "建议", "警惕", "勿"):
+        assert word not in REFLECTION_SYSTEM_PROMPT
+
+    default_item = ReusableLessonItem(
+        lesson="放量突破前高需配合板块资金流入",
+        confidence=EvidenceStrength.MEDIUM,
+    )
+    assert default_item.lesson_type == "TRADING_RULE"
+    note_item = ReusableLessonItem(
+        lesson="本样本缺少公告维度，仅保留过程记录",
+        lesson_type="PROCESS_OR_DATA_NOTE",
+        confidence=EvidenceStrength.HIGH,
+    )
+    assert note_item.lesson_type == "PROCESS_OR_DATA_NOTE"
 
 
 def test_generate_structured_reflection_retries_on_evidence_validation_error(monkeypatch):

@@ -6,7 +6,7 @@ import enum
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
@@ -166,6 +166,10 @@ class ReusableLessonItem(BaseMemorySchema):
     """条件性可复用经验条目。"""
 
     lesson: str = Field(min_length=1)
+    lesson_type: Literal["TRADING_RULE", "PROCESS_OR_DATA_NOTE"] = Field(
+        default="TRADING_RULE",
+        description="教训分类：TRADING_RULE 表示可用于未来个股研判、入场节奏、风险收益比或仓位风控的事前规则；PROCESS_OR_DATA_NOTE 表示复盘方法、结算口径、数据缺失或脱敏说明",
+    )
     applicability_conditions: list[str] = Field(default_factory=list)
     invalidation_conditions: list[str] = Field(default_factory=list)
     confidence: EvidenceStrength
@@ -394,6 +398,7 @@ class PlaybookRuleResponse(BaseMemorySchema):
     version: int
     rule_text: str
     applicable_scope: str
+    applicable_regime: Literal["ALL", "BULLISH", "NEUTRAL", "BEARISH"] = "ALL"
     invalidation_conditions: list[str] = Field(default_factory=list)
     source_memory_ids: list[str] = Field(default_factory=list)
     operation: PlaybookOperation
@@ -452,6 +457,7 @@ class PlaybookCreateRequest(BaseMemorySchema):
 
     rule_text: str
     applicable_scope: str = Field(default="ALL", max_length=128)
+    applicable_regime: Literal["ALL", "BULLISH", "NEUTRAL", "BEARISH"] = "ALL"
     invalidation_conditions: list[str] = Field(default_factory=list)
     rationale: str | None = None
     as_of: AwareDatetime | None = None
@@ -462,6 +468,7 @@ class PlaybookUpdateRequest(BaseMemorySchema):
 
     rule_text: str | None = None
     applicable_scope: str | None = Field(default=None, max_length=128)
+    applicable_regime: Literal["ALL", "BULLISH", "NEUTRAL", "BEARISH"] | None = None
     invalidation_conditions: list[str] | None = None
     rationale: str | None = None
     as_of: AwareDatetime | None = None

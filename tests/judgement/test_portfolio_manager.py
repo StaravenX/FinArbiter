@@ -302,3 +302,43 @@ def test_portfolio_manager_strips_single_day_breadth_when_multi_period_present(m
         verdicts=verdicts,
     )
     assert "decline_ratio" in captured[1]
+
+
+def test_portfolio_allocation_plan_validates_required_stock_codes() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    # 不传 context 时保持向后兼容
+    plan = PortfolioAllocationPlan(
+        market_regime_view="NEUTRAL",
+        target_total_position_pct=20.0,
+        orders=[PortfolioAllocationOrder(stock_code="STK001", action="HOLD", target_position_pct=20.0)],
+    )
+    assert len(plan.orders) == 1
+
+    # 传 required_stock_codes 时漏标抛出校验异常
+    with pytest.raises(ValidationError, match="STK002"):
+        PortfolioAllocationPlan.model_validate(
+            {
+                "market_regime_view": "BULLISH",
+                "target_total_position_pct": 80.0,
+                "orders": [
+                    {"stock_code": "STK001", "action": "HOLD", "target_position_pct": 20.0},
+                ],
+            },
+            context={"required_stock_codes": ["STK001", "STK002", "STK003"]},
+        )
+
+    # 全覆盖时正常通过
+    ok = PortfolioAllocationPlan.model_validate(
+        {
+            "market_regime_view": "BULLISH",
+            "target_total_position_pct": 50.0,
+            "orders": [
+                {"stock_code": "STK001", "action": "HOLD", "target_position_pct": 25.0},
+                {"stock_code": "STK002", "action": "BUY", "target_position_pct": 25.0},
+            ],
+        },
+        context={"required_stock_codes": ["STK001", "STK002"]},
+    )
+    assert {o.stock_code for o in ok.orders} == {"STK001", "STK002"}

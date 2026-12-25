@@ -175,7 +175,7 @@ def compute_trading_calendar_timeline(
     return start_date, due_date, due_at
 
 
-def _classify_advice_outcome(
+def classify_advice_outcome(
     rating: str,
     sim_return_pct: Decimal | None,
     max_dd_pct: Decimal | None,
@@ -471,7 +471,7 @@ def evaluate_advice_settlement(
         else None
     )
 
-    outcome, narrative = _classify_advice_outcome(
+    outcome, narrative = classify_advice_outcome(
         rating,
         sim_return_pct,
         max_dd_pct,

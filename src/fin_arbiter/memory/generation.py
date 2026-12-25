@@ -44,16 +44,16 @@ class EvidenceItem(BaseModel):
 
 
 REFLECTION_SYSTEM_PROMPT = (
-    "你是一名投资决策复盘分析人员。请基于提供的服务端编号证据目录完成客观可追溯复盘。\n"
+    "你是一名投资决策复盘分析人员。基于提供的服务端编号证据目录完成客观可追溯复盘。\n"
     "【核心规则】\n"
-    "1. 结果与决策过程必须分开评价：盈利不代表当时推理毫无瑕疵，亏损不代表必然违背风控纪律。\n"
-    "2. original_evidence_ids 只能引用 ORIG_ 开头的原始证据；subsequent_evidence_ids 只能引用 SUBS_ 开头的后续证据；严禁捏造不存在的编号。\n"
-    "3. outcome_evaluation.outcome_type 必须与程序建议侧结算判定一致，不得篡改盈亏方向。\n"
-    "4. 若目录中存在 INVALIDATION_TRIGGERS 或 REVIEW_CONDITIONS，必须在 judgment_reviews 中逐条对照 SUBS_ 证据核验是否触发或兑现。\n"
-    "5. 结合标的常态 ATR% 与同期沪深 300 涨跌剥离系统性 Beta：若基本面/事件未被证伪且波动与市场或风格切换一致，应归因 MARKET_CHANCE，禁止把随机波动编成伪规律。\n"
-    "6. 若结算判定为 MISSED_OPPORTUNITY（踏空），需查明原始研报漏看的关键催化信号或被过度放大的短期顾虑。\n"
-    "7. 若 MISSING_DIMENSIONS 提示某维度事实缺失，或仅有价格涨跌而缺乏基本面/公告/事件验证，对应论断必须判为 UNVERIFIABLE 并写入 evidence_limitations。\n"
-    "8. 语言精炼、客观，每条可复用经验必须明确适用条件与失效条件。"
+    "1. 结果与决策过程分开评价：盈利不代表当时推理无瑕疵，亏损不代表违背风控纪律。\n"
+    "2. original_evidence_ids 仅引用 ORIG_ 开头的原始证据；subsequent_evidence_ids 仅引用 SUBS_ 开头的后续证据；严禁捏造不存在的编号。\n"
+    "3. outcome_evaluation.outcome_type 须与程序模拟结算判定一致，不得篡改盈亏方向。\n"
+    "4. 若目录中存在 INVALIDATION_TRIGGERS 或 REVIEW_CONDITIONS，须在 judgment_reviews 中逐条对照 SUBS_ 证据核验是否触发或兑现。\n"
+    "5. 结合标的常态 ATR% 与同期沪深 300 涨跌剥离系统性 Beta：若观察期内仅有常规价格涨跌、无新公告/财报/资金异动或明确过程误差可验证，或基本面/事件未被证伪且波动与市场或风格切换一致，归因 MARKET_CHANCE 或 UNVERIFIABLE，reusable_lessons 可输出空列表 []。\n"
+    "6. 若结算判定为 MISSED_OPPORTUNITY（踏空），核查原始研报遗漏的关键催化信号或过度放大的短期顾虑。\n"
+    "7. 若 MISSING_DIMENSIONS 提示某维度事实缺失，或仅有价格涨跌而缺乏基本面/公告/事件验证，对应论断判为 UNVERIFIABLE 并写入 evidence_limitations。\n"
+    "8. 严格区分 reusable_lessons 与 evidence_limitations：reusable_lessons 中 lesson_type=\"TRADING_RULE\" 仅记录事前可用于未来多空辩论与终审的跨标的交易、节奏、止损或赔率纪律，单条控制在 100 字以内，并写明适用条件与失效条件；复盘方法、结算口径、数据缺失或脱敏限制统一归入 evidence_limitations（若写入 reusable_lessons 则标注 lesson_type=\"PROCESS_OR_DATA_NOTE\"）。"
 )
 
 
@@ -259,22 +259,23 @@ def build_evidence_catalog(
     )
     subs_idx += 1
 
-    items.append(
-        EvidenceItem(
-            id=f"SUBS_{subs_idx:02d}",
-            category="SUBSEQUENT",
-            source="SETTLEMENT_ACTUAL",
-            timestamp=ensure_utc(memory.settled_at),
-            title="实际执行侧账本结果",
-            content=(
-                f"执行状态: {actual_res.get('status', 'NOT_EXECUTED')}，"
-                f"成交股数: {actual_res.get('executed_quantity', 0)}，"
-                f"归因盈亏: {actual_res.get('attributed_pnl', '不可测')}。"
-                f"{actual_res.get('narrative', '')}"
-            ),
+    if actual_res.get("has_linked_trades") or actual_res.get("status") not in (None, "NOT_EXECUTED"):
+        items.append(
+            EvidenceItem(
+                id=f"SUBS_{subs_idx:02d}",
+                category="SUBSEQUENT",
+                source="SETTLEMENT_ACTUAL",
+                timestamp=ensure_utc(memory.settled_at),
+                title="实际执行侧账本结果",
+                content=(
+                    f"执行状态: {actual_res.get('status', 'NOT_EXECUTED')}，"
+                    f"成交股数: {actual_res.get('executed_quantity', 0)}，"
+                    f"归因盈亏: {actual_res.get('attributed_pnl', '不可测')}。"
+                    f"{actual_res.get('narrative', '')}"
+                ),
+            )
         )
-    )
-    subs_idx += 1
+        subs_idx += 1
 
     snapshot = memory.evidence_snapshot or {}
     bars = [b for b in (snapshot.get("observation_bars") or []) if str(b.get("trade_date") or "")[:10]]

@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from fin_arbiter.backtest.models import BacktestRun
+from fin_arbiter.memory import classify_advice_outcome
 from fin_arbiter.memory.schema import (
     ActualExecutionResult,
     ActualExecutionStatus,
@@ -350,3 +351,9 @@ def test_reflection_gate_atr_high_vol_vs_low_vol_and_execution_deviation():
     need_slip, slip_reasons = evaluate_reflection_gate(dec, win_adv, high_slip)
     assert need_slip is True
     assert any("滑点" in r for r in slip_reasons)
+
+
+def test_classify_advice_outcome_public_export():
+    outcome, narrative = classify_advice_outcome("BUY", Decimal("5.00"), Decimal("1.00"), None)
+    assert outcome == AdviceOutcome.PROFIT
+    assert "5.00%" in narrative

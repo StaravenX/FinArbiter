@@ -52,6 +52,52 @@ from fin_arbiter.research.judgement.schema import (
     ExecutionCheckResult,
     FinalArbitrationDecision,
 )
+from fin_arbiter.research.screener.engine import compute_regime_composite
+
+
+def build_memory_query_context(bundle: AnalystReportsBundle) -> tuple[str | None, str | None]:
+    """从分析师底稿提炼用于检索相似历史案例的行业标签与紧凑查询文本。"""
+    industry: str | None = None
+    for fact in (bundle.fundamental_fact, bundle.technical_fact):
+        raw_ind = getattr(fact, "industry", None) if fact is not None else None
+        cleaned_ind = raw_ind.strip() if isinstance(raw_ind, str) else ""
+        if cleaned_ind and cleaned_ind not in {"UNKNOWN", "脱敏行业"}:
+            industry = cleaned_ind
+            break
+
+    snippets: list[str] = []
+    if bundle.technical_report is not None:
+        for item in (bundle.technical_report.trend_state, bundle.technical_report.summary):
+            if item and item.strip():
+                snippets.append(item.strip())
+    if bundle.fundamental_report is not None and bundle.fundamental_report.summary:
+        snippets.append(bundle.fundamental_report.summary.strip())
+    if bundle.sentiment_report is not None and bundle.sentiment_report.main_force_intent:
+        snippets.append(bundle.sentiment_report.main_force_intent.strip())
+    if bundle.news_report is not None and bundle.news_report.summary:
+        snippets.append(bundle.news_report.summary.strip())
+
+    combined = " ".join(snippets).strip()
+    if len(combined) > 200:
+        combined = combined[:200]
+    return industry, combined or None
+
+
+def resolve_regime_label(market_regime: dict[str, Any] | None) -> str | None:
+    """从市场环境字典提取标准化的体制标签（BULLISH/NEUTRAL/BEARISH）。"""
+    if not isinstance(market_regime, dict) or not market_regime:
+        return None
+    composite = market_regime.get("regime_composite")
+    if isinstance(composite, dict):
+        raw_label = composite.get("regime_label")
+        if isinstance(raw_label, str) and raw_label.strip():
+            return raw_label.strip().upper()
+    computed = compute_regime_composite(market_regime)
+    if isinstance(computed, dict):
+        raw_label = computed.get("regime_label")
+        if isinstance(raw_label, str) and raw_label.strip():
+            return raw_label.strip().upper()
+    return None
 
 
 class _ArbitrationGraphState(TypedDict, total=False):
@@ -127,33 +173,6 @@ class FinArbiter:
             context.unrealized_pnl_pct = round((current_price / context.cost_price - 1) * 100, 2)
 
     @staticmethod
-    def _build_memory_query_context(bundle: AnalystReportsBundle) -> tuple[str | None, str | None]:
-        """从分析师底稿提炼用于检索相似历史案例的行业标签与紧凑查询文本。"""
-        industry: str | None = None
-        for fact in (bundle.fundamental_fact, bundle.technical_fact):
-            raw_ind = getattr(fact, "industry", None) if fact is not None else None
-            if isinstance(raw_ind, str) and raw_ind.strip() and raw_ind.strip() != "UNKNOWN":
-                industry = raw_ind.strip()
-                break
-
-        snippets: list[str] = []
-        if bundle.technical_report is not None:
-            for item in (bundle.technical_report.trend_state, bundle.technical_report.summary):
-                if item and item.strip():
-                    snippets.append(item.strip())
-        if bundle.fundamental_report is not None and bundle.fundamental_report.summary:
-            snippets.append(bundle.fundamental_report.summary.strip())
-        if bundle.sentiment_report is not None and bundle.sentiment_report.main_force_intent:
-            snippets.append(bundle.sentiment_report.main_force_intent.strip())
-        if bundle.news_report is not None and bundle.news_report.summary:
-            snippets.append(bundle.news_report.summary.strip())
-
-        combined = " ".join(snippets).strip()
-        if len(combined) > 200:
-            combined = combined[:200]
-        return industry, combined or None
-
-    @staticmethod
     def _evaluate_execution_check(
         decision: FinalArbitrationDecision,
         holding_ctx: StockHoldingContext,
@@ -222,7 +241,8 @@ class FinArbiter:
                 data={"stock_code": stock_code},
             )
             loop = asyncio.get_running_loop()
-            industry, query_text = self._build_memory_query_context(state["bundle"])
+            industry, query_text = build_memory_query_context(state["bundle"])
+            regime_label = resolve_regime_label(state.get("market_regime"))
             mem_ev = await loop.run_in_executor(
                 None,
                 copy_context().run,
@@ -230,6 +250,7 @@ class FinArbiter:
                     stock_code,
                     industry=industry,
                     query_text=query_text,
+                    current_regime=regime_label,
                 ),
             )
             sup_facts = state.get("supplementary_facts")
@@ -292,7 +313,8 @@ class FinArbiter:
                 rag_text = state.get("rag_evidence_text")
                 mem_prov_dict = state["memory_provenance"]
             else:
-                industry, query_text = self._build_memory_query_context(state["bundle"])
+                industry, query_text = build_memory_query_context(state["bundle"])
+                regime_label = resolve_regime_label(state.get("market_regime"))
                 mem_ev = await loop.run_in_executor(
                     None,
                     copy_context().run,
@@ -300,6 +322,7 @@ class FinArbiter:
                         stock_code,
                         industry=industry,
                         query_text=query_text,
+                        current_regime=regime_label,
                     ),
                 )
                 playbook_text = mem_ev.playbook_text

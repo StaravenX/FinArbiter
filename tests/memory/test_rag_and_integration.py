@@ -15,6 +15,7 @@ from fin_arbiter.agent.tools import DispatchToolExecutor
 from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.schema import StockHoldingContext
+from fin_arbiter.memory import apply_playbook_feedback_for_decision
 from fin_arbiter.memory.models import AgentMemory
 from fin_arbiter.memory.playbook import create_playbook_rule, list_playbook_rules
 from fin_arbiter.memory.retrieval import (
@@ -36,6 +37,7 @@ from fin_arbiter.memory.schema import (
 from fin_arbiter.memory.service import (
     MemoryContext,
     create_memory_observation,
+    fetch_memory_evidence_for_judge,
     generate_memory_reflection,
     memory_context_scope,
     search_memories,
@@ -579,3 +581,164 @@ async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
     assert res.memory_provenance["playbook_rule_ids"] == [pb.rule_id]
     assert res.memory_provenance["hit_memory_ids"] == [str(visible_mem.id)]
     assert str(future_mem.id) not in res.memory_provenance["hit_memory_ids"]
+
+
+def test_auto_playbook_feedback_circuit_breaker(db_session: Session):
+    """验证 AUTO 准则累计 4 次净负反馈自动 RETIRED，HUMAN 准则不触发自动熔断。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+
+    now = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    auto_rule = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-901",
+        version=1,
+        rule_text="自动规则测试",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        invalidation_conditions=[],
+        source_memory_ids=[],
+        operation="ADD",
+        replaces_rule_ids=[],
+        helpful_count=1,
+        contradicted_count=2,
+        status=PlaybookStatus.ACTIVE.value,
+        effective_at=now,
+        approved_by="AUTO",
+        created_at=now,
+        updated_at=now,
+    )
+    human_rule = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-902",
+        version=1,
+        rule_text="人工规则测试",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        invalidation_conditions=[],
+        source_memory_ids=[],
+        operation="ADD",
+        replaces_rule_ids=[],
+        helpful_count=1,
+        contradicted_count=2,
+        status=PlaybookStatus.ACTIVE.value,
+        effective_at=now,
+        approved_by="HUMAN",
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add_all([auto_rule, human_rule])
+    db_session.flush()
+
+    dec = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=uuid.uuid4(),
+        ordinal=0,
+        stock_code="600519",
+        rating="BUY",
+        dates={"trade_date": "2026-04-17"},
+        report_payload={"memory_provenance": {"playbook_rule_ids": ["PB-901", "PB-902"]}},
+    )
+    snap: dict[str, object] = {}
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload=snap,
+        now=now,
+    )
+    db_session.flush()
+    assert snap["playbook_feedback_applied"] is True
+    assert auto_rule.contradicted_count == 3
+    assert auto_rule.status == PlaybookStatus.RETIRED.value
+    assert auto_rule.retired_at == now
+    assert human_rule.contradicted_count == 3
+    assert human_rule.status == PlaybookStatus.ACTIVE.value
+
+
+def test_cross_stock_rag_filtering_and_tagging(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    """验证跨股 RAG 剔除他股 FACT_ONLY、保留他股 ANALYZED 并标注来源，无有效条目时返回 EMPTY。"""
+    from datetime import date, timedelta
+
+    monkeypatch.setattr(settings, "embedding_model", "")
+    base_ts = datetime(2026, 4, 24, 9, 0, tzinfo=UTC)
+
+    def _seed_fact(code: str, industry: str, summary: str) -> AgentMemory:
+        res = ResearchArchive(
+            id=uuid.uuid4(),
+            query=f"评估{code}",
+            stock_codes=[code],
+            started_at=base_ts - timedelta(days=5),
+            completed_at=base_ts - timedelta(days=4),
+            request_payload={"query": code},
+            response_payload={"answer": "BUY"},
+            model_info={},
+        )
+        dec = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=res.id,
+            ordinal=0,
+            stock_code=code,
+            rating="BUY",
+            dates={"trade_date": "2026-04-17"},
+            report_payload=_sample_report(code).model_dump(mode="json"),
+        )
+        db_session.add_all([res, dec])
+        db_session.flush()
+        mem = AgentMemory(
+            id=uuid.uuid4(),
+            decision_id=dec.id,
+            observation_days=5,
+            industry=industry,
+            strategy="价值",
+            start_date=date(2026, 4, 20),
+            due_date=date(2026, 4, 24),
+            due_at=base_ts - timedelta(hours=1),
+            settled_at=base_ts,
+            available_at=base_ts,
+            status="SETTLED",
+            reflection_type="FACT_ONLY",
+            stock_code=code,
+            rating="BUY",
+            summary=summary,
+            created_at=base_ts,
+            updated_at=base_ts,
+        )
+        db_session.add(mem)
+        db_session.flush()
+        return mem
+
+    same_fact = _seed_fact("600519", "白酒", "同标的客观事实")
+    other_fact = _seed_fact("000858", "白酒", "独有哨兵词ZZQ事实摘要")
+    other_analyzed = _seed_analyzed_memory(
+        db_session,
+        stock_code="000568",
+        industry="白酒",
+        lesson="他股深度复盘可供参考",
+        avail_offset_hours=0,
+    )
+
+    mem_ctx = MemoryContext(as_of=datetime(2026, 4, 25, 10, 0, tzinfo=UTC), use_memory=True, max_memories=5)
+    with memory_context_scope(mem_ctx):
+        ev = fetch_memory_evidence_for_judge(
+            "600519", session=db_session, industry="白酒", query_text="白酒"
+        )
+        assert ev.provenance.status == "HIT"
+        assert ev.rag_text is not None
+        assert "【同标的历史】" in ev.rag_text
+        assert "【跨标的相似情景参考，非当前标的】" in ev.rag_text
+        assert same_fact.summary in ev.rag_text
+        assert other_analyzed.summary in ev.rag_text
+        assert other_fact.summary not in ev.rag_text
+        assert set(ev.provenance.hit_memory_ids) == {str(same_fact.id), str(other_analyzed.id)}
+
+        # 若仅命中他股 FACT_ONLY 且无 Playbook，则过滤后状态为 EMPTY
+        ev_empty = fetch_memory_evidence_for_judge(
+            "300001", session=db_session, query_text="独有哨兵词ZZQ"
+        )
+        assert ev_empty.rag_text is None
+        assert ev_empty.provenance.hit_memory_ids == []
+        assert ev_empty.provenance.status == "EMPTY"

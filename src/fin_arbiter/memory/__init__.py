@@ -67,6 +67,7 @@ from fin_arbiter.memory.service import (
     MemoryContext,
     MemoryNotFoundError,
     MemoryServiceError,
+    apply_playbook_feedback_for_decision,
     create_memory_observation,
     delete_memory,
     ensure_observations_for_decisions,
@@ -82,6 +83,7 @@ from fin_arbiter.memory.service import (
 )
 from fin_arbiter.memory.settlement import (
     HORIZON_OBSERVATION_DAYS,
+    classify_advice_outcome,
     detect_early_settlement,
     evaluate_reflection_gate,
     resolve_observation_days,
@@ -133,9 +135,11 @@ __all__ = [
     "SettlementTrigger",
     "StructuredReflectionAnalysis",
     "SubsequentEvidencePack",
+    "apply_playbook_feedback_for_decision",
     "approve_playbook_rule",
     "build_evidence_catalog",
     "build_fact_reflection_summary",
+    "classify_advice_outcome",
     "collect_subsequent_evidence",
     "create_memory_observation",
     "create_playbook_rule",

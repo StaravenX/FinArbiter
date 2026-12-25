@@ -84,8 +84,8 @@ class Settings:
     # Playbook 全局反思准则治理配置
     playbook_distill_min_memories: int = max(1, _env_int("PLAYBOOK_DISTILL_MIN_MEMORIES", 3))
     playbook_distill_max_memories: int = max(1, _env_int("PLAYBOOK_DISTILL_MAX_MEMORIES", 15))
-    playbook_max_active_rules: int = max(1, _env_int("PLAYBOOK_MAX_ACTIVE_RULES", 15))
-    playbook_prompt_max_chars: int = max(200, _env_int("PLAYBOOK_PROMPT_MAX_CHARS", 1200))
+    playbook_max_active_rules: int = max(1, _env_int("PLAYBOOK_MAX_ACTIVE_RULES", 8))
+    playbook_prompt_max_chars: int = max(200, _env_int("PLAYBOOK_PROMPT_MAX_CHARS", 1600))
 
     # 混合语义反思记忆 RAG 可选 Embedding 配置（留空时自动降级为词法与结构化混合评分）
     embedding_model: str = os.getenv("EMBEDDING_MODEL_NAME", "")

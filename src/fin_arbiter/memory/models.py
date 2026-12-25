@@ -112,6 +112,10 @@ class AgentPlaybookRule(Base):
             "status IN ('DRAFT', 'ACTIVE', 'RETIRED')",
             name="ck_agent_playbooks_status",
         ),
+        CheckConstraint(
+            "applicable_regime IN ('ALL', 'BULLISH', 'NEUTRAL', 'BEARISH')",
+            name="ck_agent_playbooks_applicable_regime",
+        ),
         Index("ix_agent_playbooks_status_effective", "status", "effective_at"),
     )
 
@@ -120,6 +124,7 @@ class AgentPlaybookRule(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rule_text: Mapped[str] = mapped_column(Text, nullable=False)
     applicable_scope: Mapped[str] = mapped_column(String(128), nullable=False, default="ALL")
+    applicable_regime: Mapped[str] = mapped_column(String(16), nullable=False, default="ALL")
     invalidation_conditions: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
     source_memory_ids: Mapped[list[str]] = mapped_column(_JSONVariant, nullable=False, default=list)
     operation: Mapped[str] = mapped_column(String(16), nullable=False, default="ADD")
