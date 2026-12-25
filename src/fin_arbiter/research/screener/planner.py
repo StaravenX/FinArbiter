@@ -151,6 +151,7 @@ class ScreenerPlannerAgent:
         )
         extended_keys = (
             *trend_keys,
+            "regime_composite",
             "style_spreads",
             "top_industries_20d",
             "industry_dispersion_20d",
@@ -171,6 +172,17 @@ class ScreenerPlannerAgent:
             lines = [
                 f"\n【当前市场状态简报】: 统计股票总数 {total} 只，当日下跌占比 {dec_ratio:.1f}%"
             ]
+
+        if isinstance(composite := market_breadth.get("regime_composite"), dict) and composite.get("score") is not None:
+            c_parts = [f"综合 {float(composite['score']):+.2f} ({composite.get('regime_label', '')})"]
+            if composite.get("trend_score") is not None:
+                anchor = composite.get("trend_anchor") or "index"
+                c_parts.append(f"趋势({anchor}) {float(composite['trend_score']):+.2f}")
+            if composite.get("breadth_score") is not None:
+                c_parts.append(f"广度 {float(composite['breadth_score']):+.2f}")
+            if composite.get("liquidity_score") is not None:
+                c_parts.append(f"资金 {float(composite['liquidity_score']):+.2f}")
+            lines.append("- 三支柱状态扩散指数: " + " | ".join(c_parts))
 
         if index_trends := market_breadth.get("index_trends"):
             idx_parts: list[str] = []

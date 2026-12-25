@@ -62,6 +62,7 @@ class _ArbitrationGraphState(TypedDict, total=False):
     include_chart: bool
     supplementary_facts: str | None
     as_of_date: str | None
+    market_regime: dict[str, Any] | None
     start_all: float
     stage_elapsed: dict[str, float]
     bundle: AnalystReportsBundle
@@ -239,6 +240,8 @@ class FinArbiter:
                 extra_kwargs["memory_evidence"] = mem_ev.rag_text
             if mem_ev.playbook_text:
                 extra_kwargs["playbook_text"] = mem_ev.playbook_text
+            if state.get("market_regime"):
+                extra_kwargs["market_regime"] = state["market_regime"]
             with execution_stage_scope("debate"):
                 debate_ctx = copy_context()
                 debate_record: FullDebateRecord = await loop.run_in_executor(
@@ -308,6 +311,8 @@ class FinArbiter:
                 extra_kwargs["supplementary_facts"] = sup_facts
             if playbook_text:
                 extra_kwargs["playbook_text"] = playbook_text
+            if state.get("market_regime"):
+                extra_kwargs["market_regime"] = state["market_regime"]
             with execution_stage_scope("judgement"):
                 judge_ctx = copy_context()
                 decision: FinalArbitrationDecision = await loop.run_in_executor(
@@ -388,6 +393,7 @@ class FinArbiter:
         include_chart: bool,
         supplementary_facts: str | None,
         as_of_date: str | None,
+        market_regime: dict[str, Any] | None,
         thread_id: str | None,
         resume: bool,
     ) -> tuple[_ArbitrationGraphState | None, dict[str, Any]]:
@@ -403,6 +409,7 @@ class FinArbiter:
                 "include_chart": include_chart,
                 "supplementary_facts": supplementary_facts,
                 "as_of_date": as_of_date,
+                "market_regime": market_regime,
                 "start_all": time.perf_counter(),
                 "stage_elapsed": {},
             }
@@ -446,6 +453,7 @@ class FinArbiter:
         *,
         supplementary_facts: str | None = None,
         as_of_date: str | None = None,
+        market_regime: dict[str, Any] | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> ArbitrationResult:
@@ -457,6 +465,7 @@ class FinArbiter:
                 include_chart=include_chart,
                 supplementary_facts=supplementary_facts,
                 as_of_date=as_of_date,
+                market_regime=market_regime,
                 thread_id=thread_id,
                 resume=resume,
             )
@@ -481,6 +490,7 @@ class FinArbiter:
         *,
         supplementary_facts: str | None = None,
         as_of_date: str | None = None,
+        market_regime: dict[str, Any] | None = None,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> AsyncGenerator[ArbitrateStreamEvent]:
@@ -492,6 +502,7 @@ class FinArbiter:
                 include_chart=include_chart,
                 supplementary_facts=supplementary_facts,
                 as_of_date=as_of_date,
+                market_regime=market_regime,
                 thread_id=thread_id,
                 resume=resume,
             )

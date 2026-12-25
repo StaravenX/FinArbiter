@@ -595,3 +595,44 @@ def test_judge_prompt_avoids_leading_words():
     hits = [w for w in forbidden if w in JUDGEMENT_JUDGE_SYSTEM]
     assert not hits, f"JUDGEMENT_JUDGE_SYSTEM contains leading words: {hits}"
 
+
+def test_judge_formats_dual_dimensions_and_market_regime(mock_bundle):
+    memo = DebateMemo(
+        stock_code="600519",
+        bullish_arguments=["基本面扎实"],
+        bearish_arguments=["短期乖离偏高"],
+        dominant_side="BULL_DOMINANT",
+        thesis_status="INTACT",
+        timing_pressure="HIGH",
+        debate_verdict="底层逻辑完好，仅位置偏高。",
+    )
+    mock_model = _make_mock_judge_model(
+        {
+            "stock_code": "600519",
+            "current_price": 1680.0,
+            "rating": "BUY",
+            "holding_horizon": "MEDIUM_TERM",
+            "confidence_score": 78,
+            "entry_price_low": 1640.0,
+            "entry_price_high": 1665.0,
+            "target_profit_price": 1760.0,
+            "stop_loss_price": 1600.0,
+            "recommended_position_pct": 18.0,
+            "executive_summary": "逻辑完好、位置偏高，限价回踩介入。",
+        }
+    )
+    regime = {
+        "total_count": 5200,
+        "decline_ratio": 0.73,
+        "adv_20d_ratio": 0.59,
+        "index_trends": {"sh000300": {"name": "沪深300", "pct_20d": 6.21, "above_ma20": True}},
+    }
+    judge = JudgementJudge(model=mock_model)
+    judge.judge(stock_code="600519", bundle=mock_bundle, debate_memo=memo, market_regime=regime)
+    messages = mock_model.with_structured_output.return_value.invoke.call_args.args[0]
+    user_text = messages[1].content
+    assert "底层逻辑状态(thesis_status): INTACT" in user_text
+    assert "位置与节奏压力(timing_pressure): HIGH" in user_text
+    assert "宽基趋势" in user_text
+    assert "当日下跌占比" not in user_text
+

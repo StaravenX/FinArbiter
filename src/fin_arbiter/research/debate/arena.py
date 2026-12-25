@@ -65,19 +65,38 @@ DEBATE_SYNTHESIS_SYSTEM = """你是一名客观中立的投资研究汇总人员
 2. 证据核验：依据第一轮观点和事实底稿评价多方回应。
 3. 数据基准校对：所有测算必须以底稿当期数据为基准，脱离底稿篡改基础财务数据的测算视为无效论据。
 
+【双维解耦定义】
+1. 底层逻辑与趋势状态（thesis_status）：
+   - INTACT（完好）：盈利/景气/现金流底座或中期均线趋势结构未遭实质破坏。
+   - QUESTIONED（存在疑点）：基本面盈利纯度/现金流、核心催化或趋势支撑存在待验证的关键疑点。
+   - BROKEN（破坏）：重大负面事件、财务明显恶化或关键中期支撑有效破位。
+2. 位置与节奏压力（timing_pressure）：
+   - 独立衡量历史估值分位、MA20乖离、RSI超买或短线资金波动等交易位置压力，划分为 LOW / MODERATE / HIGH。
+
 【胜负倾向判定准绳（dominant_side）】
 平等审视多空两轮论据的事实支撑度，不因发言先后顺序对末尾一方额外加权。
 综合基本面（盈利质量/成长性/估值匹配度）、技术面（趋势形态/量价结构）、资金情绪面（主力动向/筹码结构）与政策消息面（宏观产业/事件催化）四大维度的客观事实，以“主导标的当前定价的核心矛盾归属”为判定标准：
 
 - BULL_DOMINANT（多方占优）：
-  多方阐述的核心看多驱动力（无论来自盈利成长、估值水平、景气催化或趋势资金共振）均有底稿确凿事实支撑，且空方指出的风险未能动摇核心看多逻辑，或已由多方以底稿事实充分回应。
+  多方阐述的核心看多驱动力（无论来自盈利成长、估值水平、景气催化或趋势资金共振）均有底稿确凿事实支撑且 thesis_status 为 INTACT；空方指出的高估值分位、均线乖离或短端资金波动等位置属性归入 timing_pressure，不要求多方否定此类客观位置属性。
 
 - BEAR_DOMINANT（空方占优）：
-  空方指出的风险（如盈利质量或现金流恶化、估值与业绩明显脱节、趋势关键支撑破位、主力持续派发或重大负面事件）有底稿确凿事实支撑且实质动摇核心看多逻辑，多方未能以底稿事实有效化解。
+  空方指出的底层风险（如盈利质量或现金流恶化、估值与业绩明显脱节、趋势关键支撑破位、主力持续派发或重大负面事件）有底稿确凿事实支撑且实质动摇核心看多逻辑（thesis_status 为 QUESTIONED 或 BROKEN），多方未能以底稿事实有效化解。
 
 - BALANCED（力量平衡）：
   多空双方在各自维度均掌握实质性底稿事实，双方核心论点力量相当、尚无一方占据主导。
 """
+
+
+def format_market_regime_brief(market_regime: dict[str, Any] | str | None) -> str:
+    """将多周期市场状态简报格式化为紧凑文本（未传入时返回空串）。"""
+    if not market_regime:
+        return ""
+    if isinstance(market_regime, str):
+        return market_regime.strip()
+    from fin_arbiter.research.screener.planner import ScreenerPlannerAgent
+
+    return ScreenerPlannerAgent._format_market_breadth_prompt(market_regime).strip()
 
 
 def format_facts_summary(
@@ -86,8 +105,9 @@ def format_facts_summary(
     sentiment: SentimentInterpretation | dict[str, Any] | str,
     news: NewsInterpretation | dict[str, Any] | str,
     holding_context: StockHoldingContext | None = None,
+    market_regime: dict[str, Any] | str | None = None,
 ) -> str:
-    """整合四大分析师客观研报底稿与持仓上下文。"""
+    """整合四大分析师客观研报底稿、持仓上下文与可选市场趋势简报。"""
 
     def _to_text(obj: Any, name: str) -> str:
         if isinstance(obj, BaseModel):
@@ -142,7 +162,10 @@ def format_facts_summary(
             lines.append(f"- 账户可用现金占比: {holding_context.account_cash_pct:.2f}%")
         holding_text = "\n".join(lines) + "\n"
 
-    return f"{holding_text}\n{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}".strip()
+    regime_text = format_market_regime_brief(market_regime)
+    prefix = "\n\n".join(part for part in (regime_text, holding_text.strip()) if part)
+    body = f"{tech_text}\n\n{fund_text}\n\n{sent_text}\n\n{news_text}"
+    return f"{prefix}\n\n{body}".strip() if prefix else body.strip()
 
 
 def build_p2_evidence_slots(
@@ -448,6 +471,7 @@ class DebateArena:
         supplementary_facts: str | None = None,
         memory_evidence: str | None = None,
         playbook_text: str | None = None,
+        market_regime: dict[str, Any] | str | None = None,
     ) -> FullDebateRecord:
         """执行两轮标准多空分析流水线，并生成结构化备忘录。"""
         if bundle is not None:
@@ -465,6 +489,7 @@ class DebateArena:
             sentiment=sentiment_report,  # type: ignore[arg-type]
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_context,
+            market_regime=market_regime,
         )
 
         # 第一轮分析：多空并发独立立论
@@ -584,8 +609,10 @@ class DebateArena:
             "5. consensus_risk_factors: 字符串列表，双方公认的核心风险 (最多2条短句)\n"
             "6. key_disagreements: 字符串列表，多空博弈核心焦点 (最多2条短句)\n"
             "7. dominant_side: 字符串，从 'BULL_DOMINANT'、'BEAR_DOMINANT'、'BALANCED' 中三选一\n"
-            "8. invalidation_triggers: 字符串列表，多头核心逻辑证伪条件 (最多2条短句)\n"
-            "9. debate_verdict: 字符串，多空观点总结 (60字以内短评)\n"
+            "8. thesis_status: 字符串，从 'INTACT'、'QUESTIONED'、'BROKEN' 中三选一（底层盈利与中期趋势状态）\n"
+            "9. timing_pressure: 字符串，从 'LOW'、'MODERATE'、'HIGH' 中三选一（估值分位、乖离与短线节奏压力）\n"
+            "10. invalidation_triggers: 字符串列表，多头核心逻辑证伪条件 (最多2条短句)\n"
+            "11. debate_verdict: 字符串，多空观点总结 (60字以内短评)\n"
             "【输出要求】每项列表最多2条，输出完整合法的 JSON。"
         )
         system_prompt, user_prompt = _assemble_debate_prompts(

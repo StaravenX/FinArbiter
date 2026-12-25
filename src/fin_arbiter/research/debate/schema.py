@@ -1,5 +1,7 @@
 """多空分析领域模型定义。"""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -32,6 +34,14 @@ class DebateMemo(BaseModel):
     consensus_risk_factors: list[str] = Field(default_factory=list, description="双方公认的核心风险点")
     key_disagreements: list[str] = Field(default_factory=list, description="多空双方核心博弈焦点")
     dominant_side: str = Field(description="论据更占优的一方: BULL_DOMINANT / BEAR_DOMINANT / BALANCED")
+    thesis_status: Literal["INTACT", "QUESTIONED", "BROKEN"] = Field(
+        default="INTACT",
+        description="底层盈利与中期趋势逻辑状态: INTACT(完好) / QUESTIONED(存在待证伪疑点) / BROKEN(核心逻辑或关键支撑破坏)",
+    )
+    timing_pressure: Literal["LOW", "MODERATE", "HIGH"] = Field(
+        default="MODERATE",
+        description="估值分位、均线乖离或短线资金节奏压力: LOW / MODERATE / HIGH",
+    )
     invalidation_triggers: list[str] = Field(default_factory=list, description="核心逻辑证伪条件")
     debate_verdict: str = Field(description="辩论总结与胜负判定")
     supporting_evidence: list[EvidenceAssessment] = Field(default_factory=list)

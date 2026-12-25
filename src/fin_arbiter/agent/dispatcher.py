@@ -1086,6 +1086,7 @@ class DispatcherAgent:
                     stop_loss_price=dec.stop_loss_price,
                     target_profit_price=dec.target_profit_price,
                     atr_14_pct=tech_fact.atr_14_pct if tech_fact is not None else None,
+                    market_regime_view=plan.market_regime_view,
                     reason=f"PM_BUY({dec.rating.value})",
                 )
                 if tranches:

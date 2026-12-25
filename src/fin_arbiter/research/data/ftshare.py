@@ -130,6 +130,39 @@ def _extract_rows_and_pages(payload: Any) -> tuple[list[dict[str, Any]], int, in
     return [], 0, 1
 
 
+_STATEMENT_DISCLOSURE_WINDOWS: dict[str, tuple[int, str, str]] = {
+    "q1": (0, "05-31", "05-01"),
+    "q2": (0, "09-30", "09-01"),
+    "half": (0, "09-30", "09-01"),
+    "q3": (0, "11-30", "11-01"),
+    "q4": (1, "05-31", "05-01"),
+    "annual": (1, "05-31", "05-01"),
+}
+
+
+def _resolve_statement_effective_publish_date(
+    year: Any,
+    report_type: Any,
+    publish_date: str,
+) -> str:
+    """校正被后续年度同期比较列覆盖的公告日，保留法定披露窗内的原始公告日。"""
+    if not publish_date:
+        return publish_date
+    rt = str(report_type or "").lower()
+    window = _STATEMENT_DISCLOSURE_WINDOWS.get(rt)
+    if window is None:
+        return publish_date
+    try:
+        y = int(year)
+    except (TypeError, ValueError):
+        return publish_date
+    year_offset, grace_md, effective_md = window
+    grace_cutoff = f"{y + year_offset}-{grace_md}"
+    if publish_date > grace_cutoff:
+        return f"{y + year_offset}-{effective_md}"
+    return publish_date
+
+
 class FtShareClient:
     """FtShare REST API 统一客户端，内置 TTL 内存缓存与历史快照磁盘缓存。"""
 
@@ -564,10 +597,13 @@ class FtShareClient:
                 continue
             for r in rows:
                 pub = _normalize_date_str(r.get("publish_date"))
-                if cutoff_iso and pub and pub > cutoff_iso:
+                eff_pub = _resolve_statement_effective_publish_date(
+                    r.get("year"), r.get("report_type"), pub
+                )
+                if cutoff_iso and eff_pub and eff_pub > cutoff_iso:
                     continue
                 dedup_key = (r.get("year"), str(r.get("report_type") or "").lower())
-                items_map[dedup_key] = {**r, "publish_date": pub}
+                items_map[dedup_key] = {**r, "publish_date": eff_pub}
         items = list(items_map.values())
         # 按年份与报告期排序，保证最后一条为截止日内最新合并报表
         order_map = {"q1": 1, "q2": 2, "half": 2, "q3": 3, "q4": 4, "annual": 4}

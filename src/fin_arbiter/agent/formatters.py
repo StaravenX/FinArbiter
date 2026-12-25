@@ -251,7 +251,11 @@ def _format_portfolio_plan(
         if tranches:
             parts: list[str] = []
             for idx, tr in enumerate(tranches, start=1):
-                tag = "首仓开盘保护档" if tr.get("open_only") else "回踩限价档"
+                tag = (
+                    "首仓保护档"
+                    if (tr.get("open_only") or str(tr.get("reason", "")).endswith("_STARTER"))
+                    else "回踩限价档"
+                )
                 parts.append(
                     f"第{idx}档({tag}) 目标 {float(tr.get('target_position_pct') or 0.0):.2f}%"
                     f" / 上限 {_format_value(tr.get('entry_price_high'))}"

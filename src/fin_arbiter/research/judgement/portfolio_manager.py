@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from fin_arbiter.core.config import settings
 from fin_arbiter.core.llm import generate_structured_output, get_chat_model
+from fin_arbiter.research.screener.engine import compute_regime_composite
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,13 @@ PORTFOLIO_MANAGER_SYSTEM_PROMPT = """你是一名买方股票组合管理师（P
 
 【评估目标】
 - 相对沪深 300 基准的风险调整后收益。
-- 基准沪深 300 恒为 100% 满仓；组合仓位标尺：BEARISH 防守状态 0%–35%，NEUTRAL 中性状态 60%–80%，BULLISH 进攻状态 80%–95%。
+- 基准沪深 300 恒为 100% 满仓。
+
+【市场状态标尺与连续仓位区间】
+市场状态依据「宽基指数趋势（中证全指相对 MA20/MA60）、全市场广度（5日/20日上涨占比）、增量资金（两融余额5日增速）」三支柱扩散指数（regime_composite，范围 [-1, +1]）及简报全貌综合界定，三档仓位区间连续无断层：
+- BEARISH（防守状态，0%–40%）：综合扩散分 <= -0.35，趋势、广度与增量资金整体偏弱。
+- NEUTRAL（中性状态，40%–75%）：综合扩散分位于 (-0.35, +0.35)，趋势、广度与资金存在分歧或处于修复与震荡过渡阶段。
+- BULLISH（进攻状态，75%–95%）：综合扩散分 >= +0.35，全市场趋势向上、广度与增量资金形成共振。
 
 【输入事实】
 1. 市场状态简报：全市场广度、宽基指数趋势与均线位置、20日风格收益差与行业分化度。
@@ -114,14 +121,15 @@ def build_two_tranche_buy_orders(
     stop_loss_price: float | None = None,
     target_profit_price: float | None = None,
     atr_14_pct: float | None = None,
-    starter_ratio: float = 0.7,
+    starter_ratio: float | None = None,
+    market_regime_view: str | None = None,
     reason: str = "BUY",
 ) -> list[dict[str, Any]]:
-    """构造两档买入订单：执行日高开保护底仓档 + 当周限价回踩档。"""
+    """构造两档 GTC 买入订单：自适应波动保护首仓档 + 当周限价回踩档。"""
     if target_position_pct <= 0 or not isfinite(signal_price) or signal_price <= 0:
         return []
     atr_val = float(atr_14_pct) if (atr_14_pct is not None and isfinite(atr_14_pct) and atr_14_pct > 0) else 0.0
-    gap_cap_pct = min(4.0, max(2.5, atr_val * 0.7))
+    gap_cap_pct = min(6.0, max(2.5, atr_val * 1.0))
     starter_cap = round(signal_price * (1.0 + gap_cap_pct / 100.0), 2)
     safe_sl = apply_volatility_stop_loss_floor(
         entry_price_high or signal_price,
@@ -138,25 +146,37 @@ def build_two_tranche_buy_orders(
                 "target_position_pct": round(target_position_pct, 2),
                 "entry_price_low": entry_price_low,
                 "entry_price_high": starter_cap,
-                "open_only": True,
+                "open_only": False,
                 "stop_loss_price": safe_sl,
                 "target_profit_price": tp,
                 "reason": f"{reason}_STARTER",
             }
         ]
 
+    if starter_ratio is not None:
+        eff_ratio = float(starter_ratio)
+    elif market_regime_view == "BEARISH" and entry_price_high < signal_price * 0.985:
+        eff_ratio = 0.70
+    else:
+        eff_ratio = 0.85
+
+    starter_order = {
+        "side": "BUY",
+        "stock_code": stock_code,
+        "target_position_pct": round(target_position_pct * eff_ratio, 2),
+        "entry_price_low": entry_price_low,
+        "entry_price_high": round(max(entry_price_high, starter_cap), 2),
+        "open_only": False,
+        "stop_loss_price": safe_sl,
+        "target_profit_price": tp,
+        "reason": f"{reason}_STARTER",
+    }
+    if eff_ratio >= 0.999:
+        starter_order["target_position_pct"] = round(target_position_pct, 2)
+        return [starter_order]
+
     return [
-        {
-            "side": "BUY",
-            "stock_code": stock_code,
-            "target_position_pct": round(target_position_pct * starter_ratio, 2),
-            "entry_price_low": entry_price_low,
-            "entry_price_high": round(max(entry_price_high, starter_cap), 2),
-            "open_only": True,
-            "stop_loss_price": safe_sl,
-            "target_profit_price": tp,
-            "reason": f"{reason}_STARTER",
-        },
+        starter_order,
         {
             "side": "BUY",
             "stock_code": stock_code,
@@ -316,10 +336,16 @@ def enforce_portfolio_constraints(
 
 
 def _format_regime_for_pm(market_regime: dict[str, Any]) -> dict[str, Any]:
-    """存在多周期趋势指标时剔除单日涨跌比字段，并将趋势与广度键前置。"""
+    """存在多周期趋势指标时剔除单日涨跌比字段，并将三支柱扩散指数与趋势键前置。"""
+    enriched = dict(market_regime)
+    if "regime_composite" not in enriched:
+        composite = compute_regime_composite(enriched)
+        if composite is not None:
+            enriched["regime_composite"] = composite
+
     trend_keys = ("index_trends", "adv_20d_ratio", "median_pct_20d", "adv_5d_ratio", "median_pct_5d")
-    if not any(k in market_regime for k in trend_keys):
-        return market_regime
+    if not any(k in enriched for k in trend_keys):
+        return enriched
 
     drop_keys = {
         "decline_count",
@@ -328,12 +354,12 @@ def _format_regime_for_pm(market_regime: dict[str, Any]) -> dict[str, Any]:
         "market_sentiment_stats",
         "top_concepts_1d",
     }
-    ordered_keys = (*trend_keys, "style_spreads")
+    ordered_keys = ("regime_composite", *trend_keys, "style_spreads")
     cleaned: dict[str, Any] = {}
     for key in ordered_keys:
-        if key in market_regime:
-            cleaned[key] = market_regime[key]
-    for key, val in market_regime.items():
+        if key in enriched:
+            cleaned[key] = enriched[key]
+    for key, val in enriched.items():
         if key not in drop_keys and key not in cleaned:
             cleaned[key] = val
     return cleaned

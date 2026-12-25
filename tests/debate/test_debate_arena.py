@@ -251,3 +251,65 @@ def test_debate_prompts_avoid_leading_words() -> None:
     ):
         hits = [w for w in forbidden if w in prompt]
         assert not hits, f"{name} contains leading words: {hits}"
+
+
+def test_debate_dual_dimensions_and_market_regime_injection() -> None:
+    """验证 DebateMemo 支持 thesis_status/timing_pressure 双维字段，并注入去噪多周期市场简报。"""
+    captured_users: list[str] = []
+    mock_model = MagicMock()
+
+    def _route(messages, **_kwargs):
+        captured_users.append(messages[1].content)
+        return AIMessage(content="statement")
+
+    mock_model.invoke.side_effect = _route
+    structured = MagicMock()
+    structured.invoke.return_value = {
+        "raw": AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "DebateMemo",
+                    "args": {
+                        "stock_code": "300308",
+                        "bullish_arguments": ["盈利高增且均线多头"],
+                        "bearish_arguments": ["估值分位与乖离偏高"],
+                        "dominant_side": "BULL_DOMINANT",
+                        "thesis_status": "INTACT",
+                        "timing_pressure": "HIGH",
+                        "debate_verdict": "底层逻辑完好，仅位置偏高。",
+                    },
+                    "id": "call_memo",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+    mock_model.with_structured_output.return_value = structured
+
+    regime = {
+        "total_count": 5200,
+        "decline_ratio": 0.73,
+        "adv_20d_ratio": 0.59,
+        "median_pct_20d": 2.16,
+        "index_trends": {"sh000300": {"name": "沪深300", "pct_20d": 6.21, "above_ma20": True}},
+    }
+    arena = DebateArena(model=mock_model, model_name="mock-model")
+    record = arena.conduct_debate(
+        stock_code="300308",
+        technical_report={"trend": "uptrend"},
+        fundamental_report={"roe": 40.0},
+        sentiment_report={"flow": "mixed"},
+        news_report={"notices": []},
+        market_regime=regime,
+    )
+    assert record.memo.thesis_status == "INTACT"
+    assert record.memo.timing_pressure == "HIGH"
+    assert all("宽基趋势" in u and "当日下跌占比" not in u for u in captured_users)
+    synth_messages = structured.invoke.call_args.args[0]
+    assert "thesis_status" in synth_messages[0].content
+    assert "timing_pressure" in synth_messages[0].content
+    assert "宽基趋势" in synth_messages[1].content
+    assert "当日下跌占比" not in synth_messages[1].content

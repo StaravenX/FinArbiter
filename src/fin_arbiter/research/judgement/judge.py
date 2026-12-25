@@ -36,10 +36,10 @@ JUDGEMENT_JUDGE_SYSTEM = """你是一名资深投资研究与风险评估人员�
    - 同步衡量标的潜在上行空间、等待确认的踏空机会成本以及下行回撤风险；
    - 区分可由限价建仓区间、仓位与止损边界管理的波动/位置分歧，与底层基本面或趋势逻辑破坏。
 2. 动作边界定义：
-   - 空仓状态适用：
-     - BUY / STRONG_BUY：标的基本面或中期趋势具备看多依据、风险可由仓位与止损边界管理。既涵盖现价区间直接建仓，也涵盖方向成立但现价偏离支撑时，以低于现价的限价建仓区间（entry_price_low–entry_price_high）挂单等待回踩介入；
-     - WATCH：标的看多方向或核心逻辑尚待事实确认（如趋势未确立、盈利/现金流关键疑点未验证或主力持续派发未止），尚无法给出可执行的建仓价位；
-     - HIGH_RISK_AVOID：存在重大底层风险或逻辑破坏。
+   - 空仓状态适用（对照多空备忘录的 thesis_status 与 timing_pressure 两个独立维度）：
+     - BUY / STRONG_BUY：thesis_status 为 INTACT（标的基本面或中期趋势具备看多依据、风险可由限价区间、仓位与止损边界管理）。timing_pressure 为 LOW 时可在现价区间直接建仓；timing_pressure 为 MODERATE 或 HIGH 时，仍可给出 BUY 并以低于现价的限价建仓区间（entry_price_low–entry_price_high）与仓位尺度管理位置波动，同时结合市场趋势状态权衡踏空机会成本与回撤风险；
+     - WATCH：thesis_status 为 QUESTIONED（标的看多方向或核心基本面/趋势逻辑存在待证伪疑点，尚无法给出可执行的建仓价位）；
+     - HIGH_RISK_AVOID：thesis_status 为 BROKEN（存在重大底层风险或逻辑破坏）。
    - 持仓状态适用：HOLD（原有看多逻辑与趋势结构延续，维持持仓并更新止损与目标价）、REDUCE（风险上升、逻辑弱化或仓位需主动收缩）、BUY / STRONG_BUY（满足加仓条件）、HIGH_RISK_AVOID（底层逻辑破坏或触发清仓风控）。
 3. 定价与风控契约：
    - 依据输入事实与持仓上下文推进，不编造缺失指标；数据源未披露的常规字段仅作信息边界标注，不作为负面风险扣分项；用简明平实的中文陈述理由；
@@ -78,6 +78,7 @@ class JudgementJudge:
         memory_evidence: str | None = None,
         supplementary_facts: str | None = None,
         playbook_text: str | None = None,
+        market_regime: dict[str, Any] | str | None = None,
     ) -> FinalArbitrationDecision:
         """统筹全部事实研报与多空备忘录，做出投资与风险评估。"""
         if bundle is not None:
@@ -103,6 +104,7 @@ class JudgementJudge:
             sentiment=sentiment_report,  # type: ignore[arg-type]
             news=news_report,  # type: ignore[arg-type]
             holding_context=holding_ctx,
+            market_regime=market_regime,
         )
 
         memo_str = self._format_memo(debate_memo)
@@ -207,6 +209,8 @@ class JudgementJudge:
             triggers_str = f"\n- 证伪触发条件:\n{triggers}" if triggers else ""
             return (
                 f"- 胜负判定主导方: {memo.dominant_side}\n"
+                f"- 底层逻辑状态(thesis_status): {memo.thesis_status}\n"
+                f"- 位置与节奏压力(timing_pressure): {memo.timing_pressure}\n"
                 f"- 多方核心论据:\n{bull_args}\n"
                 f"- 空方主要风险:\n{bear_args}\n"
                 f"- 支持因素证据: {[e.model_dump() for e in memo.supporting_evidence]}\n"

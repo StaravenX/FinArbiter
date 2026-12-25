@@ -58,6 +58,32 @@ def test_ftshare_financial_statements_pit_filter(monkeypatch: pytest.MonkeyPatch
     assert all(p["stock_code"] == "300308.SZ" for p in balance_params)
 
 
+def test_ftshare_financial_statements_comparative_restatement_pit(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_get(url: str, headers: dict, params: dict, timeout: float):
+        if "finance/income" in url:
+            return _mock_resp(
+                {
+                    "code": 200,
+                    "data": {
+                        "items": [
+                            {"year": 2024, "report_type": "annual", "publish_date": "2026-04-28", "t_revenue": "300"},
+                            {"year": 2025, "report_type": "q3", "publish_date": "2026-10-31", "t_revenue": "250"},
+                            {"year": 2025, "report_type": "annual", "publish_date": "2026-04-28", "t_revenue": "360"},
+                        ]
+                    },
+                }
+            )
+        return _mock_resp({"code": 200, "data": {"items": []}})
+
+    monkeypatch.setattr("fin_arbiter.research.data.ftshare.requests.get", _fake_get)
+    client = FtShareClient(api_key="test-key", snapshot_cache_dir=None)
+    stmts = client.fetch_financial_statements("601058", as_of_date="2026-04-09")
+    income = stmts["income"]
+    assert [(r["year"], r["report_type"]) for r in income] == [(2024, "annual"), (2025, "q3")]
+    assert income[0]["publish_date"] == "2025-05-01"
+    assert income[1]["publish_date"] == "2025-11-01"
+
+
 def test_ftshare_market_snapshot_disk_cache_and_join(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

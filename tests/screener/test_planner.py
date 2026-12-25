@@ -351,3 +351,25 @@ def test_format_market_breadth_prompt_includes_sentiment_and_capital():
     assert "北向成交 2593.2亿元" in rendered
     assert "两融余额 19000亿元(5日+120亿元)" in rendered
     assert "当日概念资金前3: CPO概念(+2.35%, 主力+5.88亿)" in rendered
+
+
+def test_format_market_breadth_prompt_includes_regime_composite():
+    rendered = ScreenerPlannerAgent._format_market_breadth_prompt(
+        {
+            "total_count": 5000,
+            "regime_composite": {
+                "score": 0.72,
+                "regime_label": "BULLISH",
+                "trend_score": 1.0,
+                "breadth_score": 0.16,
+                "liquidity_score": 1.0,
+                "trend_anchor": "sh000985",
+            },
+            "index_trends": {
+                "sh000985": {"name": "中证全指", "pct_20d": 1.14, "above_ma20": True, "above_ma60": True},
+            },
+            "adv_5d_ratio": 0.79,
+        }
+    )
+    assert "三支柱状态扩散指数: 综合 +0.72 (BULLISH) | 趋势(sh000985) +1.00 | 广度 +0.16 | 资金 +1.00" in rendered
+    assert "中证全指(sh000985)" in rendered

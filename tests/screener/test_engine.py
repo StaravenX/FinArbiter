@@ -7,6 +7,7 @@ from fin_arbiter.core.config import settings
 from fin_arbiter.research.screener.engine import (
     MarketSnapshotUnavailableError,
     QuantScreenerEngine,
+    compute_regime_composite,
 )
 from fin_arbiter.research.screener.schema import (
     FactorOperator,
@@ -380,3 +381,54 @@ def test_two_stage_industry_diversification_allows_backfill() -> None:
     candidates = engine.execute_filter(strategy, market_df=market_df)
     codes = [c.stock_code for c in candidates]
     assert codes == ["300002", "600001"]
+
+
+def test_compute_regime_composite_anchor_fallback_and_thresholds() -> None:
+    bullish = compute_regime_composite(
+        {
+            "index_trends": {
+                "sh000985": {"above_ma20": True, "above_ma60": True},
+                "sh000300": {"above_ma20": False, "above_ma60": False},
+            },
+            "adv_5d_ratio": 0.79,
+            "adv_20d_ratio": 0.33,
+            "exchange_margin": {"balance_bn": 26489.16, "delta_5d_bn": 534.08},
+        }
+    )
+    assert bullish is not None
+    assert bullish["trend_anchor"] == "sh000985"
+    assert bullish["trend_score"] == 1.0
+    assert bullish["liquidity_score"] == 1.0
+    assert bullish["regime_label"] == "BULLISH"
+    assert bullish["score"] >= 0.35
+
+    neutral_fallback = compute_regime_composite(
+        {
+            "index_trends": {
+                "sh000300": {"above_ma20": True, "above_ma60": True},
+                "sz399006": {"above_ma20": False, "above_ma60": False},
+            },
+            "adv_5d_ratio": 0.50,
+            "adv_20d_ratio": 0.50,
+        }
+    )
+    assert neutral_fallback is not None
+    assert neutral_fallback["trend_anchor"] == "sh000300,sz399006"
+    assert neutral_fallback["trend_score"] == 0.0
+    assert neutral_fallback["breadth_score"] == 0.0
+    assert neutral_fallback["liquidity_score"] is None
+    assert neutral_fallback["regime_label"] == "NEUTRAL"
+
+    bearish = compute_regime_composite(
+        {
+            "index_trends": {"sh000985": {"above_ma20": False, "above_ma60": False}},
+            "adv_5d_ratio": 0.20,
+            "adv_20d_ratio": 0.25,
+            "exchange_margin": {"balance_bn": 25000.0, "delta_5d_bn": -500.0},
+        }
+    )
+    assert bearish is not None
+    assert bearish["regime_label"] == "BEARISH"
+    assert bearish["score"] <= -0.35
+
+    assert compute_regime_composite({"adv_5d_ratio": 0.6}) is None

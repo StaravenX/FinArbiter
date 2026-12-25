@@ -57,6 +57,80 @@ HISTORY_FACTORS = frozenset(
 logger = logging.getLogger(__name__)
 
 
+def compute_regime_composite(market_breadth: dict[str, Any]) -> dict[str, Any] | None:
+    """计算基于全市场趋势、广度与杠杆资金三支柱的扩散指数（范围 [-1, +1]）。"""
+    trend_score: float | None = None
+    trend_anchor: str | None = None
+    index_trends = market_breadth.get("index_trends")
+    if isinstance(index_trends, dict) and index_trends:
+        if isinstance(index_trends.get("sh000985"), dict):
+            selected = [("sh000985", index_trends["sh000985"])]
+        else:
+            selected = [(k, v) for k, v in index_trends.items() if isinstance(v, dict)]
+        trend_vals: list[float] = []
+        used_keys: list[str] = []
+        for sym, info in selected:
+            sym_vals: list[float] = []
+            for key in ("above_ma20", "above_ma60"):
+                val = info.get(key)
+                if isinstance(val, bool):
+                    sym_vals.append(1.0 if val else -1.0)
+            if sym_vals:
+                trend_vals.extend(sym_vals)
+                used_keys.append(str(sym))
+        if trend_vals:
+            trend_score = round(sum(trend_vals) / len(trend_vals), 2)
+            trend_anchor = ",".join(used_keys)
+
+    breadth_vals: list[float] = []
+    for key in ("adv_5d_ratio", "adv_20d_ratio"):
+        raw = market_breadth.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if isfinite(fval):
+            breadth_vals.append(max(-1.0, min(1.0, (fval - 0.50) / 0.25)))
+    breadth_score = round(sum(breadth_vals) / len(breadth_vals), 2) if breadth_vals else None
+
+    liquidity_score: float | None = None
+    margin = market_breadth.get("exchange_margin")
+    if isinstance(margin, dict):
+        raw_bal = margin.get("balance_bn")
+        raw_delta = margin.get("delta_5d_bn")
+        if raw_bal is not None and raw_delta is not None and not isinstance(raw_bal, bool) and not isinstance(raw_delta, bool):
+            try:
+                bal = float(raw_bal)
+                delta = float(raw_delta)
+            except (TypeError, ValueError):
+                bal = 0.0
+                delta = 0.0
+            if isfinite(bal) and isfinite(delta) and bal > 0:
+                delta_5d_pct = (delta / bal) * 100.0
+                liquidity_score = round(max(-1.0, min(1.0, delta_5d_pct / 1.0)), 2)
+
+    pillars = [p for p in (trend_score, breadth_score, liquidity_score) if p is not None]
+    if len(pillars) < 2:
+        return None
+    score = round(sum(pillars) / len(pillars), 2)
+    if score >= 0.35:
+        regime_label = "BULLISH"
+    elif score <= -0.35:
+        regime_label = "BEARISH"
+    else:
+        regime_label = "NEUTRAL"
+    return {
+        "score": score,
+        "regime_label": regime_label,
+        "trend_score": trend_score,
+        "breadth_score": breadth_score,
+        "liquidity_score": liquidity_score,
+        "trend_anchor": trend_anchor,
+    }
+
+
 def _fetch_ftshare_market_snapshot(trade_date: str | None = None) -> pd.DataFrame:
     """从 FtShare 获取指定交易日（默认最近交易日）的全市场行情与估值快照。"""
     if not ftshare_client.is_enabled:
@@ -561,7 +635,11 @@ class QuantScreenerEngine:
 
         if include_index_trend:
             index_trends: dict[str, dict[str, Any]] = {}
-            for sym, label in (("sh000300", "沪深300"), ("sz399006", "创业板指")):
+            for sym, label in (
+                ("sh000985", "中证全指"),
+                ("sh000300", "沪深300"),
+                ("sz399006", "创业板指"),
+            ):
                 trend = self._compute_index_trend_summary(sym, as_of_date=as_of_date)
                 if trend is not None:
                     trend["name"] = label
@@ -648,6 +726,10 @@ class QuantScreenerEngine:
                             result["top_concepts_1d"] = top_concepts
                 except Exception as exc:
                     logger.debug("获取概念板块资金流前3失败: %s", exc)
+
+        composite = compute_regime_composite(result)
+        if composite is not None:
+            result["regime_composite"] = composite
 
         return result
 
