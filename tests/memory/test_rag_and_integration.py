@@ -227,8 +227,10 @@ def test_pgvector_native_sql_compilation_and_write_time_embedding(
 def test_memory_patch_delete_and_http_hybrid_search(
     portfolio_client: TestClient,
     sqlite_session_factory,
+    monkeypatch,
 ):
     """验证 /memories/{id} 人工纠偏、FACT_ONLY 拦截、物理删除及 ?q= 混合检索接口。"""
+    monkeypatch.setattr("fin_arbiter.memory.retrieval._resolve_embedding_config", lambda: None)
     with sqlite_session_factory() as s, s.begin():
         fact_mem, _, _ = _seed_settled_case(s)
         analyzed_mem = _seed_analyzed_memory(
@@ -565,13 +567,13 @@ async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
             holding_context=StockHoldingContext(stock_code="600519", is_holding=False),
         )
 
-    assert captured["debate_playbook"] is not None
     assert captured["debate_playbook"] == captured["judge_playbook"]
-    assert pb.rule_text in str(captured["debate_playbook"])
-
-    assert captured["debate_memory"] is not None
     assert captured["debate_memory"] == captured["judge_memory"]
-    injected_rag = str(captured["debate_memory"])
+    assert captured["judge_playbook"] is not None
+    assert pb.rule_text in str(captured["judge_playbook"])
+
+    assert captured["judge_memory"] is not None
+    injected_rag = str(captured["judge_memory"])
     assert str(visible_mem.summary) in injected_rag
     assert pb.rule_text not in injected_rag
     assert "未来穿越记忆" not in injected_rag
@@ -579,8 +581,67 @@ async def test_fin_arbiter_injects_playbook_and_rag_into_both_debate_and_judge(
     assert res.memory_provenance is not None
     assert res.memory_provenance["status"] == "HIT"
     assert res.memory_provenance["playbook_rule_ids"] == [pb.rule_id]
+    assert res.memory_provenance["playbook_rule_versions"] == {pb.rule_id: pb.version}
     assert res.memory_provenance["hit_memory_ids"] == [str(visible_mem.id)]
     assert str(future_mem.id) not in res.memory_provenance["hit_memory_ids"]
+
+
+def test_cross_stock_rag_contrastive_balance_and_regime_guard(db_session: Session):
+    """验证跨标的 RAG 在非牛市过滤纯牛市上涨样板，并在多槽位下保持正反案例对照均衡。"""
+    from fin_arbiter.records.models import DecisionArchive
+
+    m_up1 = _seed_analyzed_memory(
+        db_session, stock_code="300001", industry="科技", lesson="趋势突破放量加速高乖离延续1", avail_offset_hours=1
+    )
+    m_up2 = _seed_analyzed_memory(
+        db_session, stock_code="300002", industry="科技", lesson="趋势突破放量加速高乖离延续2", avail_offset_hours=2
+    )
+    m_down = _seed_analyzed_memory(
+        db_session, stock_code="300003", industry="科技", lesson="趋势突破高乖离后资金派发大跌止损", avail_offset_hours=3
+    )
+    for m_obj, reg, ret, outcome in (
+        (m_up1, "BULLISH", "25.00", "PROFIT"),
+        (m_up2, "BULLISH", "18.00", "PROFIT"),
+        (m_down, "NEUTRAL", "-14.00", "LOSS"),
+    ):
+        adv = dict(m_obj.advice_result or {})
+        adv["status"] = "SETTLED"
+        adv["outcome"] = outcome
+        adv["stock_return_pct"] = ret
+        adv["simulated_return_pct"] = ret
+        adv["narrative"] = f"test {outcome}"
+        m_obj.advice_result = adv
+        dec = db_session.get(DecisionArchive, m_obj.decision_id)
+        assert dec is not None
+        payload = dict(dec.report_payload or {})
+        payload["market_regime_label"] = reg
+        dec.report_payload = payload
+    db_session.flush()
+
+    as_of = datetime(2026, 4, 26, 0, 0, tzinfo=UTC)
+    # 1) NEUTRAL 环境下过滤掉 BULLISH 上涨样板，仅召回下跌风控案例
+    with memory_context_scope(MemoryContext(as_of=as_of, use_memory=True, max_memories=3)):
+        ev_neutral = fetch_memory_evidence_for_judge(
+            "600999",
+            session=db_session,
+            query_text="趋势突破放量加速高乖离",
+            current_regime="NEUTRAL",
+            embedder=lambda _: [],
+        )
+    assert ev_neutral.provenance.hit_memory_ids == [str(m_down.id)]
+    assert "结果: LOSS -14.00%" in (ev_neutral.rag_text or "")
+
+    # 2) BULLISH 环境下同时召回上涨案例与风险反例（正反对照均衡）
+    with memory_context_scope(MemoryContext(as_of=as_of, use_memory=True, max_memories=2)):
+        ev_bull = fetch_memory_evidence_for_judge(
+            "600999",
+            session=db_session,
+            query_text="趋势突破放量加速高乖离",
+            current_regime="BULLISH",
+            embedder=lambda _: [],
+        )
+    assert str(m_down.id) in ev_bull.provenance.hit_memory_ids
+    assert any(mid in ev_bull.provenance.hit_memory_ids for mid in (str(m_up1.id), str(m_up2.id)))
 
 
 def test_auto_playbook_feedback_circuit_breaker(db_session: Session):
@@ -742,3 +803,290 @@ def test_cross_stock_rag_filtering_and_tagging(
         assert ev_empty.rag_text is None
         assert ev_empty.provenance.hit_memory_ids == []
         assert ev_empty.provenance.status == "EMPTY"
+
+
+def test_watch_observed_neutral_and_version_bound_feedback(db_session: Session):
+    """验证 WATCH_OBSERVED 不刷好评，且带版本号凭据的反馈不跨版本回写。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+
+    now = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    rule_v2 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-999",
+        version=2,
+        rule_text="新版准则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        invalidation_conditions=[],
+        source_memory_ids=[],
+        operation="REVISE",
+        replaces_rule_ids=["PB-999"],
+        helpful_count=0,
+        contradicted_count=0,
+        status="ACTIVE",
+        effective_at=now,
+        approved_by="AUTO",
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(rule_v2)
+    res = ResearchArchive(
+        id=uuid.uuid4(),
+        query="反馈版本隔离测试",
+        stock_codes=["600519"],
+        started_at=now,
+        completed_at=now,
+        request_payload={},
+        response_payload={},
+        model_info={},
+    )
+    dec_v2 = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res.id,
+        ordinal=0,
+        stock_code="600519",
+        rating="WATCH",
+        dates={"trade_date": "2026-04-20"},
+        report_payload={
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-999"],
+                "playbook_rule_versions": {"PB-999": 2},
+            }
+        },
+    )
+    dec_v1_stale = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res.id,
+        ordinal=1,
+        stock_code="600519",
+        rating="BUY",
+        dates={"trade_date": "2026-04-15"},
+        report_payload={
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-999"],
+                "playbook_rule_versions": {"PB-999": 1},
+            }
+        },
+    )
+    db_session.add_all([res, dec_v2, dec_v1_stale])
+    db_session.flush()
+
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_v2,
+        outcome=AdviceOutcome.WATCH_OBSERVED,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert rule_v2.helpful_count == 0
+    assert rule_v2.contradicted_count == 0
+
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_v1_stale,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert rule_v2.contradicted_count == 0
+
+
+def test_rag_preserves_reusable_lessons_on_long_summary(db_session: Session):
+    """验证长篇 ANALYZED 复盘注入时优先保留核心教训而非被 1500 字截断吞掉。"""
+    long_summary = "第一行客观结算结论。\n" + ("冗余过程叙述。" * 600)
+    lesson_text = "放量滞涨叠加高乖离须优先兑现部分仓位"
+    mem = _seed_analyzed_memory(
+        db_session,
+        stock_code="600519",
+        industry="白酒",
+        lesson=lesson_text,
+        avail_offset_hours=0,
+    )
+    mem.summary = long_summary
+    db_session.commit()
+
+    ctx = MemoryContext(
+        as_of=datetime(2026, 4, 25, 10, 0, tzinfo=UTC),
+        use_memory=True,
+        max_chars=800,
+        session_factory=lambda: iter([db_session]),
+    )
+    with memory_context_scope(ctx):
+        ev = fetch_memory_evidence_for_judge(
+            "600519",
+            industry="白酒",
+            query_text="高乖离 放量滞涨",
+            session=db_session,
+        )
+    assert ev.rag_text is not None
+    assert lesson_text in ev.rag_text
+    assert len(ev.rag_text) <= 800
+
+
+def test_playbook_feedback_watch_drop_chinese_citation_and_debate_verdict(db_session: Session):
+    """验证 WATCH_OBSERVED 显著下跌计正反馈、无空格中文引用与辩论裁决引用归因。"""
+    from decimal import Decimal
+
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+
+    now = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    r1 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-101",
+        version=1,
+        rule_text="规则一",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    r2 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-102",
+        version=2,
+        rule_text="规则二",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    res = ResearchArchive(
+        id=uuid.uuid4(),
+        query="引用归因与防守反馈测试",
+        stock_codes=["600519"],
+        started_at=now,
+        completed_at=now,
+        request_payload={},
+        response_payload={},
+        model_info={},
+    )
+    dec_zh = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res.id,
+        ordinal=0,
+        stock_code="600519",
+        rating="WATCH",
+        dates={"trade_date": "2026-04-20"},
+        report_payload={
+            "decision": {"executive_summary": "本次遵循PB-101规则保持观望。"},
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-101", "PB-102"],
+                "playbook_rule_versions": {"PB-101": True},
+            },
+        },
+    )
+    dec_debate = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res.id,
+        ordinal=1,
+        stock_code="600519",
+        rating="BUY",
+        dates={"trade_date": "2026-04-21"},
+        report_payload={
+            "decision": {"executive_summary": "综合评估维持看多。"},
+            "debate_record": {"memo": {"debate_verdict": "综合辩论采纳PB-102准则作为风控依据。"}},
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-101", "PB-102"],
+                "playbook_rule_versions": {"PB-101": 1, "PB-102": 2},
+            },
+        },
+    )
+    db_session.add_all([r1, r2, res, dec_zh, dec_debate])
+    db_session.flush()
+
+    # WATCH_OBSERVED 标的跌幅不足 3% 不计正反馈
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_zh,
+        outcome=AdviceOutcome.WATCH_OBSERVED,
+        stock_return_pct=Decimal("-1.50"),
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert r1.helpful_count == 0
+    assert r2.helpful_count == 0
+
+    # WATCH_OBSERVED 标的跌超 3% 仅归因无空格中文引用的 PB-101（且 bool 版本号被忽略）
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_zh,
+        outcome=AdviceOutcome.WATCH_OBSERVED,
+        stock_return_pct=Decimal("-4.50"),
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert r1.helpful_count == 1
+    assert r2.helpful_count == 0
+
+    # 从 debate_record.memo.debate_verdict 提取 PB-102 引用归因
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_debate,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert r1.contradicted_count == 0
+    assert r2.contradicted_count == 1
+
+
+def test_same_stock_rag_fills_capacity_when_no_cross_candidates(db_session: Session):
+    """验证无跨标的候选时，同标的记忆填满 max_memories 上限。"""
+    m1 = _seed_analyzed_memory(
+        db_session, stock_code="600519", industry="白酒", lesson="白酒放量突破场景一", avail_offset_hours=1
+    )
+    m2 = _seed_analyzed_memory(
+        db_session, stock_code="600519", industry="白酒", lesson="白酒放量突破场景二", avail_offset_hours=2
+    )
+    m3 = _seed_analyzed_memory(
+        db_session, stock_code="600519", industry="白酒", lesson="白酒放量突破场景三", avail_offset_hours=3
+    )
+    db_session.flush()
+
+    as_of = datetime(2026, 4, 26, 0, 0, tzinfo=UTC)
+    with memory_context_scope(MemoryContext(as_of=as_of, use_memory=True, max_memories=3, max_chars=2400)):
+        ev = fetch_memory_evidence_for_judge(
+            "600519",
+            industry="白酒",
+            query_text="白酒放量突破",
+            session=db_session,
+            embedder=lambda _: [],
+        )
+    assert set(ev.provenance.hit_memory_ids) == {str(m1.id), str(m2.id), str(m3.id)}
+
+
+def test_bm25_suppresses_high_df_terms_on_larger_corpus(db_session: Session):
+    """验证语料规模 >= 4 且文档频率 > 0.6 的高频词在 BM25 中 IDF 置零。"""
+    mems = [
+        _seed_analyzed_memory(
+            db_session,
+            stock_code=f"60000{i}",
+            industry="综合",
+            lesson=(
+                "公共模板词条 量子算力稀缺特征" if i == 0 else f"公共模板词条 常规观察记录{i}"
+            ),
+            avail_offset_hours=i + 1,
+        )
+        for i in range(4)
+    ]
+    db_session.flush()
+
+    assert _recall_by_bm25(mems, "公共模板词条") == []
+    hits = _recall_by_bm25(mems, "量子算力稀缺特征")
+    assert len(hits) == 1
+    assert hits[0][0].id == mems[0].id

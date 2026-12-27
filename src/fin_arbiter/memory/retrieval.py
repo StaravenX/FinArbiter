@@ -137,6 +137,7 @@ def _compute_embeddings(
             model=model_name,
             api_key=api_key,  # type: ignore[arg-type]
             base_url=base_url,
+            check_embedding_ctx_length=False,
         )
         vectors = client.embed_documents(texts)
         if len(vectors) == len(texts):
@@ -265,7 +266,10 @@ def _recall_by_bm25(
     for term, orig_idf in list(bm25.idf.items()):
         if orig_idf <= 0.0:
             df = sum(1 for df_map in bm25.doc_freqs if term in df_map)
-            bm25.idf[term] = math.log(1.0 + (bm25.corpus_size - df + 0.5) / (df + 0.5))
+            if bm25.corpus_size < 4 or (df / bm25.corpus_size) <= 0.6:
+                bm25.idf[term] = math.log(1.0 + (bm25.corpus_size - df + 0.5) / (df + 0.5))
+            else:
+                bm25.idf[term] = 0.0
 
     scores = bm25.get_scores(q_tokens)
     scored: list[tuple[float, datetime, Any, AgentMemory]] = []

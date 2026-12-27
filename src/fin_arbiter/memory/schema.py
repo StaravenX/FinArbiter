@@ -357,6 +357,7 @@ class MemoryProvenanceRecord(BaseMemorySchema):
     as_of: datetime | None = None
     hit_memory_ids: list[str] = Field(default_factory=list)
     playbook_rule_ids: list[str] = Field(default_factory=list)
+    playbook_rule_versions: dict[str, int] = Field(default_factory=dict)
     injected_text_snapshot: str | None = None
     status: str = "DISABLED"
     error_reason: str | None = None

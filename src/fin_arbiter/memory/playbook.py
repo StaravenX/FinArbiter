@@ -42,11 +42,12 @@ PLAYBOOK_DISTILL_SYSTEM_PROMPT = (
     "你是一名投资研究系统的全局准则提炼人员。消费方为未来多空辩论与终审裁决。\n"
     "基于现有生效准则与增量高质量个案复盘教训，输出结构化的 Playbook 演进操作计划。\n"
     "【核心契约】\n"
-    "1. 仅提炼跨多样本、事前可执行的投研分析、入场节奏、风控与赔率准则；不写入单只股票代码、具体价位、复盘方法、结算口径或脱敏/缺失说明；不覆盖程序级硬风控护栏（T+1、账本校验、ATR 止损底线）。\n"
+    "1. 仅提炼跨多样本、事前可执行的投研分析、入场节奏、风控与赔率准则；不写入单只股票代码、具体价位、复盘方法、结算口径或脱敏/缺失说明；不覆盖程序级硬风控护栏（T+1、账本校验、ATR 止损底线）；WATCH 评级在执行层固定为空仓观察（0% 仓位），规则不得要求在 WATCH 评级下附加预挂仓、试探仓或突破自动成交条款。\n"
     "2. 按适用市场体制标注 applicable_regime：跨体制通用的风控或估值核验标注 ALL，行情体制强相关的节奏准则标注对应的 BULLISH、NEUTRAL 或 BEARISH。\n"
-    "3. 原子化格式：单条聚焦单一主题，rule_text 控制在 100 字以内（硬上限 160 字），applicable_scope 控制在 40 字以内（硬上限 64 字），invalidation_conditions 最多 2 条。\n"
-    "4. 依据现有准则的 helpful_count / contradicted_count 净反馈优先执行 MERGE（合并相似规则）、REVISE（修正细化旧规则）、RETIRE（淘汰失效或净负规则）；缺乏跨样本共性时返回空动作列表 actions=[]。\n"
-    "5. source_memory_ids 仅引用本次提供的记忆 ID 白名单，target_rule_ids 仅引用现有 ACTIVE 规则编号。"
+    "3. 原子化格式：单条聚焦单一原则，rule_text 控制在 100 字以内（硬上限 160 字），不堆砌多组细碎数值阈值，applicable_scope 控制在 40 字以内（硬上限 64 字），invalidation_conditions 最多 2 条。\n"
+    "4. ADD 新增准则须由至少 2 条不同复盘记忆共同支撑，单次蒸馏新增上限为 2 条；依据现有准则的 helpful_count / contradicted_count 净反馈优先执行 MERGE（合并相似规则）、REVISE（修正细化旧规则）、RETIRE（淘汰失效或净负规则）；缺乏跨样本共性时返回空动作列表 actions=[]。\n"
+    "5. source_memory_ids 仅引用本次提供的记忆 ID 白名单，target_rule_ids 仅引用现有 ACTIVE 规则编号。\n"
+    "6. 核对近期已淘汰准则历史与现有 ACTIVE 准则，输出的新提案须与现存 ACTIVE 准则逻辑自洽，且不得与因负反馈淘汰的历史准则语义重复。"
 )
 
 
@@ -189,6 +190,7 @@ def render_active_playbook_prompt(
     as_of: datetime | None = None,
     max_chars: int | None = None,
     current_regime: str | None = None,
+    rule_versions_out: dict[str, int] | None = None,
 ) -> tuple[str | None, list[str]]:
     """按净有效分稳定排序并严控字符预算渲染生效中的 Playbook 文本块。"""
     char_budget = settings.playbook_prompt_max_chars if max_chars is None else max_chars
@@ -220,6 +222,8 @@ def render_active_playbook_prompt(
             continue
         lines.append(entry)
         used_ids.append(r.rule_id)
+        if rule_versions_out is not None:
+            rule_versions_out[r.rule_id] = int(r.version)
         used_len += sep + len(entry)
 
     if not lines:
@@ -659,6 +663,25 @@ def distill_playbook(
         for r in active_rows
     ] or ["（当前无生效准则）"]
 
+    retired_rows = list(
+        session.execute(
+            select(AgentPlaybookRule)
+            .where(AgentPlaybookRule.status == PlaybookStatus.RETIRED.value)
+            .order_by(AgentPlaybookRule.retired_at.desc(), AgentPlaybookRule.updated_at.desc())
+            .limit(6)
+        )
+        .scalars()
+        .all()
+    )
+    retired_block = ""
+    if retired_rows:
+        retired_lines = [
+            f"- [{r.rule_id} v{r.version} | 体制: {r.applicable_regime} | 正反:{r.helpful_count}/{r.contradicted_count}] "
+            f"{r.rule_text}"
+            for r in retired_rows
+        ]
+        retired_block = "【近期已淘汰准则历史（供查重与逻辑一致性核对）】:\n" + "\n".join(retired_lines) + "\n\n"
+
     dec_ids = list({m.decision_id for m, _ in selected})
     regime_by_decision: dict[uuid.UUID, str] = {}
     if dec_ids:
@@ -674,6 +697,12 @@ def distill_playbook(
 
     valid_mem_ids = [str(m.id) for m, _ in selected]
     valid_mem_set = set(valid_mem_ids)
+    regime_by_mem_id: dict[str, str] = {
+        str(m.id): regime_by_decision[m.decision_id]
+        for m, _ in selected
+        if m.decision_id in regime_by_decision
+        and regime_by_decision[m.decision_id] in {"BULLISH", "NEUTRAL", "BEARISH"}
+    }
     lesson_lines: list[str] = []
     for mem, lessons in selected:
         items_text = "；".join(
@@ -689,6 +718,7 @@ def distill_playbook(
     user_prompt = (
         f"当前 ACTIVE 准则数量: {len(active_rows)} / 上限 {max_active_rules}。\n\n"
         f"【现有 ACTIVE 准则】:\n" + "\n".join(active_lines) + "\n\n"
+        f"{retired_block}"
         f"【待蒸馏增量高质量复盘教训（共 {len(selected)} 条）】:\n" + "\n".join(lesson_lines)
     )
 
@@ -710,8 +740,11 @@ def distill_playbook(
 
     drafts: list[AgentPlaybookRule] = []
     warnings: list[str] = []
+    add_count = 0
+    max_adds_per_batch = 2
+    require_multi_source = request.memory_ids is None and len(valid_mem_ids) >= 2
     for act in plan.actions:
-        srcs = [sid for sid in act.source_memory_ids if sid in valid_mem_set] or valid_mem_ids[:3]
+        raw_srcs = list(dict.fromkeys(sid for sid in act.source_memory_ids if sid in valid_mem_set))
         targets = [tid for tid in act.target_rule_ids if tid in active_by_id]
         text = act.rule_text.strip()
         scope = (act.applicable_scope or "ALL").strip() or "ALL"
@@ -720,6 +753,7 @@ def distill_playbook(
             if not targets:
                 warnings.append("跳过无有效目标规则的 RETIRE 动作")
                 continue
+            srcs = raw_srcs or valid_mem_ids[:2]
             for tid in targets:
                 ver = max_ver_by_id.get(tid, 0) + 1
                 max_ver_by_id[tid] = ver
@@ -747,23 +781,59 @@ def distill_playbook(
             warnings.append(f"跳过空文本的 {act.operation.value} 动作")
             continue
 
+        carried_helpful = 0
+        carried_contradicted = 0
         if act.operation == PlaybookOperation.REVISE:
             if len(targets) != 1:
                 warnings.append("REVISE 动作须精确指定 1 条现有 ACTIVE 目标规则，已跳过")
                 continue
             rid = targets[0]
+            old_rule = active_by_id[rid]
+            if not (old_rule.approved_by == "HUMAN" and request.auto_approve):
+                carried_helpful = old_rule.helpful_count // 2
+                carried_contradicted = old_rule.contradicted_count // 2
             ver = max_ver_by_id.get(rid, 0) + 1
             max_ver_by_id[rid] = ver
             replaces = [rid]
-        else:
-            if act.operation == PlaybookOperation.MERGE and not targets:
+            srcs = raw_srcs or valid_mem_ids[:2]
+        elif act.operation == PlaybookOperation.MERGE:
+            if not targets:
                 warnings.append("MERGE 动作缺少有效目标规则，已跳过")
                 continue
             rid = f"PB-{next_seq:03d}"
             next_seq += 1
             ver = 1
             max_ver_by_id[rid] = ver
-            replaces = targets if act.operation == PlaybookOperation.MERGE else []
+            replaces = targets
+            srcs = raw_srcs or valid_mem_ids[:2]
+        else:
+            if require_multi_source and len(raw_srcs) < 2:
+                warnings.append("跳过缺少跨多样本支撑（<2 条记忆）的 ADD 动作")
+                continue
+            if add_count >= max_adds_per_batch:
+                warnings.append(f"单次蒸馏 ADD 数量超过上限 {max_adds_per_batch}，已跳过多余新增")
+                continue
+            add_count += 1
+            rid = f"PB-{next_seq:03d}"
+            next_seq += 1
+            ver = 1
+            max_ver_by_id[rid] = ver
+            replaces = []
+            srcs = raw_srcs or valid_mem_ids[:2]
+
+        resolved_regime = act.applicable_regime
+        if resolved_regime == "ALL":
+            src_regimes = {regime_by_mem_id[sid] for sid in srcs if sid in regime_by_mem_id}
+            for tid in replaces:
+                old_r = active_by_id.get(tid)
+                if old_r is not None and old_r.applicable_regime in {"BULLISH", "NEUTRAL", "BEARISH"}:
+                    src_regimes.add(old_r.applicable_regime)
+            if len(src_regimes) == 1:
+                only_regime = next(iter(src_regimes))
+                resolved_regime = only_regime  # type: ignore[assignment]
+                warnings.append(
+                    f"规则 {rid} 来源记忆仅覆盖单一市场体制 {only_regime}，applicable_regime 已收敛为 {only_regime}"
+                )
 
         drafts.append(
             AgentPlaybookRule(
@@ -772,11 +842,13 @@ def distill_playbook(
                 version=ver,
                 rule_text=text,
                 applicable_scope=scope,
-                applicable_regime=act.applicable_regime,
+                applicable_regime=resolved_regime,
                 invalidation_conditions=act.invalidation_conditions,
                 source_memory_ids=srcs,
                 operation=act.operation.value,
                 replaces_rule_ids=replaces,
+                helpful_count=carried_helpful,
+                contradicted_count=carried_contradicted,
                 status=PlaybookStatus.DRAFT.value,
                 rationale=act.rationale or None,
                 created_at=as_of,

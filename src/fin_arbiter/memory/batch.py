@@ -42,6 +42,7 @@ from fin_arbiter.memory.service import (
     _load_linked_trades,
     _load_subsequent_exit_decisions,
     _to_response,
+    evaluate_playbook_circuit_breakers,
     generate_memory_reflection,
     settle_memory,
 )
@@ -427,6 +428,7 @@ def settle_due_memories(
                 as_of=as_of,
                 benchmark_return_pct=bench_ret,
             ),
+            defer_circuit_breaker=True,
         )
         if res.status == MemoryStatus.SETTLED:
             settled_count += 1
@@ -434,6 +436,10 @@ def settle_due_memories(
         elif res.status == MemoryStatus.INSUFFICIENT_DATA:
             insufficient_count += 1
         settled_items.append(res)
+
+    if settled_count > 0:
+        evaluate_playbook_circuit_breakers(session, now=as_of)
+        session.flush()
 
     kept_ids = _deduplicate_batch_deep_reflections(session, settled_pairs)
     reflected_ids: list[uuid.UUID] = []

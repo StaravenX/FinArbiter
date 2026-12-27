@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -41,6 +43,7 @@ from fin_arbiter.memory.schema import (
     JudgeMemoryEvidence,
     MemoryCreateRequest,
     MemoryProvenanceRecord,
+    MemorySearchItem,
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryStatus,
@@ -339,6 +342,8 @@ def settle_memory(
     session: Session,
     memory_id: uuid.UUID,
     request: SettlementCreateRequest,
+    *,
+    defer_circuit_breaker: bool = False,
 ) -> AgentMemoryResponse:
     """对观察记忆执行建议侧与实际侧结算，满足条件时落成 FACT_ONLY 经验。"""
     memory = session.execute(
@@ -437,9 +442,11 @@ def settle_memory(
             session=session,
             decision=decision,
             outcome=advice_res.outcome,
+            stock_return_pct=advice_res.stock_return_pct,
             prev_snapshot=prev_snapshot,
             snapshot_payload=snapshot_payload,
             now=now,
+            defer_circuit_breaker=defer_circuit_breaker,
         )
 
     memory.status = overall_status.value
@@ -565,36 +572,86 @@ def generate_memory_reflection(
     return _to_response(memory)
 
 
+_CITED_RULE_RE = re.compile(r"(?<![A-Za-z0-9_])(PB-\d{3,})(?!\d)")
+
+
+def evaluate_playbook_circuit_breakers(
+    session: Session,
+    *,
+    now: datetime,
+    rule_ids: list[str] | None = None,
+) -> list[str]:
+    """对自动生效的 ACTIVE 准则统一执行负反馈熔断判定。"""
+    stmt = select(AgentPlaybookRule).where(
+        AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
+        AgentPlaybookRule.approved_by == "AUTO",
+    )
+    if rule_ids is not None:
+        if not rule_ids:
+            return []
+        stmt = stmt.where(AgentPlaybookRule.rule_id.in_(rule_ids))
+    retired: list[str] = []
+    for rule in session.execute(stmt).scalars().all():
+        if (
+            (rule.helpful_count + rule.contradicted_count) >= 4
+            and rule.contradicted_count > rule.helpful_count
+        ):
+            rule.status = PlaybookStatus.RETIRED.value
+            rule.retired_at = now
+            rule.updated_at = now
+            retired.append(rule.rule_id)
+    return retired
+
+
 def apply_playbook_feedback_for_decision(
     *,
     session: Session,
     decision: DecisionArchive,
     outcome: AdviceOutcome,
+    stock_return_pct: Decimal | float | None = None,
     prev_snapshot: dict[str, Any] | None,
     snapshot_payload: dict[str, Any],
     now: datetime,
+    defer_circuit_breaker: bool = False,
 ) -> None:
-    """观察结算完成后，按决策携带的 Playbook 凭据自动回写正负反馈计数（幂等防重）并对 AUTO 准则执行负反馈熔断。"""
+    """观察结算完成后，按决策携带的 Playbook 凭据回写正负反馈计数（幂等防重）。"""
     if prev_snapshot and prev_snapshot.get("playbook_feedback_applied"):
         snapshot_payload["playbook_feedback_applied"] = True
         return
 
-    prov = (decision.report_payload or {}).get("memory_provenance") or {}
+    payload = decision.report_payload or {}
+    prov = payload.get("memory_provenance") or {}
     rule_ids = [str(rid) for rid in (prov.get("playbook_rule_ids") or []) if rid]
     if not rule_ids:
         return
+    raw_versions = prov.get("playbook_rule_versions") or {}
+    rule_versions = {
+        str(k): int(v)
+        for k, v in raw_versions.items()
+        if k and isinstance(v, int) and not isinstance(v, bool) and v > 0
+    }
 
-    if outcome in (AdviceOutcome.PROFIT, AdviceOutcome.WATCH_OBSERVED):
+    if outcome == AdviceOutcome.PROFIT or (
+        outcome == AdviceOutcome.WATCH_OBSERVED
+        and stock_return_pct is not None
+        and float(stock_return_pct) <= -3.0
+    ):
         helpful = True
     elif outcome in (AdviceOutcome.LOSS, AdviceOutcome.MISSED_OPPORTUNITY):
         helpful = False
     else:
         return
 
+    summary_text = str((payload.get("decision") or {}).get("executive_summary") or "")
+    debate_verdict = str(((payload.get("debate_record") or {}).get("memo") or {}).get("debate_verdict") or "")
+    combined_cite_text = f"{summary_text}\n{debate_verdict}"
+    cited = [rid for rid in dict.fromkeys(_CITED_RULE_RE.findall(combined_cite_text)) if rid in rule_ids]
+    target_rule_ids = cited or rule_ids
+
     active_rules = list(
         session.execute(
             select(AgentPlaybookRule).where(
-                AgentPlaybookRule.rule_id.in_(rule_ids),
+                AgentPlaybookRule.rule_id.in_(target_rule_ids),
                 AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
             )
         )
@@ -602,18 +659,16 @@ def apply_playbook_feedback_for_decision(
         .all()
     )
     for rule in active_rules:
+        expected_ver = rule_versions.get(rule.rule_id)
+        if expected_ver is not None and int(rule.version) != expected_ver:
+            continue
         if helpful:
             rule.helpful_count += 1
         else:
             rule.contradicted_count += 1
-        if (
-            rule.approved_by == "AUTO"
-            and (rule.helpful_count + rule.contradicted_count) >= 4
-            and rule.contradicted_count > rule.helpful_count
-        ):
-            rule.status = PlaybookStatus.RETIRED.value
-            rule.retired_at = now
         rule.updated_at = now
+    if not defer_circuit_breaker:
+        evaluate_playbook_circuit_breakers(session, now=now, rule_ids=target_rule_ids)
     snapshot_payload["playbook_feedback_applied"] = True
 
 
@@ -793,9 +848,14 @@ def fetch_memory_evidence_for_judge(
 
         from fin_arbiter.memory.playbook import render_active_playbook_prompt
 
+        playbook_versions: dict[str, int] = {}
         playbook_text, playbook_rule_ids = render_active_playbook_prompt(
-            s, as_of=as_of, current_regime=current_regime
+            s,
+            as_of=as_of,
+            current_regime=current_regime,
+            rule_versions_out=playbook_versions,
         )
+        fetch_limit = min(20, max(ctx.max_memories * 4, 10))
         resp = search_memories(
             s,
             MemorySearchQuery(
@@ -804,7 +864,7 @@ def fetch_memory_evidence_for_judge(
                 industry=industry,
                 strategy=strategy,
                 as_of=as_of,
-                limit=ctx.max_memories,
+                limit=fetch_limit,
                 offset=0,
             ),
             embedder=embedder,
@@ -813,13 +873,95 @@ def fetch_memory_evidence_for_judge(
         rag_text: str | None = None
         hit_ids: list[str] = []
         if resp.items:
+            raw_candidates = [
+                it
+                for it in resp.items
+                if it.memory.stock_code == stock_code
+                or it.memory.reflection_type == ReflectionType.ANALYZED
+            ]
+            norm_cur_regime = (current_regime or "").strip().upper()
+            regime_by_dec: dict[uuid.UUID, str] = {}
+            dec_ids = list({it.memory.decision_id for it in raw_candidates})
+            if dec_ids:
+                dec_rows = s.execute(
+                    select(DecisionArchive.id, DecisionArchive.report_payload).where(
+                        DecisionArchive.id.in_(dec_ids)
+                    )
+                ).all()
+                for did, payload in dec_rows:
+                    lbl = (payload or {}).get("market_regime_label") if isinstance(payload, dict) else None
+                    if isinstance(lbl, str) and lbl.strip():
+                        regime_by_dec[did] = lbl.strip().upper()
+
+            def _is_risk_case(item: MemorySearchItem) -> bool:
+                adv = item.memory.advice_result
+                if adv is None:
+                    return False
+                if adv.outcome == AdviceOutcome.LOSS:
+                    return True
+                if adv.stock_return_pct is not None:
+                    return float(adv.stock_return_pct) < 0.0
+                return False
+
+            same_stock_items = [it for it in raw_candidates if it.memory.stock_code == stock_code]
+            raw_cross = [it for it in raw_candidates if it.memory.stock_code != stock_code]
+            # 跨标的按 stock_code 去重（每个历史标的仅保留 RRF 最高分 1 条，扩大情景覆盖多样性）
+            seen_cross_codes: set[str] = set()
+            cross_items: list[MemorySearchItem] = []
+            for it in raw_cross:
+                if it.memory.stock_code not in seen_cross_codes:
+                    seen_cross_codes.add(it.memory.stock_code)
+                    cross_items.append(it)
+
+            # 跨标的个案按体制隔离：非牛市不召回纯牛市上涨样板，避免单边体制情绪跨周期误导
+            if norm_cur_regime in {"BEARISH", "NEUTRAL"}:
+                cross_items = [
+                    it
+                    for it in cross_items
+                    if not (
+                        regime_by_dec.get(it.memory.decision_id) == "BULLISH"
+                        and not _is_risk_case(it)
+                    )
+                ]
+
+            # 正反对照均衡召回：有跨标的候选时为跨标的预留槽位，无跨标的候选时允许同标的填满上限
+            same_cap = max(1, ctx.max_memories - 1) if cross_items else ctx.max_memories
+            selected_same = same_stock_items[: min(len(same_stock_items), same_cap)]
+            cross_slots = max(0, ctx.max_memories - len(selected_same))
+            selected_cross: list[MemorySearchItem] = []
+            if cross_slots > 0 and cross_items:
+                if cross_slots == 1:
+                    selected_cross = cross_items[:1]
+                else:
+                    risk_pool = [it for it in cross_items if _is_risk_case(it)]
+                    upside_pool = [it for it in cross_items if not _is_risk_case(it)]
+                    picked_ids: set[uuid.UUID] = set()
+                    if risk_pool and upside_pool:
+                        # 优先各取最高分 1 条，剩余槽位按原 RRF 顺序补齐
+                        for first_it in (risk_pool[0], upside_pool[0]):
+                            if len(selected_cross) < cross_slots and first_it.memory.id not in picked_ids:
+                                selected_cross.append(first_it)
+                                picked_ids.add(first_it.memory.id)
+                    for it in cross_items:
+                        if len(selected_cross) >= cross_slots:
+                            break
+                        if it.memory.id not in picked_ids:
+                            selected_cross.append(it)
+                            picked_ids.add(it.memory.id)
+                    # 按 RRF 原始顺序呈现
+                    order_idx = {it.memory.id: idx for idx, it in enumerate(cross_items)}
+                    selected_cross.sort(key=lambda x: order_idx.get(x.memory.id, 999))
+
+            filtered_items = [*selected_same, *selected_cross][: ctx.max_memories]
+
+            header = "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
+            usable_budget = max(0, ctx.max_chars - len(header))
+            per_item_budget = max(260, usable_budget // max(len(filtered_items), 1))
             blocks: list[str] = []
-            for it in resp.items:
+            used_len = len(header)
+            for it in filtered_items:
                 m = it.memory
                 is_same_stock = m.stock_code == stock_code
-                if not is_same_stock and m.reflection_type != ReflectionType.ANALYZED:
-                    continue
-                hit_ids.append(str(m.id))
                 scope_tag = "【同标的历史】" if is_same_stock else "【跨标的相似情景参考，非当前标的】"
                 label = (
                     f"模型可追溯复盘 ({m.model_name or 'LLM'})"
@@ -827,20 +969,60 @@ def fetch_memory_evidence_for_judge(
                     else "客观事实摘要"
                 )
                 reason_tag = f" | 召回: {'、'.join(it.match_reasons)}" if it.match_reasons else ""
-                lines = [
-                    f"- {scope_tag}[{label} | 标的: {m.stock_code} | 评级: {m.rating}{reason_tag}] {m.summary or ''}"
-                ]
+                outcome_tag = ""
+                if m.advice_result is not None:
+                    out_val = m.advice_result.outcome.value
+                    ret_val = m.advice_result.stock_return_pct
+                    ret_str = f" {float(ret_val):+.2f}%" if ret_val is not None else ""
+                    outcome_tag = f" | 结果: {out_val}{ret_str}"
+                prefix = f"- {scope_tag}[{label} | 标的: {m.stock_code} | 评级: {m.rating}{outcome_tag}{reason_tag}]"
+
+                body_lines: list[str] = []
+                raw_summary = (m.summary or "").strip()
+                if m.reflection_type == ReflectionType.ANALYZED and m.structured_analysis is not None:
+                    lessons = [
+                        le.lesson.strip()
+                        for le in m.structured_analysis.reusable_lessons
+                        if le.lesson_type == "TRADING_RULE"
+                        and le.confidence in ("HIGH", "MEDIUM")
+                        and le.lesson.strip()
+                    ][:2]
+                    if raw_summary:
+                        first_line = raw_summary.splitlines()[0].strip()
+                        summary_clip = first_line if len(first_line) <= 160 else first_line[:157] + "..."
+                        body_lines.append(f"{prefix} {summary_clip}")
+                    else:
+                        body_lines.append(prefix)
+                    dedup_lessons = [ls for ls in lessons if ls and ls not in body_lines[0]]
+                    if dedup_lessons:
+                        body_lines.append("  核心教训: " + "；".join(ls[:140] for ls in dedup_lessons))
+                else:
+                    summary_clip = raw_summary if len(raw_summary) <= 220 else raw_summary[:217] + "..."
+                    body_lines.append(f"{prefix} {summary_clip}".rstrip())
+
                 if m.evidence_limitations:
-                    lines.append(f"  局限提示: {'；'.join(m.evidence_limitations)}")
-                blocks.append("\n".join(lines))
+                    lim_text = "；".join(m.evidence_limitations)
+                    body_lines.append(
+                        f"  局限提示: {lim_text if len(lim_text) <= 90 else lim_text[:87] + '...'}"
+                    )
+
+                block_text = "\n".join(body_lines)
+                if len(block_text) > per_item_budget:
+                    block_text = block_text[: max(40, per_item_budget - 3)] + "..."
+                sep = 2 if blocks else 0
+                if used_len + sep + len(block_text) > ctx.max_chars:
+                    if blocks:
+                        break
+                    remain = ctx.max_chars - used_len
+                    if remain <= 16:
+                        break
+                    block_text = block_text[: remain - 3] + "..."
+                blocks.append(block_text)
+                hit_ids.append(str(m.id))
+                used_len += sep + len(block_text)
 
             if blocks:
-                rag_text = (
-                    "【历史类似裁决结算与反思经验参考（仅作客观证据，不可覆盖硬风控与账户约束）】:\n"
-                    + "\n\n".join(blocks)
-                )
-                if len(rag_text) > ctx.max_chars:
-                    rag_text = rag_text[: ctx.max_chars - 3] + "..."
+                rag_text = header + "\n\n".join(blocks)
 
         if not playbook_text and not hit_ids:
             return JudgeMemoryEvidence(
@@ -856,6 +1038,7 @@ def fetch_memory_evidence_for_judge(
                 as_of=as_of,
                 hit_memory_ids=hit_ids,
                 playbook_rule_ids=playbook_rule_ids,
+                playbook_rule_versions=playbook_versions,
                 injected_text_snapshot=combined_text,
                 status="HIT",
             ),

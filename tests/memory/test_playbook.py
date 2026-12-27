@@ -634,7 +634,13 @@ def test_single_reflect_triggers_auto_distill_on_threshold(
     reflect_llm = MagicMock()
     reflect_llm.with_structured_output.return_value.invoke.return_value = _valid_analysis("PROFIT")
     distill_llm = _mock_distill_model(
-        [_DistillAction(operation=PlaybookOperation.ADD, rule_text="突破前高须伴随量能温和放大")]
+        [
+            _DistillAction(
+                operation=PlaybookOperation.ADD,
+                rule_text="突破前高须伴随量能温和放大",
+                source_memory_ids=[str(m1.id), str(m2.id)],
+            )
+        ]
     )
 
     t_now = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
@@ -783,3 +789,380 @@ def test_playbook_lesson_type_filter_regime_and_validation(
         db_session, updated.id, as_of=t_check + timedelta(minutes=10)
     )
     assert rb.restored_rules[0].applicable_regime == "BULLISH"
+
+
+def test_distill_requires_multi_source_and_caps_adds_and_carries_revise_counts(
+    db_session: Session,
+):
+    """验证自动批量蒸馏对 ADD 校验跨多样本、限制单次新增上限，且 REVISE 衰减继承历史正负反馈。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+
+    m1 = _seed_analyzed_memory(db_session, lesson="教训一", avail_offset_hours=1)
+    m2 = _seed_analyzed_memory(db_session, lesson="教训二", avail_offset_hours=2)
+    m3 = _seed_analyzed_memory(db_session, lesson="教训三", avail_offset_hours=3)
+    t1 = datetime(2026, 4, 25, 2, 0, tzinfo=UTC)
+
+    res = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(auto_approve=True, as_of=t1),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="单样本规则应被跳过",
+                    source_memory_ids=[str(m1.id)],
+                ),
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="有效跨样本规则一",
+                    source_memory_ids=[str(m1.id), str(m2.id)],
+                ),
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="有效跨样本规则二",
+                    source_memory_ids=[str(m2.id), str(m3.id)],
+                ),
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="超单次上限规则三应被跳过",
+                    source_memory_ids=[str(m1.id), str(m3.id)],
+                ),
+            ]
+        ),
+    )
+    assert len(res.activated_rules) == 2
+    assert any("跨多样本" in w for w in res.warnings)
+    assert any("超过上限" in w for w in res.warnings)
+
+    pb1 = res.activated_rules[0]
+    row = db_session.get(AgentPlaybookRule, pb1.id)
+    assert row is not None
+    row.helpful_count = 6
+    row.contradicted_count = 4
+    db_session.flush()
+
+    m4 = _seed_analyzed_memory(db_session, lesson="教训四", avail_offset_hours=4)
+    res_rev = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(memory_ids=[m4.id], auto_approve=True, as_of=t1 + timedelta(hours=1)),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.REVISE,
+                    target_rule_ids=[pb1.rule_id],
+                    rule_text="修订后的规则一",
+                    source_memory_ids=[str(m4.id)],
+                )
+            ]
+        ),
+    )
+    assert len(res_rev.activated_rules) == 1
+    revised = res_rev.activated_rules[0]
+    assert revised.version == 2
+    assert revised.helpful_count == 3
+    assert revised.contradicted_count == 2
+
+
+def test_playbook_citation_attribution_and_retired_history_prompt(db_session):
+    """验证显式引用 PB-xxx 时仅归因被引规则，以及蒸馏提示词注入近期已淘汰准则历史。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+    from fin_arbiter.memory.service import apply_playbook_feedback_for_decision
+    from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+
+    now = datetime(2026, 4, 25, 1, 0, tzinfo=UTC)
+    r1 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-001",
+        version=1,
+        rule_text="规则一",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    r2 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-002",
+        version=1,
+        rule_text="规则二",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    r_ret = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-009",
+        version=1,
+        rule_text="曾被淘汰的历史规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        status=PlaybookStatus.RETIRED.value,
+        approved_by="AUTO",
+        helpful_count=1,
+        contradicted_count=4,
+        effective_at=now - timedelta(days=5),
+        retired_at=now - timedelta(days=1),
+        created_at=now - timedelta(days=5),
+        updated_at=now - timedelta(days=1),
+    )
+    res_arc = ResearchArchive(
+        id=uuid.uuid4(),
+        query="test",
+        stock_codes=["600519"],
+        started_at=now,
+        completed_at=now,
+        request_payload={},
+        response_payload={},
+        model_info={},
+    )
+    dec = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res_arc.id,
+        ordinal=0,
+        stock_code="600519",
+        rating="BUY",
+        dates={"trade_date": "2026-04-20"},
+        report_payload={
+            "decision": {"rating": "BUY", "executive_summary": "本判断明确遵循 PB-001 规则执行。"},
+            "memory_provenance": {"playbook_rule_ids": ["PB-001", "PB-002"]},
+        },
+    )
+    db_session.add_all([r1, r2, r_ret, res_arc, dec])
+    db_session.flush()
+
+    snap: dict = {}
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot={},
+        snapshot_payload=snap,
+        now=now,
+        defer_circuit_breaker=True,
+    )
+    db_session.flush()
+    assert r1.contradicted_count == 1
+    assert r2.contradicted_count == 0
+    assert snap["playbook_feedback_applied"] is True
+
+    # 验证 distill_playbook 将近期 RETIRED 规则注入提示词
+    captured_prompts: list[str] = []
+
+    class _CaptureModel:
+        def with_structured_output(self, *_a, **_k):
+            class _Inv:
+                def invoke(self, messages, **_kw):
+                    captured_prompts.append(str(messages[-1].content))
+                    return _DistillPlan(actions=[])
+
+            return _Inv()
+
+    m1 = _seed_analyzed_memory(db_session, lesson="教训一", avail_offset_hours=1)
+    m2 = _seed_analyzed_memory(db_session, lesson="教训二", avail_offset_hours=2)
+    distill_playbook(
+        db_session,
+        PlaybookDistillRequest(memory_ids=[m1.id, m2.id], auto_approve=True, as_of=now + timedelta(hours=3)),
+        model=_CaptureModel(),
+    )
+    assert captured_prompts
+    assert "PB-009" in captured_prompts[0]
+    assert "曾被淘汰的历史规则" in captured_prompts[0]
+
+
+def test_distill_regime_provenance_binding(db_session):
+    """验证单一市场体制来源记忆蒸馏的规则不得冒充 ALL，跨体制来源允许标注 ALL。"""
+    from fin_arbiter.records.models import DecisionArchive
+
+    now = datetime(2026, 4, 25, 1, 0, tzinfo=UTC)
+    m_bull1 = _seed_analyzed_memory(db_session, lesson="牛市教训1", avail_offset_hours=1)
+    m_bull2 = _seed_analyzed_memory(db_session, lesson="牛市教训2", avail_offset_hours=2)
+    m_bear = _seed_analyzed_memory(db_session, lesson="熊市教训3", avail_offset_hours=3)
+    for m_obj, reg in ((m_bull1, "BULLISH"), (m_bull2, "BULLISH"), (m_bear, "BEARISH")):
+        dec = db_session.get(DecisionArchive, m_obj.decision_id)
+        assert dec is not None
+        payload = dict(dec.report_payload or {})
+        payload["market_regime_label"] = reg
+        dec.report_payload = payload
+    db_session.flush()
+
+    res = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(auto_approve=True, as_of=now + timedelta(hours=4)),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="纯牛市来源却误标ALL的规则",
+                    applicable_regime="ALL",
+                    source_memory_ids=[str(m_bull1.id), str(m_bull2.id)],
+                ),
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="跨牛熊来源的通用风控规则",
+                    applicable_regime="ALL",
+                    source_memory_ids=[str(m_bull1.id), str(m_bear.id)],
+                ),
+            ]
+        ),
+    )
+    by_text = {r.rule_text: r for r in res.activated_rules}
+    assert by_text["纯牛市来源却误标ALL的规则"].applicable_regime == "BULLISH"
+    assert by_text["跨牛熊来源的通用风控规则"].applicable_regime == "ALL"
+    assert any("单一市场体制 BULLISH" in w for w in res.warnings)
+
+
+def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker(db_session: Session):
+    """验证 HUMAN 规则经自动 REVISE 转 AUTO 时反馈计数归零，以及批量延迟熔断在批末统一判定。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+    from fin_arbiter.memory.service import (
+        apply_playbook_feedback_for_decision,
+        evaluate_playbook_circuit_breakers,
+    )
+    from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+
+    now = datetime(2026, 4, 25, 10, 0, tzinfo=UTC)
+    human_rule = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-201",
+        version=1,
+        rule_text="人工原始规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        helpful_count=2,
+        contradicted_count=6,
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="HUMAN",
+        effective_at=now - timedelta(days=3),
+        created_at=now - timedelta(days=3),
+        updated_at=now - timedelta(days=3),
+    )
+    db_session.add(human_rule)
+    db_session.flush()
+
+    m1 = _seed_analyzed_memory(db_session, lesson="教训一", avail_offset_hours=1)
+    res_rev = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(memory_ids=[m1.id], auto_approve=True, as_of=now),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.REVISE,
+                    target_rule_ids=["PB-201"],
+                    rule_text="自动修订后的规则",
+                    source_memory_ids=[str(m1.id)],
+                )
+            ]
+        ),
+    )
+    assert len(res_rev.activated_rules) == 1
+    rev_rule = res_rev.activated_rules[0]
+    assert rev_rule.approved_by == "AUTO"
+    assert rev_rule.helpful_count == 0
+    assert rev_rule.contradicted_count == 0
+    assert evaluate_playbook_circuit_breakers(db_session, now=now) == []
+
+    # 批量延迟熔断：rule_keep 批内先负后正维持 ACTIVE；rule_trip 批内暂不熔断，批末统一 RETIRED
+    rule_keep = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-301",
+        version=1,
+        rule_text="先负后正规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        helpful_count=1,
+        contradicted_count=2,
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    rule_trip = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-302",
+        version=1,
+        rule_text="净负熔断规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        helpful_count=1,
+        contradicted_count=2,
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    res_arc = ResearchArchive(
+        id=uuid.uuid4(),
+        query="批量延迟熔断测试",
+        stock_codes=["600519"],
+        started_at=now,
+        completed_at=now,
+        request_payload={},
+        response_payload={},
+        model_info={},
+    )
+    db_session.add_all([rule_keep, rule_trip, res_arc])
+    db_session.flush()
+
+    def _make_dec(ordinal: int, rids: list[str]) -> DecisionArchive:
+        dec = DecisionArchive(
+            id=uuid.uuid4(),
+            research_id=res_arc.id,
+            ordinal=ordinal,
+            stock_code="600519",
+            rating="BUY",
+            dates={"trade_date": "2026-04-20"},
+            report_payload={"memory_provenance": {"playbook_rule_ids": rids}},
+        )
+        db_session.add(dec)
+        db_session.flush()
+        return dec
+
+    # 批内第一条 LOSS：两条规则均暂不触发熔断
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=_make_dec(0, ["PB-301", "PB-302"]),
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+        defer_circuit_breaker=True,
+    )
+    assert rule_keep.status == PlaybookStatus.ACTIVE.value
+    assert rule_trip.status == PlaybookStatus.ACTIVE.value
+
+    # 批内随后两条 PROFIT 仅命中 PB-301（计为 3/3）
+    for idx in (1, 2):
+        apply_playbook_feedback_for_decision(
+            session=db_session,
+            decision=_make_dec(idx, ["PB-301"]),
+            outcome=AdviceOutcome.PROFIT,
+            prev_snapshot=None,
+            snapshot_payload={},
+            now=now,
+            defer_circuit_breaker=True,
+        )
+
+    retired = evaluate_playbook_circuit_breakers(db_session, now=now)
+    assert retired == ["PB-302"]
+    assert rule_keep.status == PlaybookStatus.ACTIVE.value
+    assert rule_keep.helpful_count == 3
+    assert rule_keep.contradicted_count == 3
+    assert rule_trip.status == PlaybookStatus.RETIRED.value
+    assert rule_trip.retired_at == now
