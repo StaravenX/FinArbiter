@@ -17,7 +17,7 @@ from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import ExecutionControlSignal, get_current_execution_context
 from fin_arbiter.core.observability import build_langchain_config
 
-DEFAULT_LLM_TIMEOUT = 300.0
+DEFAULT_LLM_TIMEOUT = 120.0
 
 
 def _extract_reasoning_field(payload: Any) -> str:

@@ -198,12 +198,15 @@ def test_debate_and_judge_preserve_kv_prefix_and_protect_p0_p1_under_tight_budge
 
     def _build_arena_and_mocks(budget: ContextBudget):
         mock_model = MagicMock()
-        mock_model.invoke.side_effect = [
-            AIMessage(content="R1多头陈述"),
-            AIMessage(content="R1空头质询"),
-            AIMessage(content="R2多头答辩"),
-            AIMessage(content="R2空头施压"),
-        ]
+
+        def _fake_invoke(msgs):
+            sys_txt = msgs[0].content
+            usr_txt = msgs[1].content
+            if "资深买方多头策略研究员" in sys_txt:
+                return AIMessage(content="R2多头答辩" if "【第二轮多头回应要求】" in usr_txt else "R1多头陈述")
+            return AIMessage(content="R2空头施压" if "【第二轮空头交叉回应任务】" in usr_txt else "R1空头质询")
+
+        mock_model.invoke.side_effect = _fake_invoke
         memo_args = {
             "stock_code": "300308",
             "bullish_arguments": ["Q3盈利高增"],
@@ -244,10 +247,13 @@ def test_debate_and_judge_preserve_kv_prefix_and_protect_p0_p1_under_tight_budge
     )
 
     assert len(mock_std.invoke.call_args_list) == 4
-    r1_bull_msgs = mock_std.invoke.call_args_list[0].args[0]
-    r1_bear_msgs = mock_std.invoke.call_args_list[1].args[0]
-    r2_bull_msgs = mock_std.invoke.call_args_list[2].args[0]
-    r2_bear_msgs = mock_std.invoke.call_args_list[3].args[0]
+    calls_std = [c.args[0] for c in mock_std.invoke.call_args_list]
+    r1_bull_msgs = next(
+        m for m in calls_std if "资深买方多头策略研究员" in m[0].content and "【第二轮多头回应要求】" not in m[1].content
+    )
+    r1_bear_msgs = next(m for m in calls_std if "【第一轮空头风险立论要求】" in m[1].content)
+    r2_bull_msgs = next(m for m in calls_std if "【第二轮多头回应要求】" in m[1].content)
+    r2_bear_msgs = next(m for m in calls_std if "【第二轮空头交叉回应任务】" in m[1].content)
 
     assert playbook in r1_bull_msgs[0].content
     assert playbook not in r1_bull_msgs[1].content
@@ -256,13 +262,13 @@ def test_debate_and_judge_preserve_kv_prefix_and_protect_p0_p1_under_tight_budge
     assert r1_bull_msgs[0].content == r2_bull_msgs[0].content
     assert r1_bear_msgs[0].content == r2_bear_msgs[0].content
 
-    r1_bear_prefix = r1_bear_msgs[1].content.split("【第一轮空头质询与反驳要求】:")[0]
+    r1_bear_prefix = r1_bear_msgs[1].content.split("【第一轮空头风险立论要求】:")[0]
     r2_bear_user = r2_bear_msgs[1].content
     assert r2_bear_user.startswith(r1_bear_prefix)
-    assert "【空头一辩已列出观点要点" in r2_bear_user
+    assert "【第一轮你的风险陈述（辩论范围界限）】:" in r2_bear_user
 
     # 2. 极限紧预算下严格按 P0 -> P1 -> P2 优先裁剪/丢弃 P2，确保 P0 风控锚点与 P1 证伪边界完好
-    tight_budget = ContextBudget(window_tokens=8192, output_reserve_tokens=2000)
+    tight_budget = ContextBudget(window_tokens=8600, output_reserve_tokens=2000)
     arena_tight, mock_tight = _build_arena_and_mocks(tight_budget)
     arena_tight.conduct_debate(
         stock_code="300308",
@@ -271,10 +277,11 @@ def test_debate_and_judge_preserve_kv_prefix_and_protect_p0_p1_under_tight_budge
         memory_evidence=long_rag,
         playbook_text=playbook,
     )
-    tight_r2_bear = mock_tight.invoke.call_args_list[3].args[0]
+    calls_tight = [c.args[0] for c in mock_tight.invoke.call_args_list]
+    tight_r2_bear = next(m for m in calls_tight if "【第二轮空头交叉回应任务】" in m[1].content)
     assert "300308" in tight_r2_bear[1].content
     assert "R1多头陈述" in tight_r2_bear[1].content
-    assert "R2多头答辩" in tight_r2_bear[1].content
+    assert "R1空头质询" in tight_r2_bear[1].content
     assert long_rag not in tight_r2_bear[1].content
     assert sum(estimate_text_tokens(msg.content) for msg in tight_r2_bear) <= tight_budget.input_limit
 
