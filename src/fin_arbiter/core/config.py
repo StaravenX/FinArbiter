@@ -55,6 +55,9 @@ class Settings:
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     quick_model: str = os.getenv("QUICK_MODEL_NAME", "")
     deep_model: str = os.getenv("DEEP_MODEL_NAME", "")
+    deep_api_base: str | None = os.getenv("DEEP_API_BASE", "").strip() or None
+    deep_api_key: str = os.getenv("DEEP_API_KEY", "").strip()
+    deep_reasoning_effort: str = os.getenv("DEEP_REASONING_EFFORT", "").strip()
 
     # 持仓账本与数据库配置
     database_url: str | None = os.getenv("DATABASE_URL")

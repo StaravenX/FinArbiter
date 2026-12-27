@@ -87,9 +87,20 @@ def get_chat_model(
 
     ctx = get_current_execution_context()
     effective_timeout = timeout
+    use_deep_creds = bool(settings.deep_model and mdl == settings.deep_model)
+    resolved_api_key = (
+        (settings.deep_api_key or settings.openai_api_key)
+        if use_deep_creds
+        else settings.openai_api_key
+    )
+    resolved_base_url = (
+        (settings.deep_api_base or settings.openai_api_base)
+        if use_deep_creds
+        else settings.openai_api_base
+    )
     kwargs: dict[str, Any] = {
         "model": mdl,
-        "api_key": settings.openai_api_key or "EMPTY_API_KEY",
+        "api_key": resolved_api_key or "EMPTY_API_KEY",
         "temperature": temperature,
     }
     if max_retries is not None:
@@ -102,8 +113,10 @@ def get_chat_model(
             # 在预算受控模式下由调用层显式管理重试，防止底层 SDK 静默绕过计数
             kwargs["max_retries"] = 0
     kwargs["timeout"] = effective_timeout
-    if settings.openai_api_base:
-        kwargs["base_url"] = settings.openai_api_base
+    if resolved_base_url:
+        kwargs["base_url"] = resolved_base_url
+    if use_deep_creds and settings.deep_reasoning_effort:
+        kwargs["reasoning_effort"] = settings.deep_reasoning_effort
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
     return _ReasoningChatOpenAI(**kwargs)

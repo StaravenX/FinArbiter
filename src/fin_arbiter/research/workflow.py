@@ -155,11 +155,11 @@ class FinArbiter:
         )
         self.debate_arena = debate_arena or DebateArena(
             model=self.model,
-            model_name=self.deep_model,
+            model_name=self.quick_model,
         )
         self.judge = judge or JudgementJudge(
             model=self.model,
-            model_name=self.quick_model,
+            model_name=self.deep_model,
         )
         self._arbitration_graph = self._build_arbitration_graph()
 

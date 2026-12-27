@@ -455,7 +455,7 @@ class DebateArena:
         budget: ContextBudget | None = None,
     ) -> None:
         self.model = model or get_chat_model(
-            model_name=model_name or settings.deep_model,
+            model_name=model_name or settings.quick_model,
             temperature=0.2,
         )
         self.budget = budget
