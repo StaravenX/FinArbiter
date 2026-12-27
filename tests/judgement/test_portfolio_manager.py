@@ -342,3 +342,112 @@ def test_portfolio_allocation_plan_validates_required_stock_codes() -> None:
         context={"required_stock_codes": ["STK001", "STK002"]},
     )
     assert {o.stock_code for o in ok.orders} == {"STK001", "STK002"}
+
+    # BUY/HOLD/REDUCE 不允许目标仓位为 0（无 context 时同样生效）
+    for bad_action in ("BUY", "HOLD", "REDUCE"):
+        with pytest.raises(ValidationError, match="target_position_pct"):
+            PortfolioAllocationPlan.model_validate(
+                {
+                    "market_regime_view": "NEUTRAL",
+                    "target_total_position_pct": 20.0,
+                    "orders": [
+                        {"stock_code": "STK001", "action": bad_action, "target_position_pct": 0.0},
+                    ],
+                },
+            )
+
+    # 仅传 locked_regime_view 时校验市场体制锁定
+    with pytest.raises(ValidationError, match="market_regime_view"):
+        PortfolioAllocationPlan.model_validate(
+            {
+                "market_regime_view": "BULLISH",
+                "target_total_position_pct": 60.0,
+                "orders": [
+                    {"stock_code": "STK001", "action": "BUY", "target_position_pct": 20.0},
+                ],
+            },
+            context={"locked_regime_view": "BEARISH"},
+        )
+    locked_ok = PortfolioAllocationPlan.model_validate(
+        {
+            "market_regime_view": "BEARISH",
+            "target_total_position_pct": 20.0,
+            "orders": [
+                {"stock_code": "STK001", "action": "BUY", "target_position_pct": 20.0},
+            ],
+        },
+        context={"locked_regime_view": "BEARISH"},
+    )
+    assert locked_ok.market_regime_view == "BEARISH"
+
+
+def test_portfolio_manager_locked_regime_view_allocation(monkeypatch) -> None:
+    captured: dict = {}
+
+    def _fake_generate(**kwargs):
+        captured.update(kwargs)
+        return PortfolioAllocationPlan(
+            market_regime_view="BEARISH",
+            target_total_position_pct=25.0,
+            allocation_rationale="防守配置",
+            orders=[PortfolioAllocationOrder(stock_code="STK001", action="BUY", target_position_pct=20.0, priority=1)],
+        )
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.judgement.portfolio_manager.generate_structured_output",
+        _fake_generate,
+    )
+    pm = PortfolioManagerAgent(model=MagicMock())
+
+    # 空 verdicts 时直接透传 locked_regime_view，不调用模型
+    empty_plan = pm.allocate(
+        market_regime={"total_count": 5000, "decline_ratio": 0.7},
+        account_summary={"total_equity": 1000000.0},
+        verdicts=[],
+        locked_regime_view="BEARISH",
+    )
+    assert empty_plan.market_regime_view == "BEARISH"
+    assert empty_plan.orders == []
+    assert captured == {}
+
+    plan = pm.allocate(
+        market_regime={"total_count": 5000, "decline_ratio": 0.7},
+        account_summary={"total_equity": 1000000.0},
+        verdicts=[StockVerdictInput(stock_code="STK001", current_price=10.0, rating="BUY", confidence_score=70)],
+        locked_regime_view="BEARISH",
+    )
+    assert plan.market_regime_view == "BEARISH"
+    assert "市场环境定性锁定: BEARISH" in captured["user_prompt"]
+    assert captured["validation_context"] == {
+        "required_stock_codes": ["STK001"],
+        "locked_regime_view": "BEARISH",
+    }
+
+
+def test_portfolio_manager_injects_playbook_and_recent_feedback(monkeypatch) -> None:
+    captured: list[str] = []
+
+    def _fake_generate(**kwargs):
+        captured.append(kwargs["user_prompt"])
+        return PortfolioAllocationPlan(
+            market_regime_view="NEUTRAL",
+            target_total_position_pct=50.0,
+            allocation_rationale="结合滚动反馈收紧仓位",
+            orders=[PortfolioAllocationOrder(stock_code="STK001", action="BUY", target_position_pct=20.0, priority=1)],
+        )
+
+    monkeypatch.setattr(
+        "fin_arbiter.research.judgement.portfolio_manager.generate_structured_output",
+        _fake_generate,
+    )
+    pm = PortfolioManagerAgent(model=MagicMock())
+    pm.allocate(
+        market_regime={"total_count": 5000, "decline_ratio": 0.5},
+        account_summary={"total_equity": 1000000.0},
+        verdicts=[StockVerdictInput(stock_code="STK001", current_price=10.0, rating="BUY", confidence_score=70)],
+        playbook_text="【全局交易准则 Playbook】:\n- [PB-001 v1] 风险控制准则",
+        recent_feedback={"window_decisions": 10, "win_rate_pct": 40.0, "stop_loss_rate_pct": 30.0},
+    )
+    assert "近期滚动结算反馈" in captured[0]
+    assert "stop_loss_rate_pct" in captured[0]
+    assert "PB-001 v1" in captured[0]

@@ -37,6 +37,7 @@ PORTFOLIO_MANAGER_SYSTEM_PROMPT = """你是一名买方股票组合管理师（P
 1. 市场状态简报：全市场广度、宽基指数趋势与均线位置、20日风格收益差与行业分化度。
 2. 当前账户状态：总权益、当前股票总仓位、可用现金占比及现有持仓数量与盈亏分布。
 3. 标的决议列表：全部既有持仓股与本期候选股的个股评级、置信度、现价、波动率（ATR14%）、参考价位区间、核心摘要与风险提示。
+4. 历史反馈与全局准则（可选）：近期已结算活跃决策的滚动胜率、止损率与平均收益统计，以及当前体制下生效的 Playbook 规则，作为总仓位松紧度与跨标的配权依据。
 
 【两步决策流程】
 第一步：确定市场环境判断（market_regime_view）与组合目标总仓位（target_total_position_pct，范围 0–95）。在制定总仓位时同时权衡资金闲置的机会成本与组合回撤风险。
@@ -89,18 +90,31 @@ class PortfolioAllocationPlan(BaseModel):
     orders: list[PortfolioAllocationOrder] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_required_stock_codes(self, info: ValidationInfo) -> PortfolioAllocationPlan:
+    def _validate_plan(self, info: ValidationInfo) -> PortfolioAllocationPlan:
+        zero_active = [
+            o.stock_code
+            for o in self.orders
+            if o.action in {"BUY", "HOLD", "REDUCE"} and float(o.target_position_pct) <= 0.0
+        ]
+        if zero_active:
+            raise ValueError(
+                f"action 为 BUY/HOLD/REDUCE 的标的须给出 >0 的 target_position_pct: {', '.join(zero_active)}"
+            )
         ctx = info.context
         if not isinstance(ctx, dict):
             return self
         required = ctx.get("required_stock_codes")
-        if not required:
-            return self
-        present = {o.stock_code for o in self.orders}
-        missing = [code for code in required if code not in present]
-        if missing:
+        if required:
+            present = {o.stock_code for o in self.orders}
+            missing = [code for code in required if code not in present]
+            if missing:
+                raise ValueError(
+                    f"orders 缺少以下标的的配置指令，请补齐全部标的: {', '.join(missing)}"
+                )
+        locked_regime = ctx.get("locked_regime_view")
+        if locked_regime and self.market_regime_view != locked_regime:
             raise ValueError(
-                f"orders 缺少以下标的的配置指令，请补齐全部标的: {', '.join(missing)}"
+                f"market_regime_view 须保持为 {locked_regime}，当前输出为 {self.market_regime_view}"
             )
         return self
 
@@ -405,11 +419,14 @@ class PortfolioManagerAgent:
         max_total_position_pct: float = 95.0,
         fixed_holdings_count: int = 0,
         fixed_position_pct: float = 0.0,
+        locked_regime_view: Literal["BULLISH", "NEUTRAL", "BEARISH"] | None = None,
+        playbook_text: str | None = None,
+        recent_feedback: dict[str, Any] | None = None,
     ) -> PortfolioAllocationPlan:
         """基于市场状态、账户现状与全部个股决议输出受硬约束保护的组合配置计划。"""
         if not verdicts:
             return PortfolioAllocationPlan(
-                market_regime_view="NEUTRAL",
+                market_regime_view=locked_regime_view or "NEUTRAL",
                 target_total_position_pct=0.0,
                 allocation_rationale="无待配置标的",
                 orders=[],
@@ -421,25 +438,42 @@ class PortfolioManagerAgent:
                 f"- 未参与本次个股评估的既有持仓: {fixed_holdings_count} 只"
                 f"（合计占比 {fixed_position_pct:.2f}%，保持不动；本轮新增/调整仓位须落在剩余总仓位上限内）\n"
             )
+        regime_lock_line = (
+            f"- 市场环境定性锁定: {locked_regime_view}（market_regime_view 须等于 {locked_regime_view}，总仓位落在对应连续区间内）\n"
+            if locked_regime_view
+            else ""
+        )
+        feedback_block = (
+            f"【近期滚动结算反馈】:\n{json.dumps(recent_feedback, ensure_ascii=False, indent=2)}\n\n"
+            if recent_feedback
+            else ""
+        )
+        playbook_block = f"{playbook_text.strip()}\n\n" if (playbook_text and playbook_text.strip()) else ""
         user_prompt = (
             f"【硬性组合参数】\n"
             f"- 最大持仓只数: {max_holdings}\n"
             f"- 单票仓位上限: {max_single_position_pct:.1f}%\n"
             f"- 总仓位上限: {max_total_position_pct:.1f}%\n"
+            f"{regime_lock_line}"
             f"{fixed_line}\n"
             f"【当前市场状态简报】:\n{json.dumps(_format_regime_for_pm(market_regime), ensure_ascii=False, indent=2)}\n\n"
             f"【当前账户状态】:\n{json.dumps(account_summary, ensure_ascii=False, indent=2)}\n\n"
+            f"{feedback_block}"
+            f"{playbook_block}"
             f"【本期全部标的个股决议（共 {len(verdicts)} 只）】:\n"
             f"{json.dumps([v.model_dump() for v in verdicts], ensure_ascii=False, indent=2)}\n\n"
             "请按两步决策流程输出完整的 PortfolioAllocationPlan。"
         )
+        val_ctx: dict[str, Any] = {"required_stock_codes": [v.stock_code for v in verdicts]}
+        if locked_regime_view:
+            val_ctx["locked_regime_view"] = locked_regime_view
         raw_plan = generate_structured_output(
             system_prompt=PORTFOLIO_MANAGER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_model=PortfolioAllocationPlan,
             model=self.model,
             temperature=0.1,
-            validation_context={"required_stock_codes": [v.stock_code for v in verdicts]},
+            validation_context=val_ctx,
         )
         return enforce_portfolio_constraints(
             raw_plan,
