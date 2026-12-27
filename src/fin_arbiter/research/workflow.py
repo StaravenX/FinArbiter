@@ -56,7 +56,7 @@ from fin_arbiter.research.screener.engine import compute_regime_composite
 
 
 def build_memory_query_context(bundle: AnalystReportsBundle) -> tuple[str | None, str | None]:
-    """从分析师底稿提炼用于检索相似历史案例的行业标签与紧凑查询文本。"""
+    """从分析师底稿提炼用于检索相似历史案例的行业标签与四维均衡查询文本。"""
     industry: str | None = None
     for fact in (bundle.fundamental_fact, bundle.technical_fact):
         raw_ind = getattr(fact, "industry", None) if fact is not None else None
@@ -67,19 +67,29 @@ def build_memory_query_context(bundle: AnalystReportsBundle) -> tuple[str | None
 
     snippets: list[str] = []
     if bundle.technical_report is not None:
-        for item in (bundle.technical_report.trend_state, bundle.technical_report.summary):
-            if item and item.strip():
-                snippets.append(item.strip())
+        tech_parts = [
+            p.strip()[:24] if idx == 0 else p.strip()[:90]
+            for idx, p in enumerate((bundle.technical_report.trend_state, bundle.technical_report.summary))
+            if p and p.strip()
+        ]
+        if tech_parts:
+            snippets.append(" ".join(tech_parts))
     if bundle.fundamental_report is not None and bundle.fundamental_report.summary:
-        snippets.append(bundle.fundamental_report.summary.strip())
+        text = bundle.fundamental_report.summary.strip()
+        if text:
+            snippets.append(text[:100])
     if bundle.sentiment_report is not None and bundle.sentiment_report.main_force_intent:
-        snippets.append(bundle.sentiment_report.main_force_intent.strip())
+        text = bundle.sentiment_report.main_force_intent.strip()
+        if text:
+            snippets.append(text[:80])
     if bundle.news_report is not None and bundle.news_report.summary:
-        snippets.append(bundle.news_report.summary.strip())
+        text = bundle.news_report.summary.strip()
+        if text:
+            snippets.append(text[:60])
 
     combined = " ".join(snippets).strip()
-    if len(combined) > 200:
-        combined = combined[:200]
+    if len(combined) > 400:
+        combined = combined[:400]
     return industry, combined or None
 
 
@@ -253,16 +263,20 @@ class FinArbiter:
                     current_regime=regime_label,
                 ),
             )
+            playbook_text = mem_ev.playbook_text
+            rag_text = mem_ev.rag_text
+            mem_prov_dict = mem_ev.provenance.model_dump(mode="json")
+
             sup_facts = state.get("supplementary_facts")
             extra_kwargs: dict[str, Any] = {}
             if sup_facts:
                 extra_kwargs["supplementary_facts"] = sup_facts
-            if mem_ev.rag_text:
-                extra_kwargs["memory_evidence"] = mem_ev.rag_text
-            if mem_ev.playbook_text:
-                extra_kwargs["playbook_text"] = mem_ev.playbook_text
             if state.get("market_regime"):
                 extra_kwargs["market_regime"] = state["market_regime"]
+            if rag_text:
+                extra_kwargs["memory_evidence"] = rag_text
+            if playbook_text:
+                extra_kwargs["playbook_text"] = playbook_text
             with execution_stage_scope("debate"):
                 debate_ctx = copy_context()
                 debate_record: FullDebateRecord = await loop.run_in_executor(
@@ -291,9 +305,9 @@ class FinArbiter:
             )
             return {
                 "debate_record": debate_record,
-                "playbook_text": mem_ev.playbook_text,
-                "rag_evidence_text": mem_ev.rag_text,
-                "memory_provenance": mem_ev.provenance.model_dump(mode="json"),
+                "playbook_text": playbook_text,
+                "rag_evidence_text": rag_text,
+                "memory_provenance": mem_prov_dict,
                 "stage_elapsed": stage_elapsed,
             }
 
@@ -308,11 +322,10 @@ class FinArbiter:
                 data={"stock_code": stock_code},
             )
             loop = asyncio.get_running_loop()
-            if "memory_provenance" in state:
-                playbook_text = state.get("playbook_text")
-                rag_text = state.get("rag_evidence_text")
-                mem_prov_dict = state["memory_provenance"]
-            else:
+            playbook_text = state.get("playbook_text")
+            rag_text = state.get("rag_evidence_text")
+            mem_prov_dict = state.get("memory_provenance")
+            if mem_prov_dict is None:
                 industry, query_text = build_memory_query_context(state["bundle"])
                 regime_label = resolve_regime_label(state.get("market_regime"))
                 mem_ev = await loop.run_in_executor(
