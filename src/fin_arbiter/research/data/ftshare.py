@@ -600,7 +600,7 @@ class FtShareClient:
                 eff_pub = _resolve_statement_effective_publish_date(
                     r.get("year"), r.get("report_type"), pub
                 )
-                if cutoff_iso and eff_pub and eff_pub > cutoff_iso:
+                if cutoff_iso and (not eff_pub or eff_pub > cutoff_iso):
                     continue
                 dedup_key = (r.get("year"), str(r.get("report_type") or "").lower())
                 items_map[dedup_key] = {**r, "publish_date": eff_pub}
@@ -672,7 +672,7 @@ class FtShareClient:
         filtered: list[dict[str, Any]] = []
         for r in rows:
             ann = _normalize_date_str(r.get("ann_date"))
-            if cutoff and ann and ann > cutoff:
+            if cutoff and (not ann or ann > cutoff):
                 continue
             filtered.append({**r, "ann_date": ann})
         self._set_cached(key, filtered)
@@ -964,7 +964,7 @@ class FtShareClient:
         filtered: list[dict[str, Any]] = []
         for r in rows:
             pub = _normalize_date_str(r.get("publish_date"))
-            if cutoff and pub and pub > cutoff:
+            if cutoff and (not pub or pub > cutoff):
                 continue
             filtered.append({**r, "publish_date": pub})
         filtered.sort(
@@ -996,7 +996,7 @@ class FtShareClient:
         filtered: list[dict[str, Any]] = []
         for r in rows:
             pub = _normalize_date_str(r.get("publish_date"))
-            if cutoff and pub and pub > cutoff:
+            if cutoff and (not pub or pub > cutoff):
                 continue
             filtered.append({**r, "publish_date": pub})
         filtered.sort(
@@ -1028,8 +1028,7 @@ class FtShareClient:
         for r in rows:
             pub = _normalize_date_str(r.get("publish_date"))
             rep = _normalize_date_str(r.get("report_date"))
-            pit_date = pub or rep
-            if cutoff and pit_date and pit_date > cutoff:
+            if cutoff and (not pub or pub > cutoff):
                 continue
             filtered.append({**r, "publish_date": pub, "report_date": rep})
         filtered.sort(key=lambda x: (str(x.get("report_date") or ""), str(x.get("publish_date") or "")))
@@ -1054,7 +1053,7 @@ class FtShareClient:
         filtered: list[dict[str, Any]] = []
         for r in rows:
             pub = _normalize_date_str(r.get("publish_date"))
-            if cutoff and pub and pub > cutoff:
+            if cutoff and (not pub or pub > cutoff):
                 continue
             filtered.append({**r, "publish_date": pub})
         filtered.sort(key=lambda x: str(x.get("publish_date") or ""))
