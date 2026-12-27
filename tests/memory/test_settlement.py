@@ -309,22 +309,79 @@ def test_reflection_gate_atr_high_vol_vs_low_vol_and_execution_deviation():
     dec = _sample_decision("BUY")
     no_trade = ActualExecutionResult(status=ActualExecutionStatus.NOT_EXECUTED, has_linked_trades=False, narrative="")
 
-    # 同样亏损 -7%：高波科技 (ATR 6%) 不触发门控；低波红利 (ATR 1.2%) 触发门控
+    # 同样亏损 -3.5%：高波科技 (ATR 6%) 属常态波动不触发；低波红利 (ATR 1.2%) 超 2.5x ATR 触发
     tech_adv = AdviceEvaluationResult(
         status=AdviceSettlementStatus.SETTLED,
         outcome=AdviceOutcome.LOSS,
-        simulated_return_pct=Decimal("-7.00"),
+        simulated_return_pct=Decimal("-3.50"),
         atr_pct_baseline=Decimal("6.00"),
-        volatility_multiple=Decimal("1.17"),
-        narrative="loss",
+        volatility_multiple=Decimal("0.58"),
+        narrative="mild loss",
     )
     need_tech, _ = evaluate_reflection_gate(dec, tech_adv, no_trade)
     assert need_tech is False
 
-    div_adv = tech_adv.model_copy(update={"atr_pct_baseline": Decimal("1.20"), "volatility_multiple": Decimal("5.83")})
+    div_adv = tech_adv.model_copy(update={"atr_pct_baseline": Decimal("1.20"), "volatility_multiple": Decimal("2.92")})
     need_div, div_reasons = evaluate_reflection_gate(dec, div_adv, no_trade)
     assert need_div is True
     assert any("ATR" in r for r in div_reasons)
+
+    # 实际亏损达到 -5% 或盘中最大回撤达到 8% 触发深度复盘
+    deep_loss_adv = tech_adv.model_copy(update={"simulated_return_pct": Decimal("-6.20"), "volatility_multiple": Decimal("1.03")})
+    need_loss, loss_reasons = evaluate_reflection_gate(dec, deep_loss_adv, no_trade)
+    assert need_loss is True
+    assert any("显著亏损" in r for r in loss_reasons)
+
+    deep_dd_adv = tech_adv.model_copy(
+        update={
+            "simulated_return_pct": Decimal("-2.00"),
+            "max_drawdown_pct": Decimal("9.50"),
+            "volatility_multiple": Decimal("0.33"),
+        }
+    )
+    need_dd, dd_reasons = evaluate_reflection_gate(dec, deep_dd_adv, no_trade)
+    assert need_dd is True
+    assert any("最大回撤" in r for r in dd_reasons)
+
+    # 普通按计划止盈（未达极端涨幅）不无条件触发复盘；减仓成功规避 >=5% 下跌对称触发
+    tp_adv = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=AdviceOutcome.PROFIT,
+        simulated_return_pct=Decimal("9.50"),
+        atr_pct_baseline=Decimal("5.00"),
+        volatility_multiple=Decimal("1.90"),
+        settlement_trigger=SettlementTrigger.TARGET_PROFIT_HIT,
+        narrative="tp hit",
+    )
+    assert evaluate_reflection_gate(dec, tp_adv, no_trade)[0] is False
+
+    reduce_dec = _sample_decision("REDUCE")
+    reduce_saved = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=AdviceOutcome.PROFIT,
+        simulated_return_pct=Decimal("-6.00"),
+        stock_return_pct=Decimal("-6.00"),
+        narrative="avoided drop",
+    )
+    assert evaluate_reflection_gate(reduce_dec, reduce_saved, no_trade)[0] is True
+
+    # 标的跌幅超 5% 且模拟组合收益受现金稀释落在死区内时，REDUCE 仍判 PROFIT 并触发反思门控
+    diluted_outcome, _ = classify_advice_outcome(
+        "REDUCE",
+        Decimal("-0.15"),
+        Decimal("0.20"),
+        None,
+        stock_return_pct=Decimal("-6.50"),
+    )
+    assert diluted_outcome == AdviceOutcome.PROFIT
+    reduce_diluted = AdviceEvaluationResult(
+        status=AdviceSettlementStatus.SETTLED,
+        outcome=diluted_outcome,
+        simulated_return_pct=Decimal("-0.15"),
+        stock_return_pct=Decimal("-6.50"),
+        narrative="diluted reduce",
+    )
+    assert evaluate_reflection_gate(reduce_dec, reduce_diluted, no_trade)[0] is True
 
     # STRONG_BUY 反向亏损与高滑点均触发门控
     sb_dec = _sample_decision("STRONG_BUY")
@@ -357,3 +414,16 @@ def test_classify_advice_outcome_public_export():
     outcome, narrative = classify_advice_outcome("BUY", Decimal("5.00"), Decimal("1.00"), None)
     assert outcome == AdviceOutcome.PROFIT
     assert "5.00%" in narrative
+
+    reduce_drop, _ = classify_advice_outcome("REDUCE", Decimal("-8.50"), Decimal("-10.00"), None)
+    assert reduce_drop == AdviceOutcome.PROFIT
+
+    reduce_rally, _ = classify_advice_outcome("REDUCE", Decimal("12.00"), Decimal("-1.00"), None)
+    assert reduce_rally == AdviceOutcome.LOSS
+
+    # 0.5% 窄幅死区判定为 BREAK_EVEN
+    assert classify_advice_outcome("BUY", Decimal("0.20"), Decimal("-0.50"), None)[0] == AdviceOutcome.BREAK_EVEN
+    assert classify_advice_outcome("HOLD", Decimal("-0.49"), Decimal("-1.00"), None)[0] == AdviceOutcome.BREAK_EVEN
+    assert classify_advice_outcome("REDUCE", Decimal("0.20"), Decimal("-0.50"), None)[0] == AdviceOutcome.BREAK_EVEN
+    assert classify_advice_outcome("REDUCE", Decimal("-0.50"), Decimal("-1.00"), None)[0] == AdviceOutcome.PROFIT
+    assert classify_advice_outcome("BUY", Decimal("0.50"), Decimal("-0.50"), None)[0] == AdviceOutcome.PROFIT

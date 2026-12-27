@@ -201,30 +201,46 @@ def classify_advice_outcome(
             AdviceOutcome.WATCH_OBSERVED,
             f"裁决评级为 {rating}，{ret_note}在观察期内保持零仓位防守，记为空仓观望达标（WATCH_OBSERVED）。",
         )
+    deadband = Decimal("0.5")
     if rating in ("BUY", "STRONG_BUY"):
         if unfilled_reason:
             return AdviceOutcome.UNEXECUTED, f"裁决评级为 {rating}，建议挂单未成交: {unfilled_reason}。"
         if sim_return_pct is None:
             return AdviceOutcome.UNEXECUTED, f"裁决评级为 {rating}，缺乏有效模拟收益数据。"
-        if sim_return_pct > 0:
+        if sim_return_pct >= deadband:
             return (
                 AdviceOutcome.PROFIT,
                 f"裁决评级为 {rating}，模拟观察期实现盈利 {sim_return_pct:.2f}%，最大回撤 {max_dd_pct or 0:.2f}%。",
             )
-        if sim_return_pct < 0:
+        if sim_return_pct <= -deadband:
             return (
                 AdviceOutcome.LOSS,
                 f"裁决评级为 {rating}，模拟观察期出现亏损 {sim_return_pct:.2f}%，最大回撤 {max_dd_pct or 0:.2f}%。",
             )
-        return AdviceOutcome.BREAK_EVEN, f"裁决评级为 {rating}，模拟观察期收益持平。"
-    if rating in ("HOLD", "REDUCE"):
+        return AdviceOutcome.BREAK_EVEN, f"裁决评级为 {rating}，模拟观察期收益 {sim_return_pct:+.2f}% 处于窄幅持平区间。"
+    if rating == "HOLD":
         if sim_return_pct is None:
             return AdviceOutcome.UNEXECUTED, f"裁决评级为 {rating}，未产生模拟收益数据。"
-        if sim_return_pct > 0:
+        if sim_return_pct >= deadband:
             return AdviceOutcome.PROFIT, f"裁决评级为 {rating}，观察期基准跟踪收益 {sim_return_pct:.2f}%。"
-        if sim_return_pct < 0:
+        if sim_return_pct <= -deadband:
             return AdviceOutcome.LOSS, f"裁决评级为 {rating}，观察期基准跟踪收益 {sim_return_pct:.2f}%。"
-        return AdviceOutcome.BREAK_EVEN, f"裁决评级为 {rating}，观察期基准跟踪收益持平。"
+        return AdviceOutcome.BREAK_EVEN, f"裁决评级为 {rating}，观察期基准跟踪收益 {sim_return_pct:+.2f}% 处于窄幅持平区间。"
+    if rating == "REDUCE":
+        reduce_ret = stock_return_pct if stock_return_pct is not None else sim_return_pct
+        if reduce_ret is None:
+            return AdviceOutcome.UNEXECUTED, f"裁决评级为 {rating}，未产生模拟收益数据。"
+        if reduce_ret <= -deadband:
+            return (
+                AdviceOutcome.PROFIT,
+                f"裁决评级为 {rating}，观察期标的回落 {reduce_ret:.2f}%，减仓规避回撤有效。",
+            )
+        if reduce_ret >= deadband:
+            return (
+                AdviceOutcome.LOSS,
+                f"裁决评级为 {rating}，观察期标的上行 {reduce_ret:.2f}%，提前减仓产生机会成本。",
+            )
+        return AdviceOutcome.BREAK_EVEN, f"裁决评级为 {rating}，观察期标的涨跌 {reduce_ret:+.2f}% 处于窄幅持平区间。"
     return AdviceOutcome.UNEXECUTED, f"未知评级 {rating}。"
 
 
@@ -518,7 +534,6 @@ def evaluate_reflection_gate(
     reasons: list[str] = []
     if advice_result.settlement_trigger in (
         SettlementTrigger.STOP_LOSS_HIT,
-        SettlementTrigger.TARGET_PROFIT_HIT,
         SettlementTrigger.STRATEGY_EXIT,
     ):
         reasons.append(f"触发终局条件({advice_result.settlement_trigger.value})")
@@ -527,6 +542,22 @@ def evaluate_reflection_gate(
         reasons.append("观望期间标的显著上涨且跑赢大盘，触发踏空复盘")
 
     rating = str(decision.rating).upper()
+    if rating in ("BUY", "STRONG_BUY", "HOLD") and advice_result.outcome == AdviceOutcome.LOSS:
+        sim_ret = advice_result.simulated_return_pct
+        max_dd = advice_result.max_drawdown_pct
+        if sim_ret is not None and sim_ret <= Decimal("-5.0"):
+            reasons.append(f"看多/持有出现显著亏损 ({sim_ret:.2f}%)")
+        elif max_dd is not None and abs(max_dd) >= Decimal("8.0"):
+            reasons.append(f"看多/持有盘中最大回撤显著 ({abs(max_dd):.2f}%)")
+
+    if (
+        rating == "REDUCE"
+        and advice_result.outcome == AdviceOutcome.PROFIT
+        and advice_result.stock_return_pct is not None
+        and advice_result.stock_return_pct <= Decimal("-5.0")
+    ):
+        reasons.append(f"主动减仓成功规避显著回撤 ({advice_result.stock_return_pct:.2f}%)")
+
     core_ret = (
         advice_result.stock_return_pct
         if rating in ("WATCH", "HIGH_RISK_AVOID")
@@ -542,7 +573,7 @@ def evaluate_reflection_gate(
         if abs_ret >= Decimal("15.0"):
             reasons.append(f"区间收益幅度显著 ({core_ret:.2f}%)")
         elif atr_base is not None and atr_base > 0 and vol_mult is not None:
-            if vol_mult >= Decimal("2.5") and abs_ret >= Decimal("6.0"):
+            if vol_mult >= Decimal("2.5") and abs_ret >= Decimal("3.0"):
                 reasons.append(f"超常态波动 {vol_mult:.2f}x ATR ({core_ret:.2f}%)")
         elif abs_ret >= Decimal("10.0"):
             reasons.append(f"区间涨跌幅显著 ({core_ret:.2f}%)")

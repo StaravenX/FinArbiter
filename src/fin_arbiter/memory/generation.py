@@ -53,7 +53,8 @@ REFLECTION_SYSTEM_PROMPT = (
     "5. 结合标的常态 ATR% 与同期沪深 300 涨跌剥离系统性 Beta：若观察期内仅有常规价格涨跌、无新公告/财报/资金异动或明确过程误差可验证，或基本面/事件未被证伪且波动与市场或风格切换一致，归因 MARKET_CHANCE 或 UNVERIFIABLE，reusable_lessons 可输出空列表 []。\n"
     "6. 若结算判定为 MISSED_OPPORTUNITY（踏空），核查原始研报遗漏的关键催化信号或过度放大的短期顾虑。\n"
     "7. 若 MISSING_DIMENSIONS 提示某维度事实缺失，或仅有价格涨跌而缺乏基本面/公告/事件验证，对应论断判为 UNVERIFIABLE 并写入 evidence_limitations。\n"
-    "8. 严格区分 reusable_lessons 与 evidence_limitations：reusable_lessons 中 lesson_type=\"TRADING_RULE\" 仅记录事前可用于未来多空辩论与终审的跨标的交易、节奏、止损或赔率纪律，单条控制在 100 字以内，并写明适用条件与失效条件；复盘方法、结算口径、数据缺失或脱敏限制统一归入 evidence_limitations（若写入 reusable_lessons 则标注 lesson_type=\"PROCESS_OR_DATA_NOTE\"）。"
+    "8. 严格区分 reusable_lessons 与 evidence_limitations：reusable_lessons 中 lesson_type=\"TRADING_RULE\" 仅记录事前可用于未来多空辩论与终审的跨标的交易、节奏、止损或赔率纪律，单条控制在 100 字以内，并写明适用条件与失效条件；复盘方法、结算口径、数据缺失或脱敏限制统一归入 evidence_limitations（若写入 reusable_lessons 则标注 lesson_type=\"PROCESS_OR_DATA_NOTE\"）。\n"
+    "9. 输出保持精炼：judgment_reviews 1–3 条、causal_hypotheses 1–2 条、reusable_lessons 0–2 条、evidence_limitations 0–2 条，单条陈述控制在 100 字以内。"
 )
 
 
