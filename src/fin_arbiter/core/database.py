@@ -1,13 +1,21 @@
 """数据库连接与会话生命周期管理模块。"""
 
+import logging
 from collections.abc import Generator
 from threading import RLock
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from fin_arbiter.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# 老数据卷增量补列清单：(表名, 列名, DDL 定义)
+_INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("agent_playbooks", "applicable_regime", "VARCHAR(16) NOT NULL DEFAULT 'ALL'"),
+)
 
 
 class Base(DeclarativeBase):
@@ -88,6 +96,53 @@ def get_db_session() -> Generator[Session]:
         raise
     finally:
         session.close()
+
+
+def ensure_schema(
+    engine: Engine | None = None,
+    *,
+    database_url: str | None = None,
+) -> bool:
+    """幂等初始化数据库扩展、业务表及增量缺失列；未配置数据库时返回 False。"""
+    target_engine = engine
+    if target_engine is None:
+        if not (database_url or settings.database_url):
+            return False
+        target_engine = get_engine(database_url)
+        if target_engine is None:
+            return False
+
+    # 延迟导入全部 ORM 模型以确保完整注册到 Base.metadata
+    import fin_arbiter.backtest.models
+    import fin_arbiter.memory.models
+    import fin_arbiter.records.models
+    import fin_arbiter.runtime.models
+
+    _ = (
+        fin_arbiter.backtest.models,
+        fin_arbiter.memory.models,
+        fin_arbiter.records.models,
+        fin_arbiter.runtime.models,
+    )
+
+    if target_engine.dialect.name == "postgresql":
+        with target_engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+
+    Base.metadata.create_all(bind=target_engine, checkfirst=True)
+
+    inspector = inspect(target_engine)
+    existing_tables = set(inspector.get_table_names())
+    with target_engine.begin() as conn:
+        for table_name, col_name, col_ddl in _INCREMENTAL_COLUMNS:
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            if col_name not in existing_cols:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"))
+                logger.info("数据库增量补列完成: %s.%s", table_name, col_name)
+
+    return True
 
 
 def dispose_engine() -> None:

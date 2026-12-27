@@ -1,5 +1,6 @@
 """FastAPI 应用程序初始化与工厂模块。"""
 
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -16,14 +17,20 @@ from fin_arbiter.api.routes.memory import router as memory_router
 from fin_arbiter.api.routes.portfolio import router as portfolio_router
 from fin_arbiter.api.routes.screener import router as screener_router
 from fin_arbiter.api.routes.tasks import router as tasks_router
-from fin_arbiter.core.database import dispose_engine
+from fin_arbiter.core.database import dispose_engine, ensure_schema
 from fin_arbiter.core.observability import shutdown_langfuse
 from fin_arbiter.runtime.manager import get_task_manager
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-    """应用程序生命周期管理：启动恢复遗留任务，停机收尾并释放连接池。"""
+    """应用程序生命周期管理：幂等建表、启动恢复遗留任务，停机收尾并释放连接池。"""
+    try:
+        ensure_schema()
+    except Exception as exc:
+        logger.warning("启动自动建表检查跳过（数据库未就绪或不可连接）: %s", exc)
     manager = get_task_manager()
     await manager.startup()
     try:

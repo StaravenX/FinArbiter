@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS agent_playbooks (
     version INTEGER NOT NULL DEFAULT 1,
     rule_text TEXT NOT NULL,
     applicable_scope VARCHAR(128) NOT NULL DEFAULT 'ALL',
+    applicable_regime VARCHAR(16) NOT NULL DEFAULT 'ALL',
     invalidation_conditions JSONB NOT NULL DEFAULT '[]'::jsonb,
     source_memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
     operation VARCHAR(16) NOT NULL DEFAULT 'ADD',
