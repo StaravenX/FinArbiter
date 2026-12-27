@@ -156,11 +156,35 @@ def test_concept_sector_filtering_and_snapshot_metadata(sample_market_df: pd.Dat
     assert stats["snapshot_metadata"]["trade_dates"] == ["2026-12-18"]
 
 
-def test_market_snapshot_unavailable_without_key() -> None:
+def test_market_snapshot_akshare_fallback_and_historical_pit_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ftshare_api_key == ""
     engine = QuantScreenerEngine()
+
+    # 1. 指定历史 trade_date 时无 FtShare Key 仍必须拒绝降级（防未来数据泄露）
     with pytest.raises(MarketSnapshotUnavailableError, match="FTSHARE_API_KEY"):
-        engine.get_market_snapshot()
+        engine.get_market_snapshot(trade_date="2026-07-01")
+
+    # 2. 实时选股无 FtShare Key 时自动降级 AkShare
+    fake_snap = pd.DataFrame(
+        [{"stock_code": "600519", "stock_name": "贵州茅台", "current_price": 1530.0, "pct_change_1d": 0.5}]
+    )
+    fake_snap.attrs["source"] = "AkShare(Sina)"
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.engine.akshare_fallback_client.fetch_market_snapshot",
+        lambda: fake_snap,
+    )
+    df = engine.get_market_snapshot()
+    assert len(df) == 1 and df.iloc[0]["stock_code"] == "600519"
+    assert df.attrs["source"] == "AkShare(Sina)"
+
+    # 3. AkShare 也为空时抛出 MarketSnapshotUnavailableError
+    engine2 = QuantScreenerEngine()
+    monkeypatch.setattr(
+        "fin_arbiter.research.screener.engine.akshare_fallback_client.fetch_market_snapshot",
+        lambda: pd.DataFrame(),
+    )
+    with pytest.raises(MarketSnapshotUnavailableError, match="AkShare"):
+        engine2.get_market_snapshot()
 
 
 def test_market_snapshot_cache_and_historical_trade_date(monkeypatch: pytest.MonkeyPatch) -> None:

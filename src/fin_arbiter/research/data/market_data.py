@@ -7,6 +7,7 @@ from typing import Any
 import pandas as pd
 import requests
 
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import ftshare_client
 
 _TENCENT_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
@@ -137,6 +138,22 @@ def fetch_daily_kline(
         try:
             fetch_days = days if not as_of_date else max(days, 360)
             df = _fetch_tencent_daily_kline(symbol=symbol, days=fetch_days, adjust=adjust)
+            if as_of_date and not df.empty:
+                cutoff = pd.to_datetime(as_of_date).strftime("%Y-%m-%d")
+                if (pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d") <= cutoff).sum() == 0:
+                    df = pd.DataFrame()
+        except Exception as exc:
+            logger.warning("腾讯日K线获取 %s 失败，降级至 AkShare: %s", clean_code, exc)
+            df = pd.DataFrame()
+
+    if df.empty:
+        try:
+            df = akshare_fallback_client.fetch_daily_kline(
+                clean_code,
+                days=days,
+                adjust=adjust,
+                as_of_date=as_of_date,
+            )
         except Exception as exc:
             raise RuntimeError(f"获取股票 {clean_code} 行情数据失败: {exc}") from exc
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -19,6 +20,7 @@ from fin_arbiter.memory.schema import (
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive
 
+logger = logging.getLogger(__name__)
 SHANGHAI = timezone(timedelta(hours=8))
 _MARKET_OPEN_CST = time(9, 30, 0)
 _MARKET_CLOSE_CST = time(15, 0, 0)
@@ -141,9 +143,26 @@ SSE_STATUTORY_HOLIDAYS: set[date] = {
 }
 
 
+_BUILTIN_HOLIDAY_YEARS = range(2024, 2028)
+
+
 def is_exchange_trading_day(d: date) -> bool:
-    """判断指定公历日期是否为上交所交易日。"""
-    return d.weekday() < 5 and d not in SSE_STATUTORY_HOLIDAYS
+    """判断指定公历日期是否为上交所交易日（内置表优先，跨年动态拉取交易所日历兜底）。"""
+    if d.weekday() >= 5:
+        return False
+    if d.year in _BUILTIN_HOLIDAY_YEARS:
+        return d not in SSE_STATUTORY_HOLIDAYS
+    try:
+        from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
+
+        cal = akshare_fallback_client.fetch_sse_trading_calendar()
+        if cal is not None:
+            trading_days, min_day, max_day = cal
+            if min_day <= d <= max_day:
+                return d in trading_days
+    except Exception as exc:
+        logger.debug("动态交易日历加载回退工作日规则: %s", exc)
+    return True
 
 
 def get_next_exchange_trading_day(cur_date: date) -> date:

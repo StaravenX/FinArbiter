@@ -196,8 +196,29 @@ def test_fetch_sentiment_fact_ftshare_pipeline(monkeypatch):
     assert "167.30 亿元" in fact.summary
 
 
-def test_fetch_sentiment_fact_requires_ftshare_key_without_flow():
-    with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
+def test_fetch_sentiment_fact_akshare_fallback_without_ftshare_key(monkeypatch):
+    import fin_arbiter.research.data.sentiment_data as sent_mod
+
+    monkeypatch.setattr(sent_mod.ftshare_client, "_explicit_api_key", "")
+    monkeypatch.setattr(
+        sent_mod.akshare_fallback_client,
+        "fetch_stock_fund_flow",
+        lambda code, days=20, as_of_date=None: _make_mock_flow_data(),
+    )
+    monkeypatch.setattr(sent_mod.akshare_fallback_client, "fetch_hot_rank", lambda code: (6, None))
+    monkeypatch.setattr(sent_mod.akshare_fallback_client, "fetch_lhb_statistics", _make_mock_lhb_df)
+
+    fact = fetch_sentiment_fact(stock_code="300750")
+    assert fact.main_net_inflow_1d == 5000.0
+    assert fact.hot_rank == 6
+    assert "近1个月上榜 2 次" in (fact.lhb_summary or "")
+
+    monkeypatch.setattr(
+        sent_mod.akshare_fallback_client,
+        "fetch_stock_fund_flow",
+        lambda code, days=20, as_of_date=None: [],
+    )
+    with pytest.raises(ValueError, match="未获取到股票"):
         fetch_sentiment_fact(stock_code="300308")
 
 

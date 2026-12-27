@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import SentimentFact
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _to_float, ftshare_client, normalize_code
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
 logger = logging.getLogger(__name__)
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _is_historical_date(as_of_date: str | None) -> bool:
+    if not as_of_date:
+        return False
+    try:
+        return date.fromisoformat(as_of_date[:10]) < datetime.now(_SHANGHAI_TZ).date()
+    except ValueError:
+        return False
 
 
 def fetch_stock_fund_flow(
@@ -19,11 +32,21 @@ def fetch_stock_fund_flow(
     num_days: int = 20,
     as_of_date: str | None = None,
 ) -> list[dict[str, Any]]:
-    """获取个股历史资金流向序列（按日期降序）。"""
+    """获取个股历史资金流向序列（按日期降序，未配置 FtShare 或异常时降级 AkShare）。"""
     clean_code = normalize_stock_code(stock_code)
-    if not ftshare_client.is_enabled:
-        raise RuntimeError("未配置 FTSHARE_API_KEY，无法获取资金流向数据")
-    flows = ftshare_client.fetch_stock_fund_flow(clean_code, days=num_days, as_of_date=as_of_date)
+    flows: list[dict[str, Any]] = []
+    if ftshare_client.is_enabled:
+        try:
+            flows = ftshare_client.fetch_stock_fund_flow(clean_code, days=num_days, as_of_date=as_of_date)
+        except Exception as exc:
+            logger.warning("FtShare 资金流向获取 %s 失败，降级至 AkShare: %s", clean_code, exc)
+    if not flows:
+        try:
+            flows = akshare_fallback_client.fetch_stock_fund_flow(
+                clean_code, days=num_days, as_of_date=as_of_date
+            )
+        except Exception as exc:
+            raise RuntimeError(f"获取股票 {clean_code} 资金流向数据失败: {exc}") from exc
     if not flows:
         raise ValueError(f"未获取到股票 {clean_code} 的资金流向数据")
     return flows
@@ -106,13 +129,14 @@ def fetch_stock_hot_rank(
 ) -> tuple[int | None, int | None]:
     """查询个股全市场人气排名及排名变动。"""
     clean_code = normalize_stock_code(stock_code)
-    if not ftshare_client.is_enabled:
-        return None, None
-    try:
-        return ftshare_client.fetch_hot_rank(clean_code, trade_date=as_of_date)
-    except Exception as exc:
-        logger.debug("获取股票 %s 人气排名异常: %s", clean_code, exc)
-        return None, None
+    if ftshare_client.is_enabled:
+        try:
+            return ftshare_client.fetch_hot_rank(clean_code, trade_date=as_of_date)
+        except Exception as exc:
+            logger.debug("获取股票 %s 人气排名异常，尝试 AkShare 降级: %s", clean_code, exc)
+    if not _is_historical_date(as_of_date):
+        return akshare_fallback_client.fetch_hot_rank(clean_code)
+    return None, None
 
 
 def _compute_margin_summary(
@@ -319,7 +343,10 @@ def fetch_sentiment_fact(
     else:
         market_sentiment = "NEUTRAL"
 
-    # 龙虎榜特征解析
+    # 龙虎榜特征解析（无 FtShare 且非历史日期时回退 AkShare 近 1 月龙虎榜统计）
+    if df_lhb is None and not ftshare_client.is_enabled and not _is_historical_date(as_of_date):
+        df_lhb = akshare_fallback_client.fetch_lhb_statistics()
+
     lhb_summary: str
     if df_lhb is not None and not df_lhb.empty:
         match = df_lhb[df_lhb["代码"] == clean_code]

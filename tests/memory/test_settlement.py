@@ -96,6 +96,26 @@ def test_trading_calendar_skips_weekends_and_statutory_holidays():
     assert d2 == date(2026, 5, 7)
 
 
+def test_trading_calendar_dynamic_fallback_for_out_of_range_years(monkeypatch):
+    from fin_arbiter.memory.settlement import is_exchange_trading_day
+    from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
+
+    # 2028 年元旦补休由动态日历识别为非交易日，次日正常开市
+    fake_days = frozenset({date(2028, 1, 4), date(2028, 1, 5)})
+    monkeypatch.setattr(
+        akshare_fallback_client,
+        "fetch_sse_trading_calendar",
+        lambda: (fake_days, date(2028, 1, 1), date(2028, 12, 31)),
+    )
+    assert is_exchange_trading_day(date(2028, 1, 3)) is False
+    assert is_exchange_trading_day(date(2028, 1, 4)) is True
+
+    # 离线获取失败时安全回退工作日规则
+    monkeypatch.setattr(akshare_fallback_client, "fetch_sse_trading_calendar", lambda: None)
+    assert is_exchange_trading_day(date(2028, 1, 3)) is True
+    assert is_exchange_trading_day(date(2028, 1, 1)) is False
+
+
 def test_advice_settlement_coverage_and_watch_outcome():
     dec = _sample_decision("BUY")
     run = _sample_sim_run(dec.id)

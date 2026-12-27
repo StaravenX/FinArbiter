@@ -334,8 +334,37 @@ def test_fetch_fundamental_fact_enriches_preview_holders_and_industry_pe(monkeyp
     assert fact.governance_and_business is not None and "股东户数150000" in fact.governance_and_business and "控股股东A" in fact.governance_and_business
 
 
-def test_fetch_fundamental_fact_requires_ftshare_key_without_df():
-    with pytest.raises(RuntimeError, match="FTSHARE_API_KEY"):
+def test_fetch_fundamental_fact_akshare_fallback_without_ftshare_key(monkeypatch):
+    import fin_arbiter.research.data.financial_data as fin_mod
+
+    monkeypatch.setattr(fin_mod.ftshare_client, "_explicit_api_key", "")
+    monkeypatch.setattr(
+        fin_mod.akshare_fallback_client,
+        "fetch_fundamental_frames",
+        lambda code, as_of_date=None: {
+            "df_abstract": _make_mock_financial_abstract(),
+            "df_value": _make_mock_valuation(),
+            "df_debt": _make_mock_debt(),
+            "df_benefit": _make_mock_benefit(),
+        },
+    )
+    monkeypatch.setattr(
+        fin_mod.akshare_fallback_client,
+        "fetch_dividends",
+        lambda code, as_of_date=None: [{"ann_date": "2026-06-01", "cash_dividend_ratio": 20.0}],
+    )
+    fact = fetch_fundamental_fact(stock_code="600519", industry="白酒")
+    assert fact.report_period == "2026-06-30"
+    assert fact.pe_ttm_source == "AkShare(东财)"
+    assert fact.dividend_yield is not None and fact.dividend_yield > 0
+
+    # AkShare 也返回空时抛出清晰异常
+    monkeypatch.setattr(
+        fin_mod.akshare_fallback_client,
+        "fetch_fundamental_frames",
+        lambda code, as_of_date=None: {"df_abstract": pd.DataFrame()},
+    )
+    with pytest.raises(RuntimeError, match="AkShare 降级返回为空"):
         fetch_fundamental_fact(stock_code="300308")
 
 

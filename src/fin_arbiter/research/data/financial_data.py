@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import FundamentalFact
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _normalize_date_str, _to_float, ftshare_client
 from fin_arbiter.research.data.hithink import hithink_client
 from fin_arbiter.research.data.market_data import normalize_stock_code
@@ -248,15 +249,22 @@ def _compute_dividend_yield(
     clean_code: str,
     latest_price: float | None,
     as_of_date: str | None,
+    *,
+    divs: list[dict[str, Any]] | None = None,
 ) -> float | None:
     """按近一年内已公告的每股现金分红合计计算静态股息率（%）。"""
     if not latest_price or latest_price <= 0:
         return None
-    try:
-        divs = ftshare_client.fetch_dividends(clean_code, as_of_date=as_of_date)
-    except Exception as exc:
-        logger.debug("获取 %s 分红记录失败: %s", clean_code, exc)
-        return None
+    if divs is None:
+        try:
+            divs = (
+                ftshare_client.fetch_dividends(clean_code, as_of_date=as_of_date)
+                if ftshare_client.is_enabled
+                else akshare_fallback_client.fetch_dividends(clean_code, as_of_date=as_of_date)
+            )
+        except Exception as exc:
+            logger.debug("获取 %s 分红记录失败: %s", clean_code, exc)
+            return None
     if not divs:
         return None
     ref_iso = _normalize_date_str(as_of_date) if as_of_date else datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
@@ -681,25 +689,18 @@ def _fetch_from_ftshare(
     return fact
 
 
-def fetch_fundamental_fact(
-    stock_code: str,
-    df_abstract: pd.DataFrame | None = None,
-    df_value: pd.DataFrame | None = None,
-    df_debt: pd.DataFrame | None = None,
-    df_benefit: pd.DataFrame | None = None,
-    stock_name: str | None = None,
-    industry: str | None = None,
-    as_of_date: str | None = None,
+def _build_fact_from_dataframes(
+    clean_code: str,
+    display_name: str,
+    industry: str | None,
+    df_abstract: pd.DataFrame,
+    df_value: pd.DataFrame | None,
+    df_debt: pd.DataFrame | None,
+    df_benefit: pd.DataFrame | None,
+    *,
+    value_source_label: str = "传入数据",
+    dividend_yield: float | None = None,
 ) -> FundamentalFact:
-    """获取标的基本面财务与估值指标，组装 FundamentalFact 实体。"""
-    clean_code = normalize_stock_code(stock_code)
-    display_name = f"{clean_code} {stock_name}" if stock_name else clean_code
-
-    if df_abstract is None:
-        if not ftshare_client.is_enabled:
-            raise RuntimeError("未配置 FTSHARE_API_KEY，无法获取基本面财务数据")
-        return _fetch_from_ftshare(clean_code, display_name, industry, as_of_date)
-
     raw_abstract = df_abstract.copy()
     if raw_abstract.empty:
         raise ValueError(f"未检索到股票 {clean_code} 的财务摘要数据")
@@ -728,7 +729,7 @@ def fetch_fundamental_fact(
     cfps = _parse_percentage(latest_row.get("每股经营现金流"))
     cash_to_profit_ratio = round(cfps / eps, 2) if (eps is not None and cfps is not None and eps > 0) else None
 
-    val_metrics = _extract_valuation_metrics(df_value, source_label="传入数据", cfps=cfps)
+    val_metrics = _extract_valuation_metrics(df_value, source_label=value_source_label, cfps=cfps)
     tot_assets_bn, interest_bearing_debt_ratio = _extract_debt_metrics(df_debt, report_period)
     rd_expense_ratio = _extract_rd_expense_ratio(df_benefit, report_period, total_revenue_bn)
 
@@ -761,7 +762,7 @@ def fetch_fundamental_fact(
         pb=pb,
         pb_percentile_5y=val_metrics["pb_percentile_5y"],
         ps_ttm=ps_ttm,
-        dividend_yield=None,
+        dividend_yield=dividend_yield,
         roe=roe,
         roe_ttm=roe_ttm,
         asset_turnover=asset_turnover,
@@ -784,3 +785,68 @@ def fetch_fundamental_fact(
     )
     fact.summary = _build_fundamental_summary(fact)
     return fact
+
+
+def _fetch_from_akshare(
+    clean_code: str,
+    display_name: str,
+    industry: str | None,
+    as_of_date: str | None,
+) -> FundamentalFact:
+    """基于 AkShare 同花顺三表摘要、东财 5 年估值与新浪分红构建 FundamentalFact。"""
+    frames = akshare_fallback_client.fetch_fundamental_frames(clean_code, as_of_date=as_of_date)
+    df_abs = frames.get("df_abstract")
+    if df_abs is None or df_abs.empty:
+        raise RuntimeError(f"无法获取股票 {clean_code} 的基本面财务数据（AkShare 降级返回为空）")
+
+    df_val = frames.get("df_value")
+    latest_price = None
+    if df_val is not None and not df_val.empty:
+        latest_price = _to_float(df_val.iloc[-1].get("当日收盘价"))
+    divs = akshare_fallback_client.fetch_dividends(clean_code, as_of_date=as_of_date)
+    div_yield = _compute_dividend_yield(clean_code, latest_price, as_of_date, divs=divs)
+
+    return _build_fact_from_dataframes(
+        clean_code=clean_code,
+        display_name=display_name,
+        industry=industry,
+        df_abstract=df_abs,
+        df_value=df_val,
+        df_debt=frames.get("df_debt"),
+        df_benefit=frames.get("df_benefit"),
+        value_source_label="AkShare(东财)",
+        dividend_yield=div_yield,
+    )
+
+
+def fetch_fundamental_fact(
+    stock_code: str,
+    df_abstract: pd.DataFrame | None = None,
+    df_value: pd.DataFrame | None = None,
+    df_debt: pd.DataFrame | None = None,
+    df_benefit: pd.DataFrame | None = None,
+    stock_name: str | None = None,
+    industry: str | None = None,
+    as_of_date: str | None = None,
+) -> FundamentalFact:
+    """获取标的基本面财务与估值指标，组装 FundamentalFact 实体。"""
+    clean_code = normalize_stock_code(stock_code)
+    display_name = f"{clean_code} {stock_name}" if stock_name else clean_code
+
+    if df_abstract is None:
+        if ftshare_client.is_enabled:
+            try:
+                return _fetch_from_ftshare(clean_code, display_name, industry, as_of_date)
+            except Exception as exc:
+                logger.warning("FtShare 基本面获取 %s 失败，降级至 AkShare: %s", clean_code, exc)
+        return _fetch_from_akshare(clean_code, display_name, industry, as_of_date)
+
+    return _build_fact_from_dataframes(
+        clean_code=clean_code,
+        display_name=display_name,
+        industry=industry,
+        df_abstract=df_abstract,
+        df_value=df_value,
+        df_debt=df_debt,
+        df_benefit=df_benefit,
+    )

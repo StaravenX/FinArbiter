@@ -15,6 +15,7 @@ import akshare as ak
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import NewsFact
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _normalize_date_str, ftshare_client
 from fin_arbiter.research.data.hithink import hithink_client
 from fin_arbiter.research.data.market_data import normalize_stock_code
@@ -49,11 +50,20 @@ def _is_historical_as_of(as_of_date: str | None) -> bool:
 
 
 def fetch_global_market_snapshot(as_of_date: str | None = None) -> list[str]:
-    """获取核心外盘基准指数涨跌幅快照。"""
-    if not ftshare_client.is_enabled:
-        return []
+    """获取核心外盘基准指数涨跌幅快照（未配置 FtShare 或异常时降级 AkShare 新浪外盘）。"""
     cache_key = f"global_market_snapshot:{as_of_date or 'latest'}"
-    return _cached_list(cache_key, lambda: ftshare_client.fetch_global_indices(as_of_date=as_of_date))
+
+    def _load() -> list[str]:
+        if ftshare_client.is_enabled:
+            try:
+                res = ftshare_client.fetch_global_indices(as_of_date=as_of_date)
+                if res:
+                    return res
+            except Exception as exc:
+                logger.warning("FtShare 外盘指数获取失败，降级至 AkShare: %s", exc)
+        return akshare_fallback_client.fetch_global_indices(as_of_date=as_of_date)
+
+    return _cached_list(cache_key, _load)
 
 
 def _format_flash_row(row: Any, *, source_tag: str) -> str | None:
@@ -121,11 +131,16 @@ def fetch_global_macro_flashes(max_items: int = 20) -> list[str]:
 
 
 def fetch_stock_news(stock_code: str, max_items: int = 5) -> list[dict[str, Any]]:
-    """获取标的权威财经新闻列表。"""
+    """获取标的权威财经新闻列表（未配置同花顺或异常时降级 AkShare 东财个股新闻）。"""
     clean_code = normalize_stock_code(stock_code)
-    if not hithink_client.is_enabled:
-        return []
-    return hithink_client.fetch_stock_news(clean_code, limit=max_items)
+    if hithink_client.is_enabled:
+        try:
+            items = hithink_client.fetch_stock_news(clean_code, limit=max_items)
+            if items:
+                return items
+        except Exception as exc:
+            logger.warning("同花顺个股新闻获取 %s 失败，降级至 AkShare: %s", clean_code, exc)
+    return akshare_fallback_client.fetch_stock_news(clean_code, limit=max_items)
 
 
 def fetch_stock_notices(
@@ -134,32 +149,39 @@ def fetch_stock_notices(
     max_pages: int = 2,
     as_of_date: str | None = None,
 ) -> list[dict[str, Any]]:
-    """获取标的官方公告列表，优先同花顺，缺失或不足时由 FtShare 免费公告接口补齐。"""
+    """获取标的官方公告列表，按同花顺 -> FtShare -> AkShare 巨潮顺序补齐。"""
     _ = max_pages
     clean_code = normalize_stock_code(stock_code)
     items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _merge(candidates: list[dict[str, Any]]) -> None:
+        for x in candidates:
+            key = (str(x.get("date") or ""), str(x.get("title") or "").strip())
+            if key not in seen:
+                seen.add(key)
+                items.append(x)
+            if len(items) >= max_items:
+                break
+
     if hithink_client.is_enabled:
         try:
-            items = list(hithink_client.fetch_stock_notices(clean_code, limit=max_items, as_of_date=as_of_date))
+            _merge(list(hithink_client.fetch_stock_notices(clean_code, limit=max_items, as_of_date=as_of_date)))
         except Exception as exc:
-            logger.debug("同花顺公告获取 %s 失败，尝试 FtShare 公告: %s", clean_code, exc)
+            logger.debug("同花顺公告获取 %s 失败，尝试备源公告: %s", clean_code, exc)
     if len(items) < max_items and ftshare_client.is_enabled:
         try:
-            ft_items = ftshare_client.fetch_stock_announcements(
-                clean_code,
-                as_of_date=as_of_date,
-                limit=max_items,
+            _merge(
+                ftshare_client.fetch_stock_announcements(
+                    clean_code,
+                    as_of_date=as_of_date,
+                    limit=max_items,
+                )
             )
-            seen = {(str(x.get("date") or ""), str(x.get("title") or "").strip()) for x in items}
-            for x in ft_items:
-                key = (str(x.get("date") or ""), str(x.get("title") or "").strip())
-                if key not in seen:
-                    seen.add(key)
-                    items.append(x)
-                if len(items) >= max_items:
-                    break
         except Exception as exc:
             logger.debug("FtShare 公告补齐 %s 失败: %s", clean_code, exc)
+    if not items:
+        _merge(akshare_fallback_client.fetch_stock_notices(clean_code, limit=max_items, as_of_date=as_of_date))
     return items[:max_items]
 
 
@@ -197,9 +219,13 @@ def fetch_news_fact(
         for item in anomalies:
             headline_summaries.append(f"[异动归因 {item['date']} · {item['tag']}] {item['content']}")
         if not is_historical:
-            for n in hithink_client.fetch_stock_news(clean_code, limit=5):
+            for n in fetch_stock_news(clean_code, max_items=5):
                 head = f"[{n['source']} {n['date'][:10]}] {n['title']}"
                 headline_summaries.append(f"{head}（{n['summary']}）" if n.get("summary") else head)
+    elif not is_historical:
+        for n in fetch_stock_news(clean_code, max_items=5):
+            head = f"[{n['source']} {n['date'][:10]}] {n['title']}"
+            headline_summaries.append(f"{head}（{n['summary']}）" if n.get("summary") else head)
 
     # 2. 公告数据清洗
     official_announcements: list[str] = []
@@ -214,7 +240,7 @@ def fetch_news_fact(
                 official_announcements.append(
                     f"[{item.get('category', '公告')} {item.get('date', '')}] {item.get('title', '')}"
                 )
-    elif hithink_client.is_enabled:
+    else:
         raw_notices = fetch_stock_notices(
             clean_code,
             max_items=5,

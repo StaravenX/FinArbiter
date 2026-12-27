@@ -225,3 +225,37 @@ def test_fetch_stock_notices_backfills_from_ftshare_announcements(monkeypatch):
     notices = news_mod.fetch_stock_notices("300308", max_items=5, as_of_date="2026-04-09")
     assert len(notices) == 2
     assert [n["title"] for n in notices] == ["董事会决议", "回购进展公告"]
+
+
+def test_fetch_news_fact_zero_key_akshare_fallback(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import fin_arbiter.research.data.news_data as news_mod
+
+    news_mod._global_cache.clear()
+    monkeypatch.setattr(news_mod.hithink_client, "_explicit_api_key", "")
+    monkeypatch.setattr(news_mod.ftshare_client, "_explicit_api_key", "")
+    monkeypatch.setattr(
+        news_mod.akshare_fallback_client,
+        "fetch_stock_news",
+        lambda code, limit=5: [{"date": "2026-12-27", "source": "东财", "title": "无Key新闻", "summary": "摘要"}],
+    )
+    monkeypatch.setattr(
+        news_mod.akshare_fallback_client,
+        "fetch_stock_notices",
+        lambda code, limit=5, as_of_date=None: [{"date": "2026-12-20", "category": "公告", "title": "巨潮公告"}],
+    )
+    monkeypatch.setattr(
+        news_mod.akshare_fallback_client,
+        "fetch_global_indices",
+        lambda as_of_date=None: ["纳斯达克: 25000.00 (+1.00%) (2026-12-26)"],
+    )
+    monkeypatch.setattr(news_mod, "fetch_global_macro_flashes", lambda: ["[财联社 09:00] 宏观快讯"])
+
+    today_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    fact = fetch_news_fact("600519", as_of_date=today_str)
+    assert len(fact.headline_summaries) == 1 and "无Key新闻" in fact.headline_summaries[0]
+    assert fact.official_announcements == ["[公告 2026-12-20] 巨潮公告"]
+    assert fact.global_market_snapshot == ["纳斯达克: 25000.00 (+1.00%) (2026-12-26)"]
+    assert fact.global_macro_flashes == ["[财联社 09:00] 宏观快讯"]

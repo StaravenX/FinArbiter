@@ -1,4 +1,8 @@
 """行情获取与指标量化工具库。"""
+from fin_arbiter.research.data.akshare_fallback import (
+    AkShareFallbackClient,
+    akshare_fallback_client,
+)
 from fin_arbiter.research.data.chart import generate_candlestick_chart
 from fin_arbiter.research.data.financial_data import fetch_fundamental_fact
 from fin_arbiter.research.data.ftshare import FtShareClient, ftshare_client
@@ -30,12 +34,14 @@ from fin_arbiter.research.data.web_search import (
 )
 
 __all__ = [
+    "AkShareFallbackClient",
     "ExtractedWebFact",
     "FtShareClient",
     "HithinkClient",
     "RawSearchHit",
     "WebSearchResult",
     "WebSearchUnavailableError",
+    "akshare_fallback_client",
     "calculate_technical_indicators",
     "fetch_daily_kline",
     "fetch_fundamental_fact",

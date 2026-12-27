@@ -14,7 +14,9 @@ from threading import Lock
 from typing import Any
 
 import pandas as pd
+import requests
 
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import ftshare_client
 from fin_arbiter.research.data.indicators import _calculate_atr_14_pct, _calculate_rsi_14
 from fin_arbiter.research.data.market_data import (
@@ -22,7 +24,7 @@ from fin_arbiter.research.data.market_data import (
     fetch_index_daily_kline,
     normalize_stock_code,
 )
-from fin_arbiter.research.screener.industry import match_industry_mask
+from fin_arbiter.research.screener.industry import IndustryLookupError, match_industry_mask
 from fin_arbiter.research.screener.schema import (
     FactorOperator,
     ScreenerFactorCriteria,
@@ -132,10 +134,28 @@ def compute_regime_composite(market_breadth: dict[str, Any]) -> dict[str, Any] |
 
 
 def _fetch_ftshare_market_snapshot(trade_date: str | None = None) -> pd.DataFrame:
-    """从 FtShare 获取指定交易日（默认最近交易日）的全市场行情与估值快照。"""
-    if not ftshare_client.is_enabled:
-        raise MarketSnapshotUnavailableError("未配置 FTSHARE_API_KEY，无法获取全市场行情快照")
-    return ftshare_client.fetch_market_snapshot(trade_date=trade_date)
+    """获取全市场行情快照：历史日期强制 FtShare，实时查询支持自动降级 AkShare。"""
+    if trade_date:
+        if not ftshare_client.is_enabled:
+            raise MarketSnapshotUnavailableError(
+                "未配置 FTSHARE_API_KEY，无法获取历史交易日的全市场 PIT 行情快照"
+            )
+        return ftshare_client.fetch_market_snapshot(trade_date=trade_date)
+
+    if ftshare_client.is_enabled:
+        try:
+            df = ftshare_client.fetch_market_snapshot()
+            if df is not None and not df.empty:
+                return df
+        except Exception as exc:
+            logger.warning("FtShare 全市场快照失败，降级至 AkShare: %s", exc)
+
+    df = akshare_fallback_client.fetch_market_snapshot()
+    if df is None or df.empty:
+        raise MarketSnapshotUnavailableError(
+            "未配置 FTSHARE_API_KEY 且 AkShare 全市场行情快照不可用"
+        )
+    return df
 
 
 class MarketSnapshotUnavailableError(RuntimeError):
@@ -726,12 +746,114 @@ class QuantScreenerEngine:
                             result["top_concepts_1d"] = top_concepts
                 except Exception as exc:
                     logger.debug("获取概念板块资金流前3失败: %s", exc)
+            elif not as_of_date:
+                extras = akshare_fallback_client.fetch_market_breadth_extras()
+                for key in ("market_sentiment_stats", "top_concepts_1d", "exchange_margin"):
+                    if key not in result and key in extras:
+                        result[key] = extras[key]
+
+        stage1_candidates = (
+            "pct_change_1d",
+            "amount",
+            "turnover_rate",
+            "pe_ttm",
+            "pb",
+            "current_price",
+            "market_cap_bn",
+            "float_market_cap_bn",
+            "amplitude_1d",
+            "implied_roe",
+            "momentum_20d",
+            "momentum_5d",
+            "momentum_20d_ex_5d",
+        )
+        available_factors = [
+            col for col in stage1_candidates if col in valid_df.columns and valid_df[col].notna().any()
+        ]
+        if available_factors and ("pe_ttm" not in available_factors or "market_cap_bn" not in available_factors):
+            result["available_snapshot_factors"] = available_factors
 
         composite = compute_regime_composite(result)
         if composite is not None:
             result["regime_composite"] = composite
 
         return result
+
+    @staticmethod
+    def _resolve_stock_code_fast(keyword: str, limit: int) -> list[dict[str, Any]]:
+        """未配置 FtShare 且无全市场缓存时，走新浪联想 + 腾讯单股行情秒级解析 A 股代码。"""
+        try:
+            resp = requests.get(
+                "https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15",
+                params={"key": keyword},
+                headers={"Referer": "https://finance.sina.com.cn"},
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+        except Exception as exc:
+            logger.debug("新浪股票联想接口不可用，回退全市场快照: %s", exc)
+            return []
+
+        m = re.search(r'"(.*)"', resp.text)
+        if not m or not m.group(1):
+            return []
+
+        candidates: list[tuple[str, str, str]] = []
+        seen_codes: set[str] = set()
+        for entry in m.group(1).split(";"):
+            parts = entry.split(",")
+            if len(parts) < 5:
+                continue
+            code = parts[2].strip()
+            market_sym = parts[3].strip().lower()
+            name = parts[4].strip() or parts[0].strip()
+            if (
+                not re.fullmatch(r"\d{6}", code)
+                or not market_sym.startswith(("sh", "sz", "bj"))
+                or code in seen_codes
+            ):
+                continue
+            seen_codes.add(code)
+            candidates.append((code, market_sym, name))
+            if len(candidates) >= limit:
+                break
+
+        if not candidates:
+            return []
+
+        # 顺手批量拉取腾讯单股实时价与涨跌幅
+        quotes: dict[str, tuple[float, float]] = {}
+        try:
+            q_symbols = ",".join(sym for _, sym, _ in candidates)
+            q_resp = requests.get(f"https://qt.gtimg.cn/q={q_symbols}", timeout=5.0)
+            q_resp.raise_for_status()
+            q_resp.encoding = "gbk"
+            for line in q_resp.text.splitlines():
+                qm = re.match(r'^v_([a-z]{2}\d{6})="(.*)";?$', line.strip())
+                if not qm or not qm.group(2):
+                    continue
+                fields = qm.group(2).split("~")
+                if len(fields) > 32:
+                    try:
+                        px = float(fields[3]) if fields[3] else 0.0
+                        pct = float(fields[32]) if fields[32] else 0.0
+                        quotes[qm.group(1)] = (px, pct)
+                    except ValueError:
+                        continue
+        except Exception as exc:
+            logger.debug("腾讯实时行情补齐失败，保留基础联想结果: %s", exc)
+
+        return [
+            {
+                "stock_code": code,
+                "stock_name": name,
+                "current_price": quotes.get(sym, (0.0, 0.0))[0],
+                "industry": None,
+                "pct_change_1d": quotes.get(sym, (0.0, 0.0))[1],
+            }
+            for code, sym, name in candidates
+        ]
 
     def resolve_stock_code(
         self,
@@ -740,9 +862,23 @@ class QuantScreenerEngine:
         limit: int = 5,
     ) -> list[dict[str, Any]]:
         """根据股票代码或名称检索标的信息。"""
-        df = self.get_market_snapshot(custom_df)
         kw = keyword.strip()
-        if df.empty or not kw:
+        if not kw:
+            return []
+
+        if custom_df is None and not ftshare_client.is_enabled:
+            with self._cache_lock:
+                has_fresh_cache = (
+                    self._cached_market_df is not None
+                    and (time.monotonic() - self._cache_timestamp) < self.cache_ttl
+                )
+            if not has_fresh_cache:
+                fast_hits = self._resolve_stock_code_fast(kw, limit=limit)
+                if fast_hits:
+                    return fast_hits
+
+        df = self.get_market_snapshot(custom_df)
+        if df.empty:
             return []
 
         mask = pd.Series(False, index=df.index)
@@ -868,9 +1004,21 @@ class QuantScreenerEngine:
         df: pd.DataFrame,
         target_industry: str,
     ) -> tuple[pd.Series, str | None, str | None]:
-        """基于快照内置行业与概念字段构造过滤掩码。"""
-        mask, resolved_name = match_industry_mask(df, target_industry)
-        return mask, resolved_name, df.attrs.get("source") or "FtShare"
+        """基于快照内置行业与概念字段构造过滤掩码，缺失行业列时回退 AkShare 行业成分股。"""
+        try:
+            mask, resolved_name = match_industry_mask(df, target_industry)
+            return mask, resolved_name, df.attrs.get("source") or "FtShare"
+        except IndustryLookupError:
+            if "industry" in df.columns or "concept_sectors" in df.columns:
+                raise
+            fallback = akshare_fallback_client.fetch_industry_constituents(target_industry)
+            if fallback is None:
+                raise
+            codes, resolved_name = fallback
+            mask = df["stock_code"].astype(str).isin(codes)
+            if not mask.any():
+                raise IndustryLookupError(f"未在当前快照中匹配到 '{target_industry}' 成分股") from None
+            return mask, resolved_name, "AkShare"
 
     @staticmethod
     def _build_candidates(

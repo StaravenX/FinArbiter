@@ -21,6 +21,7 @@ from fin_arbiter.backtest.schema import (
     StockTradingRule,
     TradingCalendarDay,
 )
+from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _to_float, ftshare_client
 from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
@@ -278,16 +279,23 @@ def _build_corporate_actions(
     start_day: date,
     end_day: date,
 ) -> list[CorporateAction]:
-    """从 FtShare 分红记录补充模拟区间内的现金分红与送转事件。"""
-    if not ftshare_client.is_enabled:
-        return []
+    """从分红记录补充模拟区间内的现金分红与送转事件（FtShare 优先，无 Key 时降级 AkShare）。"""
     actions: list[CorporateAction] = []
     for code in stock_codes:
-        try:
-            divs = ftshare_client.fetch_dividends(code, as_of_date=end_day.isoformat())
-        except Exception as exc:
-            logger.debug("获取 %s 除权分红跳过: %s", code, exc)
-            continue
+        divs: list[dict[str, Any]] = []
+        source_ver = "ftshare"
+        if ftshare_client.is_enabled:
+            try:
+                divs = ftshare_client.fetch_dividends(code, as_of_date=end_day.isoformat())
+            except Exception as exc:
+                logger.debug("FtShare 获取 %s 除权分红失败，降级 AkShare: %s", code, exc)
+        if not divs:
+            source_ver = "akshare"
+            try:
+                divs = akshare_fallback_client.fetch_dividends(code, as_of_date=end_day.isoformat())
+            except Exception as exc:
+                logger.debug("AkShare 获取 %s 除权分红跳过: %s", code, exc)
+                continue
         for idx, row in enumerate(divs):
             ex_raw = str(row.get("ex_dividend_date") or "").strip()[:10]
             ann_raw = str(row.get("ann_date") or "").strip()[:10]
@@ -329,7 +337,7 @@ def _build_corporate_actions(
                     listing_date=ex_date if split_ratio > 0 else None,
                     cash_dividend_per_share=cash_ps,
                     stock_split_ratio=split_ratio,
-                    source_version="ftshare",
+                    source_version=source_ver,
                 )
             )
     return actions

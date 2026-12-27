@@ -280,6 +280,8 @@ class ScreenerPlannerAgent:
                     detail.insert(0, f"{it['change_rate']:+.2f}%")
                 c_parts.append(f"{it['board_name']}({', '.join(detail)})")
             lines.append("- 当日概念资金前3: " + "、".join(c_parts))
+        if avail := market_breadth.get("available_snapshot_factors"):
+            lines.append("- 当期快照可用阶段一因子: " + ", ".join(str(f) for f in avail))
         return "\n".join(lines) + "\n"
 
     def adjust_strategy(
