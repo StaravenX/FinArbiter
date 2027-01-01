@@ -9,7 +9,7 @@ from fin_arbiter.research.judgement.portfolio_manager import (
     PortfolioManagerAgent,
     StockVerdictInput,
     apply_volatility_stop_loss_floor,
-    build_two_tranche_buy_orders,
+    build_limit_buy_orders,
     enforce_portfolio_constraints,
 )
 
@@ -151,9 +151,9 @@ def test_portfolio_manager_allocate_and_neutral_prompt(monkeypatch) -> None:
     assert by_code["STK003"].action == "SKIP" and by_code["STK003"].target_position_pct == 0.0
 
 
-def test_build_two_tranche_buy_orders() -> None:
-    # NEUTRAL/BULLISH 默认首仓保护档 85%（GTC）+ 回踩限价档（GTC）
-    two = build_two_tranche_buy_orders(
+def test_build_limit_buy_orders() -> None:
+    # 严格按裁判 entry_price_high 构造单笔 GTC 限价单，并保留波动率止损下限保护
+    orders = build_limit_buy_orders(
         stock_code="300502",
         signal_price=100.0,
         target_position_pct=20.0,
@@ -162,92 +162,30 @@ def test_build_two_tranche_buy_orders() -> None:
         stop_loss_price=97.0,
         target_profit_price=120.0,
         atr_14_pct=4.0,
-        market_regime_view="NEUTRAL",
         reason="PM_BUY(BUY)",
     )
-    assert len(two) == 2
-    starter, limit_ord = two
-    assert starter["open_only"] is False
-    assert starter["target_position_pct"] == 17.0
-    assert starter["entry_price_high"] == 104.0  # 1.0 * 4.0% = 4.0% 保护上限
-    assert starter["stop_loss_price"] == 88.2  # max(2.5*4%, 8%) = 10% 止损缓冲基于 98.0
+    assert len(orders) == 1
+    limit_ord = orders[0]
     assert limit_ord["open_only"] is False
     assert limit_ord["target_position_pct"] == 20.0
+    assert limit_ord["entry_price_low"] == 96.0
     assert limit_ord["entry_price_high"] == 98.0
+    assert limit_ord["stop_loss_price"] == 88.2  # max(2.5*4%, 8%) = 10% 止损缓冲基于 98.0
+    assert limit_ord["target_profit_price"] == 120.0
 
-    # BEARISH 且限价低于现价超 1.5% 时保留 70% 首仓
-    bear_two = build_two_tranche_buy_orders(
-        stock_code="300502",
-        signal_price=100.0,
-        target_position_pct=20.0,
-        entry_price_high=96.0,
-        atr_14_pct=4.0,
-        market_regime_view="BEARISH",
-    )
-    assert bear_two[0]["target_position_pct"] == 14.0
-
-    # BEARISH 但限价贴近现价时提升至 85%
-    bear_near = build_two_tranche_buy_orders(
-        stock_code="300502",
-        signal_price=100.0,
-        target_position_pct=20.0,
-        entry_price_high=99.0,
-        atr_14_pct=4.0,
-        market_regime_view="BEARISH",
-    )
-    assert bear_near[0]["target_position_pct"] == 17.0
-
-    bull_two = build_two_tranche_buy_orders(
-        stock_code="300502",
-        signal_price=100.0,
-        target_position_pct=20.0,
-        entry_price_high=96.0,
-        atr_14_pct=4.0,
-        market_regime_view="BULLISH",
-    )
-    assert bull_two[0]["target_position_pct"] == 17.0
-
-    near_two = build_two_tranche_buy_orders(
-        stock_code="300502",
-        signal_price=100.0,
-        target_position_pct=20.0,
-        entry_price_high=99.0,
-        atr_14_pct=4.0,
-        market_regime_view="NEUTRAL",
-    )
-    assert near_two[0]["target_position_pct"] == 17.0
-
-    # 高开保护夹紧区间 [2.5%, 6.0%]
-    low_atr = build_two_tranche_buy_orders(
-        stock_code="600519",
-        signal_price=100.0,
-        target_position_pct=16.0,
-        entry_price_high=100.0,
-        atr_14_pct=1.0,
-    )
-    assert low_atr[0]["entry_price_high"] == 102.5
-    high_atr = build_two_tranche_buy_orders(
-        stock_code="300308",
-        signal_price=100.0,
-        target_position_pct=16.0,
-        entry_price_high=100.0,
-        atr_14_pct=8.0,
-    )
-    assert high_atr[0]["entry_price_high"] == 106.0
-
-    # 无裁判限价时返回单笔带保护上限的 GTC 单并自动补齐 15% 止盈目标
-    watch_buy = build_two_tranche_buy_orders(
+    # 无裁判限价时回退为 signal_price 并补齐默认 15% 止盈参考
+    fallback_ord = build_limit_buy_orders(
         stock_code="300750",
         signal_price=100.0,
         target_position_pct=12.0,
         entry_price_high=None,
         atr_14_pct=3.0,
     )
-    assert len(watch_buy) == 1
-    assert watch_buy[0]["open_only"] is False
-    assert watch_buy[0]["target_position_pct"] == 12.0
-    assert watch_buy[0]["entry_price_high"] == 103.0
-    assert watch_buy[0]["target_profit_price"] == 115.0
+    assert len(fallback_ord) == 1
+    assert fallback_ord[0]["open_only"] is False
+    assert fallback_ord[0]["target_position_pct"] == 12.0
+    assert fallback_ord[0]["entry_price_high"] == 100.0
+    assert fallback_ord[0]["target_profit_price"] == 115.0
 
 
 def test_portfolio_manager_strips_single_day_breadth_when_multi_period_present(monkeypatch) -> None:

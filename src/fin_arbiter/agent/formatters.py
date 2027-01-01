@@ -90,6 +90,29 @@ def format_account_positions(
     return "\n".join(lines)
 
 
+def format_execution_check_line(report: ArbitrationResult) -> str | None:
+    """将账户执行校验结果格式化为面向用户的自然中文摘要。"""
+    chk = report.execution_check
+    if chk is None:
+        return None
+    hc = report.holding_context
+    is_unbound = (hc is not None and getattr(hc, "source", None) != "ACCOUNT") or (
+        str(chk.status) != "PASSED"
+        and bool(chk.reasons)
+        and all(r.strip() == "模拟分析" or "未提供可信账户快照" in r for r in chk.reasons)
+    )
+    if is_unbound:
+        return "账户校验: 未关联持仓账户（本次为独立个股研判，未校验账户可用资金与持仓）"
+
+    label = "资金与仓位校验通过" if str(chk.status) == "PASSED" else "资金或仓位受限"
+    detail_parts = [f"账户校验: {label}"]
+    if chk.account_version_at_check is not None:
+        detail_parts.append(f"账户版本 v{chk.account_version_at_check}")
+    if chk.reasons:
+        detail_parts.append("; ".join(chk.reasons))
+    return " | ".join(detail_parts)
+
+
 def _format_value(number: float | None) -> str:
     return str(number) if number is not None else "未提供"
 
@@ -173,14 +196,8 @@ def _format_arbitration_report(
     elif decision.review_conditions:
         lines.append("重新评估条件: " + "；".join(decision.review_conditions))
 
-    if report.execution_check is not None:
-        chk = report.execution_check
-        detail_parts = [f"执行约束校验: {chk.status}"]
-        if chk.account_version_at_check is not None:
-            detail_parts.append(f"账户版本 {chk.account_version_at_check}")
-        if chk.reasons:
-            detail_parts.append("; ".join(chk.reasons))
-        lines.append(" | ".join(detail_parts))
+    if check_line := format_execution_check_line(report):
+        lines.append(check_line)
 
     if candidate is not None:
         metadata = candidate.matched_factors
@@ -250,19 +267,14 @@ def _format_portfolio_plan(
         tranches = buy_tranches.get(order.stock_code) or []
         if tranches:
             parts: list[str] = []
-            for idx, tr in enumerate(tranches, start=1):
-                tag = (
-                    "首仓保护档"
-                    if (tr.get("open_only") or str(tr.get("reason", "")).endswith("_STARTER"))
-                    else "回踩限价档"
-                )
+            for tr in tranches:
                 parts.append(
-                    f"第{idx}档({tag}) 目标 {float(tr.get('target_position_pct') or 0.0):.2f}%"
-                    f" / 上限 {_format_value(tr.get('entry_price_high'))}"
+                    f"目标 {float(tr.get('target_position_pct') or 0.0):.2f}%"
+                    f" / 限价上限 {_format_value(tr.get('entry_price_high'))}"
                     f" / 止损 {_format_value(tr.get('stop_loss_price'))}"
                     f" / 目标价 {_format_value(tr.get('target_profit_price'))}"
                 )
-            lines.append("  分批挂单参考: " + "；".join(parts))
+            lines.append("  限价挂单参考: " + "；".join(parts))
     return "\n".join(lines)
 
 

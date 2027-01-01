@@ -1251,4 +1251,4 @@ async def test_dispatcher_runs_pm_mode_a_when_bound_with_arbitration(mock_arbitr
     assert resp.artifacts.portfolio_plan is not None
     assert "000001" in resp.artifacts.portfolio_buy_tranches
     assert "【组合管理师配置方案】" in resp.answer
-    assert "分批挂单参考" in resp.answer
+    assert "限价挂单参考" in resp.answer

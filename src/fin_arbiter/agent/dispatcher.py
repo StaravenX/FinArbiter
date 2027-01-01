@@ -14,7 +14,7 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain.agents.middleware import wrap_tool_call
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
@@ -73,7 +73,7 @@ from fin_arbiter.research.fact_store import (
 from fin_arbiter.research.judgement.portfolio_manager import (
     PortfolioManagerAgent,
     StockVerdictInput,
-    build_two_tranche_buy_orders,
+    build_limit_buy_orders,
 )
 from fin_arbiter.research.judgement.schema import ArbitrationResult
 from fin_arbiter.research.sandbox import PythonAnalysisResult
@@ -89,6 +89,7 @@ SYSTEM_PROMPT = """你是 FinArbiter 投资研究助手，自主规划并组合�
 - 职责边界：买卖评级、仓位与价位计划须通过权威评估工具产出，不在评估外口头改写交易参数；沙箱仅用于数值计算与自定义绘图，不替代历史回测。
 - 高效收敛：个股近期动态、行业催化与外盘传导优先通过 run_analysts 获取垂直财经资讯；若 web_search 可用且需追查涨跌或事件归因，同类主题收敛在 1~2 次内，信息不足时如实说明边界直接作答。
 - 横向对比：当四维分析显示个股与所属板块资金或走势明显背离时，主动对比 2~3 只同行业可比标的的同期涨跌幅，区分板块普跌与个股定向受损。
+- 图表原位嵌入：当 run_python_analysis 返回生成图表的 Markdown 图片语法（`![图注](/api/v1/dispatch/sandbox-charts/...)`）时，在正文对应分析段落处直接写入该图片语法展示，由前端原位渲染。
 - 过程简明：发起工具调用前，先用 1~2 句简明中文说明当前判断与下一步行动。
 """
 
@@ -222,7 +223,7 @@ def _build_analyst_card_rows(bundle: AnalystReportsBundle) -> list[dict[str, Any
                 "dimension": dim,
                 "label": label,
                 "elapsed": elapsed,
-                "summary": str(getattr(report, "summary", "") or "")[:320],
+                "summary": str(getattr(report, "summary", "") or ""),
             }
         )
     return rows
@@ -544,6 +545,7 @@ class DispatcherAgent:
         history: list[dict[str, Any]] | None = None,
         max_steps: int | None = None,
         thread_id: str | None = None,
+        image_attachments: list[dict[str, str]] | None = None,
     ) -> DispatchResponse:
         """执行端到端自主决策流程并返回完整结构化响应。"""
         last_response: DispatchResponse | None = None
@@ -552,6 +554,7 @@ class DispatcherAgent:
             history=history,
             max_steps=max_steps,
             thread_id=thread_id,
+            image_attachments=image_attachments,
         ):
             if event.event == "complete" and event.data:
                 last_response = DispatchResponse.model_validate(event.data)
@@ -566,6 +569,7 @@ class DispatcherAgent:
         history: list[dict[str, Any]] | None = None,
         max_steps: int | None = None,
         thread_id: str | None = None,
+        image_attachments: list[dict[str, str]] | None = None,
     ) -> AsyncGenerator[DispatchStreamEvent]:
         """流式执行研究服务并推送思考、工具执行与最终总结事件。"""
         resolved_steps = settings.max_dispatch_steps if max_steps is None else max_steps
@@ -600,10 +604,27 @@ class DispatcherAgent:
                     existing_messages = await self._repair_dangling_tool_calls(run_config)
                 has_saved_thread = bool(existing_messages)
 
-        messages: list[dict[str, Any]] = (
-            [{"role": "user", "content": user_query}]
+        if image_attachments:
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": user_query}]
+            public_urls: list[str] = []
+            for att in image_attachments:
+                data_url = att.get("data_url")
+                if data_url:
+                    blocks.append({"type": "image_url", "image_url": {"url": data_url}})
+                pub_url = att.get("url")
+                if pub_url:
+                    public_urls.append(pub_url)
+            user_msg: Any = HumanMessage(
+                content=blocks,
+                additional_kwargs={"attachment_urls": public_urls} if public_urls else {},
+            )
+        else:
+            user_msg = {"role": "user", "content": user_query}
+
+        messages: list[Any] = (
+            [user_msg]
             if has_saved_thread
-            else [*(history or []), {"role": "user", "content": user_query}]
+            else [*(history or []), user_msg]
         )
         latest_values_state: dict[str, Any] = {}
         tool_records: list[ToolCallRecord] = []
@@ -1077,7 +1098,7 @@ class DispatcherAgent:
                     continue
                 dec = rep.decision
                 tech_fact = rep.bundle.technical_fact if rep.bundle is not None else None
-                tranches = build_two_tranche_buy_orders(
+                tranches = build_limit_buy_orders(
                     stock_code=order.stock_code,
                     signal_price=dec.current_price,
                     target_position_pct=order.target_position_pct,
@@ -1086,7 +1107,6 @@ class DispatcherAgent:
                     stop_loss_price=dec.stop_loss_price,
                     target_profit_price=dec.target_profit_price,
                     atr_14_pct=tech_fact.atr_14_pct if tech_fact is not None else None,
-                    market_regime_view=plan.market_regime_view,
                     reason=f"PM_BUY({dec.rating.value})",
                 )
                 if tranches:

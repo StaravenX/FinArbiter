@@ -141,7 +141,7 @@ def apply_volatility_stop_loss_floor(
     return round(float(stop_loss_price), 2)
 
 
-def build_two_tranche_buy_orders(
+def build_limit_buy_orders(
     *,
     stock_code: str,
     signal_price: float,
@@ -151,73 +151,34 @@ def build_two_tranche_buy_orders(
     stop_loss_price: float | None = None,
     target_profit_price: float | None = None,
     atr_14_pct: float | None = None,
-    starter_ratio: float | None = None,
-    market_regime_view: str | None = None,
     reason: str = "BUY",
 ) -> list[dict[str, Any]]:
-    """构造两档 GTC 买入订单：自适应波动保护首仓档 + 当周限价回踩档。"""
+    """按裁判建仓区间构造严格限价 GTC 买入委托，并施加波动率止损缓冲下限。"""
     if target_position_pct <= 0 or not isfinite(signal_price) or signal_price <= 0:
         return []
-    atr_val = float(atr_14_pct) if (atr_14_pct is not None and isfinite(atr_14_pct) and atr_14_pct > 0) else 0.0
-    gap_cap_pct = min(6.0, max(2.5, atr_val * 1.0))
-    starter_cap = round(signal_price * (1.0 + gap_cap_pct / 100.0), 2)
+    limit_high = (
+        round(float(entry_price_high), 2)
+        if (entry_price_high is not None and isfinite(entry_price_high) and entry_price_high > 0)
+        else round(float(signal_price), 2)
+    )
     safe_sl = apply_volatility_stop_loss_floor(
-        entry_price_high or signal_price,
+        limit_high,
         stop_loss_price,
         atr_14_pct=atr_14_pct,
     )
     tp = target_profit_price or round(signal_price * 1.15, 2)
-
-    if entry_price_high is None:
-        return [
-            {
-                "side": "BUY",
-                "stock_code": stock_code,
-                "target_position_pct": round(target_position_pct, 2),
-                "entry_price_low": entry_price_low,
-                "entry_price_high": starter_cap,
-                "open_only": False,
-                "stop_loss_price": safe_sl,
-                "target_profit_price": tp,
-                "reason": f"{reason}_STARTER",
-            }
-        ]
-
-    if starter_ratio is not None:
-        eff_ratio = float(starter_ratio)
-    elif market_regime_view == "BEARISH" and entry_price_high < signal_price * 0.985:
-        eff_ratio = 0.70
-    else:
-        eff_ratio = 0.85
-
-    starter_order = {
-        "side": "BUY",
-        "stock_code": stock_code,
-        "target_position_pct": round(target_position_pct * eff_ratio, 2),
-        "entry_price_low": entry_price_low,
-        "entry_price_high": round(max(entry_price_high, starter_cap), 2),
-        "open_only": False,
-        "stop_loss_price": safe_sl,
-        "target_profit_price": tp,
-        "reason": f"{reason}_STARTER",
-    }
-    if eff_ratio >= 0.999:
-        starter_order["target_position_pct"] = round(target_position_pct, 2)
-        return [starter_order]
-
     return [
-        starter_order,
         {
             "side": "BUY",
             "stock_code": stock_code,
             "target_position_pct": round(target_position_pct, 2),
             "entry_price_low": entry_price_low,
-            "entry_price_high": entry_price_high,
+            "entry_price_high": limit_high,
             "open_only": False,
             "stop_loss_price": safe_sl,
             "target_profit_price": tp,
-            "reason": f"{reason}_LIMIT",
-        },
+            "reason": reason,
+        }
     ]
 
 
@@ -415,7 +376,7 @@ class PortfolioManagerAgent:
         account_summary: dict[str, Any],
         verdicts: list[StockVerdictInput],
         max_holdings: int = 5,
-        max_single_position_pct: float = 30.0,
+        max_single_position_pct: float | None = None,
         max_total_position_pct: float = 95.0,
         fixed_holdings_count: int = 0,
         fixed_position_pct: float = 0.0,
@@ -424,6 +385,11 @@ class PortfolioManagerAgent:
         recent_feedback: dict[str, Any] | None = None,
     ) -> PortfolioAllocationPlan:
         """基于市场状态、账户现状与全部个股决议输出受硬约束保护的组合配置计划。"""
+        resolved_single_cap = (
+            float(settings.max_single_position_pct)
+            if max_single_position_pct is None
+            else float(max_single_position_pct)
+        )
         if not verdicts:
             return PortfolioAllocationPlan(
                 market_regime_view=locked_regime_view or "NEUTRAL",
@@ -452,7 +418,7 @@ class PortfolioManagerAgent:
         user_prompt = (
             f"【硬性组合参数】\n"
             f"- 最大持仓只数: {max_holdings}\n"
-            f"- 单票仓位上限: {max_single_position_pct:.1f}%\n"
+            f"- 单票仓位上限: {resolved_single_cap:.1f}%\n"
             f"- 总仓位上限: {max_total_position_pct:.1f}%\n"
             f"{regime_lock_line}"
             f"{fixed_line}\n"
@@ -479,7 +445,7 @@ class PortfolioManagerAgent:
             raw_plan,
             verdicts,
             max_holdings=max_holdings,
-            max_single_position_pct=max_single_position_pct,
+            max_single_position_pct=resolved_single_cap,
             max_total_position_pct=max_total_position_pct,
             fixed_holdings_count=fixed_holdings_count,
             fixed_position_pct=fixed_position_pct,

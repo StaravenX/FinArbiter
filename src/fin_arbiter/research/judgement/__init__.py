@@ -7,7 +7,7 @@ from fin_arbiter.research.judgement.portfolio_manager import (
     PortfolioManagerAgent,
     StockVerdictInput,
     apply_volatility_stop_loss_floor,
-    build_two_tranche_buy_orders,
+    build_limit_buy_orders,
     enforce_portfolio_constraints,
 )
 
@@ -18,6 +18,6 @@ __all__ = [
     "PortfolioManagerAgent",
     "StockVerdictInput",
     "apply_volatility_stop_loss_floor",
-    "build_two_tranche_buy_orders",
+    "build_limit_buy_orders",
     "enforce_portfolio_constraints",
 ]

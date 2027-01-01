@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from fin_arbiter.agent.formatters import (
     format_account_positions,
     format_bundle_data_dates,
+    format_execution_check_line,
 )
 from fin_arbiter.agent.schema import ScreenerFailureResult
 from fin_arbiter.core.database import get_db_session
@@ -152,7 +153,8 @@ class _PythonAnalysisArguments(_ToolArguments):
         description=(
             "待在隔离沙箱中执行的 Python 脚本正文。可从 /data 读取预置的 manifest.json、"
             "kline_<代码>.csv、fundamental_<代码>.json 与 <dataset>.json；"
-            "可将结构化结果写入 /output/result.json，图表保存为 /output/*.png 或 .svg"
+            "可将结构化结果写入 /output/result.json，图表保存为 /output/*.png 或 .svg。"
+            "沙箱已预装并配置中文字体（WenQuanYi Zen Hei）与负号显示，图表标题、坐标轴标签及图例直接使用简体中文"
         ),
     )
     stock_codes: list[str] | None = Field(
@@ -283,11 +285,14 @@ class DispatchToolExecutor:
         self.screener_pipeline = screener_pipeline or AdaptiveScreenerPipeline(
             engine=self.screener_engine
         )
+        self._custom_analyst_team = analyst_team is not None
         self.analyst_team = analyst_team or AnalystTeam()
         self.arbitrate_handler = arbitrate_handler
         self.web_search_handler = web_search_handler or run_web_fact_search
         self.python_analysis_handler = python_analysis_handler or run_python_analysis
         self._default_arbiter: FinArbiter | None = None
+        self._analyst_config_version: int = -1
+        self._config_version: int = -1
         self._arbitrate_semaphore = Semaphore(max(1, max_arbitrate_concurrency))
 
     async def resolve_stock_code(self, **kwargs: Any) -> tuple[str, Any]:
@@ -347,6 +352,13 @@ class DispatchToolExecutor:
         """对单只 A 股按需并发执行指定维度分析师研报采掘。"""
         args = _AnalystArguments.model_validate(kwargs)
         code = args.stock_code.strip()
+        if not self._custom_analyst_team:
+            from fin_arbiter.core.config import get_settings_version
+
+            cur_ver = get_settings_version()
+            if self._analyst_config_version != cur_ver:
+                self.analyst_team = AnalystTeam()
+                self._analyst_config_version = cur_ver
         try:
             with execution_stage_scope("analysts"):
                 bundle: AnalystReportsBundle = await self.analyst_team.run_async(
@@ -422,10 +434,14 @@ class DispatchToolExecutor:
 
         handler = self.arbitrate_handler
         if handler is None:
-            if self._default_arbiter is None:
+            from fin_arbiter.core.config import get_settings_version
+
+            cur_ver = get_settings_version()
+            if self._default_arbiter is None or self._config_version != cur_ver:
                 from fin_arbiter.research.workflow import FinArbiter
 
                 self._default_arbiter = FinArbiter()
+                self._config_version = cur_ver
             handler = self._default_arbiter.arbitrate_async
 
         try:
@@ -464,9 +480,8 @@ class DispatchToolExecutor:
                 f"评估摘要: {dec.executive_summary}",
             ]
         )
-        if res.execution_check is not None:
-            chk = res.execution_check
-            lines.append(f"执行约束校验: {chk.status} ({'; '.join(chk.reasons)})")
+        if check_line := format_execution_check_line(res):
+            lines.append(check_line)
         return "\n".join(lines), res
 
     async def web_search(self, **kwargs: Any) -> tuple[str, Any]:
