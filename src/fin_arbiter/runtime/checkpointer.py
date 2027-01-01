@@ -280,6 +280,91 @@ class SqlAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
             )
             session.commit()
 
+    def truncate_thread_to_turns(self, thread_id: str, keep_turns: int) -> None:
+        """将线程检查点回滚至仅保留前 keep_turns 轮完整对话的状态。"""
+        if keep_turns <= 0:
+            self.delete_thread(thread_id)
+            return
+
+        with self._lock, self._get_factory()() as session:
+            rows = list(
+                session.scalars(
+                    select(LangGraphCheckpoint)
+                    .where(
+                        LangGraphCheckpoint.thread_id == thread_id,
+                        LangGraphCheckpoint.checkpoint_ns == "",
+                    )
+                    .order_by(LangGraphCheckpoint.checkpoint_id.desc())
+                ).all()
+            )
+            if not rows:
+                return
+
+            target_row: LangGraphCheckpoint | None = None
+            for row in rows:
+                cp: Checkpoint = self.serde.loads_typed((row.checkpoint_type, row.checkpoint_blob))
+                msgs = (cp.get("channel_values") or {}).get("messages") or []
+                human_count = sum(1 for m in msgs if isinstance(m, HumanMessage))
+                if human_count == keep_turns:
+                    target_row = row
+                    break
+
+            if target_row is not None:
+                drop_ids = [
+                    r.checkpoint_id for r in rows if r.checkpoint_id > target_row.checkpoint_id
+                ]
+                if drop_ids:
+                    session.execute(
+                        delete(LangGraphCheckpointWrite).where(
+                            LangGraphCheckpointWrite.thread_id == thread_id,
+                            LangGraphCheckpointWrite.checkpoint_id.in_(drop_ids),
+                        )
+                    )
+                    session.execute(
+                        delete(LangGraphCheckpoint).where(
+                            LangGraphCheckpoint.thread_id == thread_id,
+                            LangGraphCheckpoint.checkpoint_id.in_(drop_ids),
+                        )
+                    )
+                session.execute(
+                    delete(LangGraphCheckpointWrite).where(
+                        LangGraphCheckpointWrite.thread_id == thread_id,
+                        LangGraphCheckpointWrite.checkpoint_ns != "",
+                    )
+                )
+                session.execute(
+                    delete(LangGraphCheckpoint).where(
+                        LangGraphCheckpoint.thread_id == thread_id,
+                        LangGraphCheckpoint.checkpoint_ns != "",
+                        LangGraphCheckpoint.created_at > target_row.created_at,
+                    )
+                )
+                session.commit()
+                return
+
+            # 兜底：无精确匹配检查点时，在最新检查点上按第 keep_turns 条用户消息截断
+            latest = rows[0]
+            latest_cp: Checkpoint = self.serde.loads_typed(
+                (latest.checkpoint_type, latest.checkpoint_blob)
+            )
+            channel_values = dict(latest_cp.get("channel_values") or {})
+            msgs = list(channel_values.get("messages") or [])
+            seen_humans = 0
+            cut_idx = len(msgs)
+            for idx, msg in enumerate(msgs):
+                if isinstance(msg, HumanMessage):
+                    if seen_humans == keep_turns:
+                        cut_idx = idx
+                        break
+                    seen_humans += 1
+            channel_values["messages"] = msgs[:cut_idx]
+            patched_cp = dict(latest_cp)
+            patched_cp["channel_values"] = channel_values
+            cp_type, cp_blob = self.serde.dumps_typed(_strip_tool_artifacts(patched_cp))
+            latest.checkpoint_type = cp_type
+            latest.checkpoint_blob = bytes(cp_blob)
+            session.commit()
+
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return await asyncio.to_thread(self.get_tuple, config)
 
@@ -333,8 +418,36 @@ def _serialize_message(msg: Any) -> dict[str, Any]:
         role = str(getattr(msg, "type", "unknown"))
 
     raw_content = getattr(msg, "content", "")
-    content = raw_content if isinstance(raw_content, str) else str(raw_content)
+    images: list[str] = []
+    if isinstance(raw_content, str):
+        content = raw_content
+    elif isinstance(raw_content, list):
+        text_parts: list[str] = []
+        for part in raw_content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict):
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+                elif part.get("type") == "image_url":
+                    img_obj = part.get("image_url")
+                    img_url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                    if isinstance(img_url, str) and img_url:
+                        images.append(img_url)
+        content = "\n".join(text_parts)
+    else:
+        content = str(raw_content)
+
+    # 优先使用轻量持久化附件 URL 供前端回显，避免返回巨大 data URL
+    extra = getattr(msg, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        saved_urls = extra.get("attachment_urls")
+        if isinstance(saved_urls, list) and saved_urls:
+            images = [str(u) for u in saved_urls if isinstance(u, str) and u]
+
     item: dict[str, Any] = {"role": role, "content": content}
+    if images:
+        item["images"] = images
     if isinstance(msg, AIMessage) and msg.tool_calls:
         item["tool_calls"] = [
             {"id": tc.get("id", ""), "name": tc.get("name", ""), "args": tc.get("args") or {}}

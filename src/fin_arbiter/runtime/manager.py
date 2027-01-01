@@ -130,12 +130,28 @@ async def run_task_pipeline(
     try:
         query = str(payload["query"])
         history = payload.get("history")
+        raw_images = payload.get("images") or []
         use_account = bool(payload.get("use_account", False))
         archive = bool(payload.get("archive", False))
         use_memory = bool(payload.get("use_memory", False))
 
+        image_attachments: list[dict[str, str]] = []
+        if raw_images:
+            from fin_arbiter.api.routes.dispatch import load_attachment_data_url
+
+            for fname in raw_images:
+                if isinstance(fname, str) and fname.strip():
+                    data_url, public_url = await asyncio.to_thread(
+                        load_attachment_data_url, fname.strip()
+                    )
+                    image_attachments.append({"data_url": data_url, "url": public_url})
+
         if use_account:
-            binding = await asyncio.to_thread(resolve_account_binding)
+            requested_acc_id = payload.get("account_id")
+            binding = await asyncio.to_thread(
+                resolve_account_binding,
+                str(requested_acc_id) if requested_acc_id else None,
+            )
         if use_memory:
             memory_ctx = MemoryContext(as_of=started_at, use_memory=True)
 
@@ -159,6 +175,7 @@ async def run_task_pipeline(
                 user_query=query,
                 history=history,
                 thread_id=thread_id,
+                image_attachments=image_attachments or None,
             )
             async for ev in events_iter:
                 exec_ctx.check_active()

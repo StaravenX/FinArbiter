@@ -26,6 +26,7 @@ from fin_arbiter.runtime.schema import (
     TaskSummaryResponse,
     ThreadMessageItem,
     ThreadMessagesResponse,
+    ThreadTruncateRequest,
 )
 from fin_arbiter.runtime.service import (
     TaskPayloadConflictError,
@@ -208,6 +209,38 @@ async def delete_thread_endpoint(
 
     clear_thread_fact_store(thread_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/threads/{thread_id}/truncate",
+    response_model=ThreadMessagesResponse,
+    summary="按轮次截断会话历史以便覆盖重新生成",
+)
+def truncate_thread_endpoint(
+    thread_id: str,
+    req: ThreadTruncateRequest,
+    db: Annotated[Session, Depends(get_portfolio_db)],
+) -> ThreadMessagesResponse:
+    """回滚指定会话的 LangGraph 检查点至前 keep_turns 轮，丢弃目标轮次及之后的旧回复。"""
+    with _map_portfolio_errors():
+        active_ids = list_active_task_ids_for_thread(db, thread_id)
+        if active_ids:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前会话仍有运行中任务，请等待完成或停止后再重新生成",
+            )
+        session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        SqlAlchemyCheckpointSaver(session_factory=session_factory).truncate_thread_to_turns(
+            thread_id, req.keep_turns
+        )
+        raw_messages = get_thread_messages(thread_id, session_factory=session_factory)
+
+    clear_thread_fact_store(thread_id)
+    return ThreadMessagesResponse(
+        thread_id=thread_id,
+        messages=[ThreadMessageItem.model_validate(item) for item in raw_messages],
+        context_window=None,
+    )
 
 
 @router.get(

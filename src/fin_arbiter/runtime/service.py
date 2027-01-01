@@ -35,10 +35,12 @@ def build_request_payload(req: TaskCreateRequest) -> dict[str, Any]:
     """提取任务请求的规范化持久化快照。"""
     return {
         "query": req.query,
+        "images": list(req.images),
         "thread_id": req.thread_id,
         "history": req.history,
         "archive": req.archive,
         "use_account": req.use_account,
+        "account_id": str(req.account_id) if req.account_id is not None else None,
         "use_memory": req.use_memory,
         "timeout_seconds": req.timeout_seconds,
         "max_model_calls": req.max_model_calls,

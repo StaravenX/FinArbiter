@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fin_arbiter.agent.schema import DispatchResponse
 from fin_arbiter.core.token_budget import ContextWindowSnapshot
@@ -17,7 +17,12 @@ class TaskCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(..., min_length=1, description="用户自然语言投研问题")
+    query: str = Field(default="", description="用户自然语言投研问题")
+    images: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description="已上传的图片附件文件名列表（最多 4 张）",
+    )
     idempotency_key: str = Field(..., min_length=1, max_length=128, description="客户端幂等键")
     thread_id: str | None = Field(
         default=None,
@@ -36,6 +41,10 @@ class TaskCreateRequest(BaseModel):
     use_account: bool = Field(
         default=False,
         description="是否启用服务端绑定的可信账户持仓分析",
+    )
+    account_id: uuid.UUID | None = Field(
+        default=None,
+        description="指定绑定的持仓账户 ID；留空按服务端默认规则解析",
     )
     use_memory: bool = Field(
         default=False,
@@ -59,6 +68,14 @@ class TaskCreateRequest(BaseModel):
         le=20,
         description="格式错误或空回复最大重试次数预算",
     )
+
+    @model_validator(mode="after")
+    def validate_query_or_images(self) -> TaskCreateRequest:
+        if not self.query.strip():
+            if not self.images:
+                raise ValueError("请输入投研问题或上传至少一张图片")
+            self.query = "请结合上传的图片进行投研分析"
+        return self
 
 
 class TaskCreateResponse(BaseModel):
@@ -129,6 +146,7 @@ class ThreadMessageItem(BaseModel):
 
     role: str
     content: str
+    images: list[str] | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
     name: str | None = None
@@ -140,3 +158,15 @@ class ThreadMessagesResponse(BaseModel):
     thread_id: str
     messages: list[ThreadMessageItem] = Field(default_factory=list)
     context_window: ContextWindowSnapshot | None = None
+
+
+class ThreadTruncateRequest(BaseModel):
+    """按轮次截断会话历史请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keep_turns: int = Field(
+        ...,
+        ge=0,
+        description="保留前 N 轮完整对话，丢弃第 N+1 轮及之后的旧回复",
+    )

@@ -430,3 +430,125 @@ async def test_multi_stock_follow_up_and_reopen(
     assert ch["session_facts"]["stocks"]["300724"]["by_date"]["2026-10-15"]["current_price"] == 100.0
     assert ch["session_facts"]["account"]["account_version"] == 2
     assert len(get_thread_messages(tid, session_factory=sqlite_session_factory)) == len(ch["messages"])
+
+
+@pytest.mark.asyncio
+async def test_truncate_thread_to_turns_overwrites_regenerated_turn(
+    sqlite_session_factory,
+):
+    """验证按轮次截断检查点会移除目标轮次旧回复并保留前序上下文，重生成后仅保留新回复。"""
+    saver = SqlAlchemyCheckpointSaver(session_factory=sqlite_session_factory)
+    m1 = _RecordingFakeChatModel(
+        recorded_inputs=[],
+        messages=iter(
+            [
+                AIMessage(content="第一轮回答：茅台估值合理。"),
+                AIMessage(content="第二轮旧回答：五粮液偏弱。"),
+            ]
+        ),
+    )
+    agent1 = DispatcherAgent(model=m1, tools=[], checkpointer=saver)
+    tid = "thread-truncate-regen"
+    await agent1.chat_async("分析茅台", thread_id=tid)
+    await agent1.chat_async("分析五粮液", thread_id=tid)
+
+    before = get_thread_messages(tid, session_factory=sqlite_session_factory)
+    assert [m["content"] for m in before] == [
+        "分析茅台",
+        "第一轮回答：茅台估值合理。",
+        "分析五粮液",
+        "第二轮旧回答：五粮液偏弱。",
+    ]
+
+    # 回滚到仅保留第 1 轮，再重新生成第 2 轮
+    saver.truncate_thread_to_turns(tid, keep_turns=1)
+    after_trunc = get_thread_messages(tid, session_factory=sqlite_session_factory)
+    assert [m["content"] for m in after_trunc] == [
+        "分析茅台",
+        "第一轮回答：茅台估值合理。",
+    ]
+
+    m2 = _RecordingFakeChatModel(
+        recorded_inputs=[],
+        messages=iter([AIMessage(content="第二轮新回答：五粮液股息率具吸引力。")]),
+    )
+    agent2 = DispatcherAgent(model=m2, tools=[], checkpointer=saver)
+    res_new = await agent2.chat_async("分析五粮液", thread_id=tid)
+    assert "股息率" in res_new.answer
+
+    after_regen = get_thread_messages(tid, session_factory=sqlite_session_factory)
+    assert [m["content"] for m in after_regen] == [
+        "分析茅台",
+        "第一轮回答：茅台估值合理。",
+        "分析五粮液",
+        "第二轮新回答：五粮液股息率具吸引力。",
+    ]
+    assert not any("偏弱" in m["content"] for m in after_regen)
+
+    # 截断到 0 轮应清空全部对话
+    saver.truncate_thread_to_turns(tid, keep_turns=0)
+    assert get_thread_messages(tid, session_factory=sqlite_session_factory) == []
+
+
+def test_tasks_api_thread_truncate_endpoint_and_active_conflict(
+    portfolio_client,
+    sqlite_session_factory,
+):
+    """验证 POST /api/v1/tasks/threads/{thread_id}/truncate 正常截断及运行中任务 409 拦截。"""
+    saver = SqlAlchemyCheckpointSaver(session_factory=sqlite_session_factory)
+    model = BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="第一轮答复"),
+                AIMessage(content="第二轮旧答复"),
+            ]
+        )
+    )
+    manager = get_task_manager()
+    manager.configure(
+        session_factory=sqlite_session_factory,
+        dispatcher=DispatcherAgent(model=model, tools=[], checkpointer=saver),
+    )
+
+    try:
+        tid = "ui-session-truncate"
+        for idx, q in enumerate(["问题一", "问题二"], start=1):
+            resp = portfolio_client.post(
+                "/api/v1/tasks",
+                json={"query": q, "idempotency_key": f"trunc-k-{idx}", "thread_id": tid},
+            )
+            assert resp.status_code == 202
+            task_id = resp.json()["task_id"]
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if portfolio_client.get(f"/api/v1/tasks/{task_id}").json()["status"] == TaskStatus.SUCCEEDED.value:
+                    break
+                time.sleep(0.02)
+
+        trunc_resp = portfolio_client.post(
+            f"/api/v1/tasks/threads/{tid}/truncate",
+            json={"keep_turns": 1},
+        )
+        assert trunc_resp.status_code == 200
+        body = trunc_resp.json()
+        assert body["thread_id"] == tid
+        assert [m["content"] for m in body["messages"]] == ["问题一", "第一轮答复"]
+
+        # 制造一个未终态任务，验证截断返回 409
+        with sqlite_session_factory() as sess:
+            create_research_task(
+                sess,
+                TaskCreateRequest(
+                    query="运行中任务",
+                    idempotency_key="trunc-active-1",
+                    thread_id=tid,
+                ),
+            )
+
+        conflict_resp = portfolio_client.post(
+            f"/api/v1/tasks/threads/{tid}/truncate",
+            json={"keep_turns": 0},
+        )
+        assert conflict_resp.status_code == 409
+    finally:
+        manager.configure(session_factory=None, dispatcher=None)
