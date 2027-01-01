@@ -25,6 +25,11 @@ from fin_arbiter.memory.playbook import (
     rollback_playbook_rule,
     update_playbook_rule,
 )
+from fin_arbiter.memory.scheduler import (
+    AutoSettleLastResult,
+    AutoSettleStatusResponse,
+    get_evolution_scheduler,
+)
 from fin_arbiter.memory.schema import (
     AgentMemoryResponse,
     BatchSettleRequest,
@@ -44,6 +49,7 @@ from fin_arbiter.memory.schema import (
     PlaybookStatus,
     PlaybookUpdateRequest,
     ReflectionGenerateRequest,
+    ReflectionType,
     SettlementCreateRequest,
 )
 from fin_arbiter.memory.service import (
@@ -94,13 +100,56 @@ def list_memories_endpoint(
     status_filter: Annotated[
         MemoryStatus | None, Query(alias="status", description="状态过滤")
     ] = None,
-    limit: Annotated[int, Query(ge=1, le=100, description="分页条数限制")] = 20,
+    stock_code: Annotated[str | None, Query(description="标的代码过滤")] = None,
+    reflection_type: Annotated[
+        ReflectionType | None, Query(description="复盘类型过滤（ANALYZED / FACT_ONLY）")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=200, description="分页条数限制")] = 20,
     offset: Annotated[int, Query(ge=0, description="分页偏移量")] = 0,
 ) -> ApiResponse[list[AgentMemoryResponse]]:
     """分页查询观察与反思记忆列表。"""
+    norm_code = None
+    if stock_code:
+        try:
+            norm_code = normalize_stock_code(stock_code)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
     with _map_memory_errors():
         data = list_memories(
-            session, decision_id=decision_id, status=status_filter, limit=limit, offset=offset
+            session,
+            decision_id=decision_id,
+            status=status_filter,
+            stock_code=norm_code,
+            reflection_type=reflection_type,
+            limit=limit,
+            offset=offset,
+        )
+    return ApiResponse(data=data)
+
+
+@router.get("/auto-settle/status", response_model=ApiResponse[AutoSettleStatusResponse])
+def get_auto_settle_status_endpoint(
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[AutoSettleStatusResponse]:
+    """查询每日盘后自动结算调度状态与上次运行摘要。"""
+    with _map_memory_errors():
+        data = get_evolution_scheduler().get_status(session=session)
+    return ApiResponse(data=data)
+
+
+@router.post("/auto-settle/run", response_model=ApiResponse[AutoSettleLastResult | None])
+def run_auto_settle_now_endpoint(
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[AutoSettleLastResult | None]:
+    """手动立即触发一次完整进化结算并刷新上次运行摘要。"""
+    with _map_memory_errors(), session.begin():
+        data = get_evolution_scheduler().tick_sync(
+            session=session,
+            force=True,
+            trigger="MANUAL",
         )
     return ApiResponse(data=data)
 
