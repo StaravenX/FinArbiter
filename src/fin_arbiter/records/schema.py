@@ -6,9 +6,9 @@ import uuid
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.research.data.market_data import normalize_stock_code
@@ -185,6 +185,7 @@ class AccountValuationPosition(BaseModel):
     """单只标的估值与持仓明细。"""
 
     stock_code: str = Field(..., description="标的代码")
+    stock_name: str | None = Field(default=None, description="标的中文简称")
     quantity: int = Field(..., description="当前持仓股数")
     average_cost: Decimal = Field(..., description="加权持仓成本单价")
     remaining_total_cost: Decimal = Field(..., description="剩余总成本基准")
@@ -196,6 +197,18 @@ class AccountValuationPosition(BaseModel):
     quote_source: str | None = Field(default=None, description="行情数据源标识")
     trade_date: str | None = Field(default=None, description="行情交易日期")
     sellable_shares: int = Field(default=0, ge=0, description="保守估算可卖股数")
+    latest_decision_id: uuid.UUID | None = Field(default=None, description="最近一次研判档案 ID")
+    latest_decision_rating: str | None = Field(default=None, description="最近一次研判评级")
+    latest_decision_at: datetime | None = Field(default=None, description="最近一次研判时间")
+    stop_loss_price: Decimal | None = Field(default=None, description="最近研判防守止损价")
+    target_profit_price: Decimal | None = Field(default=None, description="最近研判目标止盈价")
+    risk_alert_level: Literal[
+        "STOP_LOSS_BREACHED",
+        "STOP_LOSS_NEAR",
+        "TARGET_PROFIT_HIT",
+        "TARGET_PROFIT_NEAR",
+    ] | None = Field(default=None, description="持仓风控预警级别")
+    risk_alert_message: str | None = Field(default=None, description="持仓风控预警说明")
 
 
 class AccountPositionsSnapshot(BaseModel):
@@ -207,8 +220,12 @@ class AccountPositionsSnapshot(BaseModel):
     account_version: int = Field(..., description="账本版本号")
     cash: Decimal = Field(..., description="可用资金")
     positions: list[AccountValuationPosition] = Field(default_factory=list, description="持仓估值明细列表")
+    total_cost: Decimal = Field(default=Decimal(0), description="持仓总剩余成本")
     total_market_value: Decimal | None = Field(default=None, description="持仓总市值")
     total_equity: Decimal | None = Field(default=None, description="账户总权益")
+    total_unrealized_pnl: Decimal | None = Field(default=None, description="持仓总浮动盈亏")
+    total_unrealized_pnl_pct: Decimal | None = Field(default=None, description="持仓总浮动盈亏率 (%)")
+    total_realized_pnl: Decimal = Field(default=Decimal(0), description="累计已实现盈亏")
     valuation_complete: bool = Field(default=True, description="全持仓估值与日期是否完整")
     as_of: datetime | None = Field(default=None, description="数据切片业务时刻")
 
@@ -299,3 +316,118 @@ class ResearchArchiveDetail(BaseModel):
         res = ensure_utc(v)
         assert res is not None
         return res
+
+
+class ArchiveStatsResponse(BaseModel):
+    """投研与决策档案全量统计摘要（按当前筛选条件汇总）。"""
+
+    decision_total: int = 0
+    decision_bullish: int = 0
+    decision_watch: int = 0
+    decision_high_risk: int = 0
+    research_total: int = 0
+    research_unique_stocks: int = 0
+    research_linked_decisions: int = 0
+    research_latest_at: datetime | None = None
+
+    @field_validator("research_latest_at")
+    @classmethod
+    def normalize_latest_at(cls, v: datetime | None) -> datetime | None:
+        return ensure_utc(v)
+
+
+class QuoteHintResponse(BaseModel):
+    """股票最新参考价与名称提示。"""
+
+    stock_code: str
+    stock_name: str | None = None
+    latest_price: Decimal | None = None
+    trade_date: str | None = None
+
+
+class ParseEntriesRequest(BaseModel):
+    """自然语言、交割单文本或持仓/交割单截图解析分录请求。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(default="", max_length=8000, description="记账自然语言描述或交割单文本")
+    images: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description="持仓页或交割单截图 Base64 Data URL 列表（最多 4 张）",
+    )
+
+    @model_validator(mode="after")
+    def validate_text_or_images(self) -> ParseEntriesRequest:
+        if not self.text.strip() and not self.images:
+            raise ValueError("请输入记账文本或上传至少一张截图")
+        return self
+
+
+class CandidateDecisionOption(BaseModel):
+    """与流水同标的的可关联研判档案摘要。"""
+
+    id: uuid.UUID
+    stock_code: str
+    rating: str
+    completed_at: datetime | None = None
+    stop_loss_price: Decimal | None = None
+    target_profit_price: Decimal | None = None
+
+    @field_validator("completed_at")
+    @classmethod
+    def normalize_completed_at(cls, v: datetime | None) -> datetime | None:
+        return ensure_utc(v)
+
+
+class ParsedEntryDraft(BaseModel):
+    """解析出的单条分录预览草案。"""
+
+    kind: LedgerEntryKind
+    stock_code: str | None = None
+    stock_name: str | None = None
+    price: Decimal | None = None
+    quantity: int | None = Field(default=None, gt=0)
+    amount: Decimal | None = None
+    fees: Decimal = Field(default=Decimal(0))
+    occurred_at: datetime | None = None
+    note: str | None = None
+    suggested_decision_id: uuid.UUID | None = Field(
+        default=None, description="系统自动匹配的最近同标的研判档案 ID"
+    )
+    candidate_decisions: list[CandidateDecisionOption] = Field(
+        default_factory=list, description="同标的可选历史研判档案列表"
+    )
+
+
+class ParseEntriesResponse(BaseModel):
+    """文本解析分录预览响应。"""
+
+    entries: list[ParsedEntryDraft] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AccountEquityCurvePoint(BaseModel):
+    """账户单日收盘净值点。"""
+
+    trade_date: str
+    total_equity: float
+    cash: float
+    market_value: float
+    cum_return_pct: float
+    benchmark_return_pct: float | None = None
+    drawdown_pct: float
+
+
+class AccountEquityCurveResponse(BaseModel):
+    """账户基于不可变流水与历史日线动态核算的收盘净值曲线。"""
+
+    account_id: uuid.UUID
+    start_date: str | None = None
+    end_date: str | None = None
+    trading_days: int = 0
+    total_return_pct: float | None = None
+    benchmark_return_pct: float | None = None
+    excess_return_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    points: list[AccountEquityCurvePoint] = Field(default_factory=list)

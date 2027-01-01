@@ -174,8 +174,12 @@ def build_account_valuation_snapshot(
             account_version=account.version,
             cash=cash,
             positions=[],
+            total_cost=Decimal(0),
             total_market_value=Decimal(0),
             total_equity=cash,
+            total_unrealized_pnl=Decimal(0),
+            total_unrealized_pnl_pct=Decimal(0),
+            total_realized_pnl=replay_res.total_realized_pnl,
             valuation_complete=True,
             as_of=as_of_utc,
         )
@@ -184,11 +188,15 @@ def build_account_valuation_snapshot(
     pos_snapshots: list[AccountValuationPosition] = []
     market_values: list[Decimal] = []
     has_incomplete_quote = False
+    total_cost = quantize_8(
+        sum((p.remaining_total_cost for p in held_positions.values()), start=Decimal(0))
+    )
 
     for code, pos in sorted(held_positions.items()):
         quote = quotes.get(code)
         sellable = estimate_sellable_shares(entries, code, pos.quantity, as_of=as_of_utc)
 
+        stock_name: str | None = None
         current_px: Decimal | None = None
         market_val: Decimal | None = None
         unrealized: Decimal | None = None
@@ -197,6 +205,8 @@ def build_account_valuation_snapshot(
         t_date: str | None = None
 
         if quote and quote.get("price") is not None and quote["price"] > 0 and quote.get("trade_date"):
+            raw_name = str(quote.get("stock_name") or "").strip()
+            stock_name = raw_name or None
             current_px = Decimal(str(quote["price"]))
             market_val = quantize_8(Decimal(pos.quantity) * current_px)
             market_values.append(market_val)
@@ -216,6 +226,7 @@ def build_account_valuation_snapshot(
         pos_snapshots.append(
             AccountValuationPosition(
                 stock_code=code,
+                stock_name=stock_name,
                 quantity=pos.quantity,
                 average_cost=pos.average_cost,
                 remaining_total_cost=pos.remaining_total_cost,
@@ -230,6 +241,8 @@ def build_account_valuation_snapshot(
             )
         )
 
+    total_unrealized_pnl: Decimal | None = None
+    total_unrealized_pnl_pct: Decimal | None = None
     if has_incomplete_quote:
         total_market_val = None
         total_equity = None
@@ -237,6 +250,16 @@ def build_account_valuation_snapshot(
     else:
         total_market_val = quantize_8(sum(market_values, start=Decimal(0)))
         total_equity = quantize_8(cash + total_market_val)
+        total_unrealized_pnl = quantize_8(total_market_val - total_cost)
+        if total_cost > 0:
+            with decimal.localcontext() as ctx:
+                ctx.prec = 38
+                ctx.rounding = decimal.ROUND_HALF_UP
+                total_unrealized_pnl_pct = quantize_8(
+                    (total_unrealized_pnl / total_cost) * Decimal(100)
+                )
+        else:
+            total_unrealized_pnl_pct = Decimal(0)
         valuation_complete = True
         if total_equity > 0:
             for p in pos_snapshots:
@@ -250,8 +273,12 @@ def build_account_valuation_snapshot(
         account_version=account.version,
         cash=cash,
         positions=pos_snapshots,
+        total_cost=total_cost,
         total_market_value=total_market_val,
         total_equity=total_equity,
+        total_unrealized_pnl=total_unrealized_pnl,
+        total_unrealized_pnl_pct=total_unrealized_pnl_pct,
+        total_realized_pnl=replay_res.total_realized_pnl,
         valuation_complete=valuation_complete,
         as_of=as_of_utc,
     )
@@ -399,13 +426,13 @@ def check_execution_constraints(
         if required_cash > snapshot.cash:
             return _make_check(
                 ExecutionCheckStatus.BLOCKED,
-                f"增配所需资金 ({required_cash} 元) 超出账户可用现金 ({snapshot.cash} 元)",
+                f"增配所需资金 ({required_cash:,.2f} 元) 超出账户可用现金 ({snapshot.cash:,.2f} 元)",
                 snapshot=snapshot,
                 required_cash=required_cash,
             )
         return _make_check(
             ExecutionCheckStatus.PASSED,
-            f"增配资金校验通过: 所需资金 {required_cash} 元 <= 可用现金 {snapshot.cash} 元",
+            f"增配资金校验通过: 所需资金 {required_cash:,.2f} 元 <= 可用现金 {snapshot.cash:,.2f} 元",
             snapshot=snapshot,
             required_cash=required_cash,
         )
@@ -460,5 +487,5 @@ def check_aggregate_cash_constraints(
             r.execution_check.status = ExecutionCheckStatus.BLOCKED
             r.execution_check.reasons.insert(
                 0,
-                f"多标的合并增配所需总资金 ({total_cash_needed} 元) 超出账户可用现金 ({available_cash} 元)",
+                f"多标的合并增配所需总资金 ({total_cash_needed:,.2f} 元) 超出账户可用现金 ({available_cash:,.2f} 元)",
             )

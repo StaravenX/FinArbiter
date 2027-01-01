@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from fin_arbiter.agent.schema import ArchiveReceipt, ArchiveReceiptStatus, DispatchResponse
@@ -18,6 +18,7 @@ from fin_arbiter.core.database import get_session_factory
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive, LedgerEntry, ResearchArchive
 from fin_arbiter.records.schema import (
+    ArchiveStatsResponse,
     DecisionArchiveDetail,
     DecisionArchiveSummary,
     LinkedTradeDetail,
@@ -395,3 +396,88 @@ def get_decision_trades(
         )
         for e in entries
     ]
+
+
+def get_archive_stats(
+    session: Session,
+    *,
+    stock_code: str | None = None,
+    rating: str | None = None,
+    completed_from: datetime | None = None,
+    completed_to: datetime | None = None,
+) -> ArchiveStatsResponse:
+    """按筛选条件统计全量决策档案与研究档案汇总指标。"""
+    dec_stmt = (
+        select(DecisionArchive.rating, func.count(DecisionArchive.id))
+        .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
+        .group_by(DecisionArchive.rating)
+    )
+    if stock_code:
+        dec_stmt = dec_stmt.where(DecisionArchive.stock_code == stock_code)
+    if rating:
+        dec_stmt = dec_stmt.where(DecisionArchive.rating == rating)
+    if completed_from is not None:
+        dec_stmt = dec_stmt.where(ResearchArchive.completed_at >= ensure_utc(completed_from))
+    if completed_to is not None:
+        dec_stmt = dec_stmt.where(ResearchArchive.completed_at <= ensure_utc(completed_to))
+
+    dec_total = dec_bullish = dec_watch = dec_high_risk = 0
+    for r_label, cnt in session.execute(dec_stmt).all():
+        n = int(cnt)
+        dec_total += n
+        if r_label in ("STRONG_BUY", "BUY"):
+            dec_bullish += n
+        elif r_label in ("WATCH", "HOLD"):
+            dec_watch += n
+        elif r_label in ("HIGH_RISK_AVOID", "REDUCE"):
+            dec_high_risk += n
+
+    res_stmt = select(
+        ResearchArchive.id,
+        ResearchArchive.stock_codes,
+        ResearchArchive.completed_at,
+    )
+    if completed_from is not None:
+        res_stmt = res_stmt.where(ResearchArchive.completed_at >= ensure_utc(completed_from))
+    if completed_to is not None:
+        res_stmt = res_stmt.where(ResearchArchive.completed_at <= ensure_utc(completed_to))
+    is_pg = session.bind is not None and session.bind.dialect.name == "postgresql"
+    if stock_code and is_pg:
+        res_stmt = res_stmt.where(ResearchArchive.stock_codes.contains([stock_code]))
+
+    res_rows = session.execute(res_stmt).all()
+    if stock_code and not is_pg:
+        res_rows = [r for r in res_rows if stock_code in (r[1] or [])]
+
+    res_ids = [r[0] for r in res_rows]
+    unique_stocks: set[str] = set()
+    latest_at: datetime | None = None
+    for _, codes, comp_at in res_rows:
+        for code in codes or []:
+            if code:
+                unique_stocks.add(str(code))
+        norm_comp = ensure_utc(comp_at)
+        if norm_comp is not None and (latest_at is None or norm_comp > latest_at):
+            latest_at = norm_comp
+
+    linked_decisions = 0
+    if res_ids:
+        linked_decisions = int(
+            session.execute(
+                select(func.count(DecisionArchive.id)).where(
+                    DecisionArchive.research_id.in_(res_ids)
+                )
+            ).scalar()
+            or 0
+        )
+
+    return ArchiveStatsResponse(
+        decision_total=dec_total,
+        decision_bullish=dec_bullish,
+        decision_watch=dec_watch,
+        decision_high_risk=dec_high_risk,
+        research_total=len(res_rows),
+        research_unique_stocks=len(unique_stocks),
+        research_linked_decisions=linked_decisions,
+        research_latest_at=latest_at,
+    )

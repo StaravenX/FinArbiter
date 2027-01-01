@@ -5,9 +5,10 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from fin_arbiter.backtest.models import BacktestRun
 from fin_arbiter.records.ledger import LedgerReplayError, ensure_utc, replay_ledger
 from fin_arbiter.records.models import (
     DecisionArchive,
@@ -65,6 +66,31 @@ def list_accounts(session: Session) -> list[PortfolioAccount]:
         .scalars()
         .all()
     )
+
+
+def delete_account(session: Session, account_id: uuid.UUID) -> None:
+    """删除投资组合账户及其全部账本分录，解绑关联的历史档案与回测记录。"""
+    account = get_account(session, account_id)
+    session.execute(
+        update(DecisionArchive)
+        .where(DecisionArchive.account_id == account.id)
+        .values(account_id=None)
+    )
+    session.execute(
+        update(BacktestRun)
+        .where(BacktestRun.source_account_id == account.id)
+        .values(source_account_id=None)
+    )
+    # 先删除冲正分录，避免触碰 reverses_entry_id 的 RESTRICT 外键约束
+    session.execute(
+        delete(LedgerEntry).where(
+            LedgerEntry.account_id == account.id,
+            LedgerEntry.reverses_entry_id.is_not(None),
+        )
+    )
+    session.execute(delete(LedgerEntry).where(LedgerEntry.account_id == account.id))
+    session.delete(account)
+    session.flush()
 
 
 def _validate_decision_link(

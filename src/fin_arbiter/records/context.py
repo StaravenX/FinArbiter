@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from fin_arbiter.core.config import settings
@@ -152,24 +152,39 @@ def resolve_account_binding(
     price_provider: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None,
     as_of: datetime | None = None,
 ) -> AccountBinding:
-    """加载指定账户与账本分录并构建不可变估值快照绑定。"""
+    """加载指定账户与账本分录并构建不可变估值快照绑定；未指定账户时自动选择最新可用账户。"""
     raw_acc_id = account_id or settings.portfolio_account_id
-    if not raw_acc_id or not str(raw_acc_id).strip():
-        raise AccountConfigurationError("PORTFOLIO_ACCOUNT_ID 未配置")
-    try:
-        acc_uuid = uuid.UUID(str(raw_acc_id).strip())
-    except ValueError as exc:
-        raise AccountConfigurationError("PORTFOLIO_ACCOUNT_ID 格式必须为合法 UUID") from exc
+    acc_uuid: uuid.UUID | None = None
+    if raw_acc_id and str(raw_acc_id).strip():
+        try:
+            acc_uuid = uuid.UUID(str(raw_acc_id).strip())
+        except ValueError as exc:
+            raise AccountConfigurationError("PORTFOLIO_ACCOUNT_ID 格式必须为合法 UUID") from exc
 
     effective_as_of = as_of or datetime.now(UTC)
     db_gen = get_db_session()
     db_session = next(db_gen)
     try:
-        account = db_session.execute(
-            select(PortfolioAccount).where(PortfolioAccount.id == acc_uuid)
-        ).scalar_one_or_none()
-        if account is None:
-            raise BoundAccountNotFoundError("绑定账户不存在")
+        if acc_uuid is not None:
+            account = db_session.execute(
+                select(PortfolioAccount).where(PortfolioAccount.id == acc_uuid)
+            ).scalar_one_or_none()
+            if account is None:
+                raise BoundAccountNotFoundError("绑定账户不存在")
+        else:
+            mode_rank = case(
+                (PortfolioAccount.mode == "REAL", 0),
+                (PortfolioAccount.mode == "SIMULATION", 1),
+                else_=2,
+            )
+            account = db_session.execute(
+                select(PortfolioAccount)
+                .order_by(mode_rank.asc(), PortfolioAccount.created_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if account is None:
+                raise AccountConfigurationError("未找到可用的持仓账户，请先在「持仓账本」创建账户")
+            acc_uuid = account.id
 
         entries = list(
             db_session.execute(

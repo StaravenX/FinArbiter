@@ -198,3 +198,44 @@ def test_reversal_inherits_occurred_at_and_updates_snapshot(db_session: Session)
                 ]
             ),
         )
+
+
+def test_delete_account_with_reversals_and_missing_id(db_session):
+    from fin_arbiter.records.accounts import AccountNotFoundError, delete_account, list_accounts
+
+    acc = create_account(
+        db_session,
+        CreateAccountRequest(name="待删除账户", mode=AccountMode.SIMULATION),
+    )
+    _, _, entries = record_entries(
+        db_session,
+        acc.id,
+        RecordEntriesRequest(
+            entries=[
+                LedgerEntryCreateRequest(kind=LedgerEntryKind.DEPOSIT, amount=Decimal(10000)),
+                LedgerEntryCreateRequest(
+                    kind=LedgerEntryKind.BUY,
+                    stock_code="600519",
+                    price=Decimal(10),
+                    quantity=100,
+                ),
+            ]
+        ),
+    )
+    record_entries(
+        db_session,
+        acc.id,
+        RecordEntriesRequest(
+            entries=[
+                LedgerEntryCreateRequest(
+                    kind=LedgerEntryKind.REVERSAL,
+                    reverses_entry_id=entries[1].id,
+                )
+            ]
+        ),
+    )
+
+    delete_account(db_session, acc.id)
+    assert all(item.id != acc.id for item in list_accounts(db_session))
+    with pytest.raises(AccountNotFoundError):
+        delete_account(db_session, acc.id)

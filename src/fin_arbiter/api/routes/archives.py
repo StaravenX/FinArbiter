@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from fin_arbiter.api.dto.base import ApiResponse
 from fin_arbiter.api.routes.portfolio import _map_portfolio_errors, get_portfolio_db
 from fin_arbiter.records.archives import (
+    get_archive_stats,
     get_decision,
     get_decision_trades,
     get_research,
@@ -19,6 +20,7 @@ from fin_arbiter.records.archives import (
     list_researches,
 )
 from fin_arbiter.records.schema import (
+    ArchiveStatsResponse,
     DecisionArchiveDetail,
     DecisionArchiveSummary,
     LinkedTradeDetail,
@@ -49,6 +51,28 @@ def _validate_time_and_code(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+
+@router.get("/stats", response_model=ApiResponse[ArchiveStatsResponse])
+def get_archive_stats_endpoint(
+    session: Annotated[Session, Depends(get_portfolio_db)],
+    stock_code: Annotated[str | None, Query(description="标的代码过滤")] = None,
+    rating: Annotated[str | None, Query(description="评级动作过滤")] = None,
+    completed_from: Annotated[datetime | None, Query(description="完成时间下限")] = None,
+    completed_to: Annotated[datetime | None, Query(description="完成时间上限")] = None,
+) -> ApiResponse[ArchiveStatsResponse]:
+    """统计当前筛选条件下的全量投研与决策档案汇总指标。"""
+    norm_code = _validate_time_and_code(stock_code, completed_from, completed_to)
+    norm_rating = rating.strip().upper() if rating else None
+    with _map_portfolio_errors():
+        stats = get_archive_stats(
+            session=session,
+            stock_code=norm_code,
+            rating=norm_rating,
+            completed_from=completed_from,
+            completed_to=completed_to,
+        )
+    return ApiResponse(data=stats)
 
 
 @router.get("/research", response_model=ApiResponse[list[ResearchArchiveSummary]])
