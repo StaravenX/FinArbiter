@@ -8,6 +8,7 @@
   <p><strong>面向 A 股市场的多智能体金融投研与决策仲裁系统</strong></p>
 
   <p>
+    <a href="https://github.com/StaravenX/FinArbiter/actions/workflows/ci.yml"><img src="https://github.com/StaravenX/FinArbiter/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-%3E%3D3.12-3776AB?logo=python&logoColor=white" alt="Python >=3.12" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/FastAPI-%3E%3D0.115-009688?logo=fastapi&logoColor=white" alt="FastAPI" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/LangGraph-%3E%3D1.0-1C3C3C?logo=langgraph&logoColor=white" alt="LangGraph" /></a>

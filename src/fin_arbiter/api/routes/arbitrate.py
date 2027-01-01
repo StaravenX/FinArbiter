@@ -5,6 +5,7 @@
 
 import logging
 from collections.abc import AsyncGenerator
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -29,8 +30,8 @@ def get_arbiter() -> FinArbiter:
 
 @router.post("/stream")
 async def arbitrate_stock_stream(
-        req: ArbitrateRequest,
-        arbiter: FinArbiter = Depends(get_arbiter),
+    req: ArbitrateRequest,
+    arbiter: Annotated[FinArbiter, Depends(get_arbiter)],
 ) -> StreamingResponse:
     """SSE 流式综合评估接口。
 
@@ -54,7 +55,7 @@ async def arbitrate_stock_stream(
 @router.post("", response_model=ApiResponse[ArbitrationResult])
 async def arbitrate_stock_sync(
     req: ArbitrateRequest,
-    arbiter: FinArbiter = Depends(get_arbiter),
+    arbiter: Annotated[FinArbiter, Depends(get_arbiter)],
 ) -> ApiResponse[ArbitrationResult]:
     """同步综合评估接口。
 
@@ -67,7 +68,7 @@ async def arbitrate_stock_sync(
         )
         return ApiResponse(code=200, message="综合评估执行完毕", data=result)
     except Exception as exc:
-        logger.exception("执行股票 %s 综合评估异常: %s", req.ticker, exc)
+        logger.exception("执行股票 %s 综合评估异常", req.ticker)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"综合评估执行失败: {exc}",
@@ -82,7 +83,7 @@ async def _sse_stream_adapter(
         async for event in event_generator:
             yield f"data: {event.model_dump_json()}\n\n"
     except Exception as exc:
-        logger.exception("SSE 流式综合评估执行异常: %s", exc)
+        logger.exception("SSE 流式综合评估执行异常")
         err_event = ArbitrateStreamEvent(
             event="error",
             stage="执行异常",
