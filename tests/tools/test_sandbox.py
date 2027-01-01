@@ -179,6 +179,7 @@ def test_run_python_analysis_validation_and_partial_warning(tmp_path: Path):
             stock_codes=["600519"],
             output_dir=tmp_path,
             kline_fetcher=MagicMock(side_effect=RuntimeError("network error")),
+            command_runner=MagicMock(),
         )
 
     def _partial_kline(code: str, **_kwargs):
@@ -366,3 +367,83 @@ async def test_tool_executor_run_python_analysis_success_and_unavailable():
     )
     assert "【隔离计算沙箱不可用】" in summary
     assert artifact is None
+
+
+def test_docker_precheck_fails_fast_before_fetching_market_data(monkeypatch, tmp_path: Path):
+    """未检测到 Docker 或镜像缺失时，前置快速失败且不触发行情数据拉取。"""
+    kline_fetcher = MagicMock(return_value=_sample_kline_df())
+    monkeypatch.setattr("fin_arbiter.research.sandbox.shutil.which", lambda _name: None)
+
+    with pytest.raises(SandboxUnavailableError, match="未检测到 docker CLI"):
+        run_python_analysis(
+            "print(1)",
+            stock_codes=["600519"],
+            output_dir=tmp_path / "out",
+            mode="docker",
+            kline_fetcher=kline_fetcher,
+        )
+    kline_fetcher.assert_not_called()
+
+    monkeypatch.setattr("fin_arbiter.research.sandbox.shutil.which", lambda _name: "/usr/bin/docker")
+    monkeypatch.setattr(
+        "fin_arbiter.research.sandbox.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=args[0],
+            returncode=1,
+            stdout="",
+            stderr="Error: No such image: fin-arbiter-sandbox:latest",
+        ),
+    )
+    with pytest.raises(SandboxUnavailableError, match="镜像不存在"):
+        run_python_analysis(
+            "print(1)",
+            stock_codes=["600519"],
+            output_dir=tmp_path / "out",
+            mode="docker",
+            kline_fetcher=kline_fetcher,
+        )
+    kline_fetcher.assert_not_called()
+
+
+def test_local_sandbox_mode_executes_script_and_isolates_env(monkeypatch, tmp_path: Path):
+    """验证 SANDBOX_MODE=local 子进程隔离环境变量、映射 /data 与 /output 并产出图表。"""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+
+    script = """
+import json
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
+
+assert "OPENAI_API_KEY" not in os.environ
+assert "DATABASE_URL" not in os.environ
+
+with open("/data/manifest.json", "r", encoding="utf-8") as f:
+    manifest = json.load(f)
+df = pd.read_csv("/data/kline_600519.csv")
+last_close = float(df["close"].iloc[-1])
+
+plt.figure(figsize=(3, 2))
+plt.plot(df["close"].tolist())
+plt.savefig("/output/trend.png")
+plt.close()
+
+with open("/output/result.json", "w", encoding="utf-8") as f:
+    json.dump({"last_close": last_close, "rows": len(df), "has_manifest": "600519" in manifest["klines"]}, f)
+print("local_ok")
+"""
+    res = run_python_analysis(
+        script,
+        title="本地子进程测试",
+        stock_codes=["600519"],
+        output_dir=tmp_path / "charts",
+        mode="local",
+        kline_fetcher=lambda code, days=250, adjust="qfq": _sample_kline_df(),
+    )
+    assert res.status == "SUCCEEDED", f"stderr={res.stderr}"
+    assert "local_ok" in res.stdout
+    assert res.structured_output == {"last_close": 1525.0, "rows": 2, "has_manifest": True}
+    assert len(res.charts) == 1
+    assert res.charts[0].filename.endswith("_trend.png")
+    assert Path(res.charts[0].path).is_file()

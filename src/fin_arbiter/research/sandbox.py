@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -38,9 +40,7 @@ _CHART_MIME_TYPES: dict[str, Literal["image/png", "image/svg+xml"]] = {
     ".png": "image/png",
     ".svg": "image/svg+xml",
 }
-_SANDBOX_BUILD_HINT = (
-    "docker build -f docker/sandbox.Dockerfile -t fin-arbiter-sandbox:latest ."
-)
+_SANDBOX_BUILD_HINT = "docker build -f docker/sandbox.Dockerfile -t fin-arbiter-sandbox:latest ."
 _HOST_ENV_ALLOWLIST = (
     "PATH",
     "DOCKER_HOST",
@@ -86,6 +86,34 @@ except Exception:
 
 os.chdir("/output")
 runpy.run_path("/data/_script.py", run_name="__main__")
+"""
+
+_LOCAL_RUNNER_TEMPLATE = """import os
+import runpy
+from pathlib import Path
+
+os.environ.setdefault("MPLCONFIGDIR", {mpl_dir!r})
+Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams["font.sans-serif"] = [
+        "WenQuanYi Zen Hei",
+        "Noto Sans CJK SC",
+        "Microsoft YaHei",
+        "SimHei",
+        "DejaVu Sans",
+    ]
+    plt.rcParams["axes.unicode_minus"] = False
+except Exception:
+    pass
+
+os.chdir({output_dir!r})
+runpy.run_path({script_path!r}, run_name="__main__")
 """
 
 
@@ -225,7 +253,7 @@ def _stage_datasets(
 
 
 def _stage_stock_data(
-    stock_codes: list[str] | None,
+    normalized_codes: list[str],
     kline_days: int,
     include_financials: bool,
     input_dir: Path,
@@ -236,12 +264,8 @@ def _stage_stock_data(
     fundamental_fetcher: Callable[..., Any],
     has_datasets: bool,
 ) -> None:
-    if not stock_codes:
+    if not normalized_codes:
         return
-
-    normalized_codes = list(dict.fromkeys(normalize_stock_code(code) for code in stock_codes))
-    if len(normalized_codes) > _MAX_STOCK_CODES:
-        raise ValueError(f"单次沙箱分析最多支持 {_MAX_STOCK_CODES} 只股票")
 
     staged_any_kline = False
     for code in normalized_codes:
@@ -286,6 +310,51 @@ def _stage_stock_data(
         raise ValueError("全部请求标的的行情数据预置失败，无法启动沙箱计算")
 
 
+def _rewrite_local_paths(code: str, input_dir: Path, output_dir: Path) -> str:
+    """将脚本中的 /data 与 /output 容器路径映射为当前临时隔离目录路径。"""
+    in_posix = input_dir.resolve().as_posix().rstrip("/")
+    out_posix = output_dir.resolve().as_posix().rstrip("/")
+    rewritten = code.replace("/data/", f"{in_posix}/").replace("/output/", f"{out_posix}/")
+    rewritten = re.sub(r'(["\'])/data\1', lambda m: f"{m.group(1)}{in_posix}{m.group(1)}", rewritten)
+    rewritten = re.sub(
+        r'(["\'])/output\1', lambda m: f"{m.group(1)}{out_posix}{m.group(1)}", rewritten
+    )
+    return rewritten
+
+
+def _ensure_docker_sandbox_ready(
+    image: str,
+    host_env: dict[str, str],
+) -> None:
+    """在拉取行情与预置数据之前快速检测 Docker CLI、守护进程与沙箱镜像。"""
+    if shutil.which("docker") is None:
+        raise SandboxUnavailableError(
+            f"未检测到 docker CLI，请安装并启动 Docker（{_SANDBOX_BUILD_HINT}），"
+            "或在配置中切换 SANDBOX_MODE=local"
+        )
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            env=host_env,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise SandboxUnavailableError(
+            f"未检测到 docker CLI，请安装并启动 Docker：{_SANDBOX_BUILD_HINT}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxUnavailableError("Docker 守护进程响应超时，请确认 Docker 服务正常运行") from exc
+
+    if proc.returncode != 0:
+        detail = _detect_docker_unavailable(proc.returncode, proc.stderr or "")
+        raise SandboxUnavailableError(
+            detail or f"未找到沙箱镜像 {image}，请执行：{_SANDBOX_BUILD_HINT}"
+        )
+
+
 def _stage_inputs(
     *,
     code: str,
@@ -294,16 +363,30 @@ def _stage_inputs(
     include_financials: bool,
     datasets: dict[str, Any] | None,
     input_dir: Path,
+    output_dir: Path,
     kline_fetcher: Callable[..., pd.DataFrame],
     fundamental_fetcher: Callable[..., Any],
+    mode: Literal["docker", "local"] = "docker",
+    before_fetch_hook: Callable[[], None] | None = None,
 ) -> tuple[list[str], list[str]]:
     staged_files: list[str] = []
     warnings: list[str] = []
     manifest: dict[str, Any] = {"klines": {}, "fundamentals": {}, "datasets": {}}
 
     _stage_datasets(datasets, input_dir, manifest, staged_files)
+    normalized_codes = (
+        list(dict.fromkeys(normalize_stock_code(c) for c in stock_codes))
+        if stock_codes
+        else []
+    )
+    if len(normalized_codes) > _MAX_STOCK_CODES:
+        raise ValueError(f"单次沙箱分析最多支持 {_MAX_STOCK_CODES} 只股票")
+
+    if before_fetch_hook is not None:
+        before_fetch_hook()
+
     _stage_stock_data(
-        stock_codes,
+        normalized_codes,
         kline_days,
         include_financials,
         input_dir,
@@ -315,13 +398,35 @@ def _stage_inputs(
         has_datasets=bool(datasets),
     )
 
+    if mode == "local":
+        in_posix = input_dir.resolve().as_posix().rstrip("/")
+        for kline_meta in manifest["klines"].values():
+            kline_meta["path"] = str(kline_meta["path"]).replace("/data/", f"{in_posix}/")
+        manifest["fundamentals"] = {
+            k: str(v).replace("/data/", f"{in_posix}/")
+            for k, v in manifest["fundamentals"].items()
+        }
+        manifest["datasets"] = {
+            k: str(v).replace("/data/", f"{in_posix}/")
+            for k, v in manifest["datasets"].items()
+        }
+        script_text = _rewrite_local_paths(code, input_dir, output_dir)
+        runner_text = _LOCAL_RUNNER_TEMPLATE.format(
+            mpl_dir=str((output_dir.parent / ".mpl").resolve()),
+            output_dir=str(output_dir.resolve()),
+            script_path=str((input_dir / "_script.py").resolve()),
+        )
+    else:
+        script_text = code
+        runner_text = _CONTAINER_RUNNER_CODE
+
     (input_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     staged_files.append("/data/manifest.json")
-    (input_dir / "_script.py").write_text(code, encoding="utf-8")
-    (input_dir / "_runner.py").write_text(_CONTAINER_RUNNER_CODE, encoding="utf-8")
+    (input_dir / "_script.py").write_text(script_text, encoding="utf-8")
+    (input_dir / "_runner.py").write_text(runner_text, encoding="utf-8")
     return staged_files, warnings
 
 
@@ -448,16 +553,20 @@ def run_python_analysis(
     timeout_seconds: int | None = None,
     output_dir: str | Path | None = None,
     image: str | None = None,
+    mode: Literal["docker", "local"] | None = None,
     kline_fetcher: Callable[..., pd.DataFrame] | None = None,
     fundamental_fetcher: Callable[..., Any] | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> PythonAnalysisResult:
-    """在隔离 Docker 容器中执行 Python 数值计算或自定义图表绘制。"""
+    """在隔离沙箱（Docker 容器或受限本地子进程）中执行 Python 数值计算与图表绘制。"""
     if not code or not code.strip():
         raise ValueError("沙箱 Python 脚本不能为空")
 
     check_execution_active()
     started = time.perf_counter()
+
+    raw_mode = (mode or settings.sandbox_mode or "docker").strip().lower()
+    resolved_mode: Literal["docker", "local"] = "local" if raw_mode == "local" else "docker"
 
     effective_timeout = float(
         timeout_seconds if timeout_seconds is not None else settings.sandbox_timeout_seconds
@@ -475,6 +584,12 @@ def run_python_analysis(
     runner = command_runner or subprocess.run
     host_env = _minimal_host_env()
 
+    precheck_hook = (
+        (lambda: _ensure_docker_sandbox_ready(resolved_image, host_env))
+        if (resolved_mode == "docker" and command_runner is None)
+        else None
+    )
+
     with tempfile.TemporaryDirectory(prefix="fin_arbiter_sbx_") as tmp_root:
         root = Path(tmp_root)
         input_dir = root / "input"
@@ -489,16 +604,22 @@ def run_python_analysis(
             include_financials=include_financials,
             datasets=datasets,
             input_dir=input_dir,
+            output_dir=temp_output_dir,
             kline_fetcher=kline_fetcher or fetch_daily_kline,
             fundamental_fetcher=fundamental_fetcher or fetch_fundamental_fact,
+            mode=resolved_mode,
+            before_fetch_hook=precheck_hook,
         )
 
-        cmd = build_docker_run_command(
-            image=resolved_image,
-            container_name=container_name,
-            input_dir=input_dir,
-            output_dir=temp_output_dir,
-        )
+        if resolved_mode == "local":
+            cmd = [sys.executable, str((input_dir / "_runner.py").resolve())]
+        else:
+            cmd = build_docker_run_command(
+                image=resolved_image,
+                container_name=container_name,
+                input_dir=input_dir,
+                output_dir=temp_output_dir,
+            )
 
         check_execution_active()
         try:
@@ -511,11 +632,14 @@ def run_python_analysis(
                 check=False,
             )
         except FileNotFoundError as exc:
+            if resolved_mode == "local":
+                raise SandboxUnavailableError(f"无法启动本地 Python 沙箱子进程：{exc}") from exc
             raise SandboxUnavailableError(
-                f"未检测到 docker CLI，请安装并启动 Docker，然后构建镜像：{_SANDBOX_BUILD_HINT}"
+                f"未检测到 docker CLI，请安装并启动 Docker，然后获取镜像：{_SANDBOX_BUILD_HINT}"
             ) from exc
         except subprocess.TimeoutExpired as exc:
-            _force_remove_container(container_name, runner, host_env)
+            if resolved_mode == "docker":
+                _force_remove_container(container_name, runner, host_env)
             structured_output, charts = _collect_outputs(
                 temp_output_dir=temp_output_dir,
                 persist_dir=persist_dir,
@@ -529,7 +653,7 @@ def run_python_analysis(
                 exit_code=None,
                 stdout=_truncate_text(exc.stdout, _MAX_STDOUT_CHARS),
                 stderr=_truncate_text(exc.stderr, _MAX_STDERR_CHARS)
-                or f"沙箱计算超时（限制 {effective_timeout:.0f}s），容器已终止。",
+                or f"沙箱计算超时（限制 {effective_timeout:.0f}s），执行已终止。",
                 structured_output=structured_output,
                 charts=charts,
                 staged_files=staged_files,
@@ -539,7 +663,9 @@ def run_python_analysis(
 
         raw_stdout = proc.stdout or ""
         raw_stderr = proc.stderr or ""
-        if unavailable_msg := _detect_docker_unavailable(proc.returncode, raw_stderr):
+        if resolved_mode == "docker" and (
+            unavailable_msg := _detect_docker_unavailable(proc.returncode, raw_stderr)
+        ):
             raise SandboxUnavailableError(unavailable_msg)
 
         structured_output, charts = _collect_outputs(
@@ -583,8 +709,12 @@ def format_python_analysis_summary(result: PythonAnalysisResult) -> str:
         lines.append(f"标准输出:\n{result.stdout.strip()}")
     if result.charts:
         lines.append(
-            "生成图表:\n"
-            + "\n".join(f"- {c.filename} ({c.mime_type}, {c.size_bytes} bytes): {c.path}" for c in result.charts)
+            "生成图表（正文对应段落可直接原位嵌入以下 Markdown 图片语法）:\n"
+            + "\n".join(
+                f"- {c.filename} ({c.mime_type}, {c.size_bytes} bytes): {c.path} | "
+                f"Markdown: ![{result.title or c.filename}](/api/v1/dispatch/sandbox-charts/{quote(c.filename)})"
+                for c in result.charts
+            )
         )
     if result.stderr.strip():
         lines.append(f"标准错误:\n{result.stderr.strip()}")
