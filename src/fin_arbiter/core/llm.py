@@ -115,8 +115,11 @@ def get_chat_model(
     kwargs["timeout"] = effective_timeout
     if resolved_base_url:
         kwargs["base_url"] = resolved_base_url
-    if use_deep_creds and settings.deep_reasoning_effort:
-        kwargs["reasoning_effort"] = settings.deep_reasoning_effort
+    resolved_reasoning_effort = (
+        settings.deep_reasoning_effort if use_deep_creds else settings.quick_reasoning_effort
+    ).strip()
+    if resolved_reasoning_effort:
+        kwargs["reasoning_effort"] = resolved_reasoning_effort
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
     return _ReasoningChatOpenAI(**kwargs)
@@ -209,6 +212,7 @@ def generate_structured_output[T: BaseModel](
     max_tokens: int | None = None,
     model: BaseChatModel | ChatOpenAI | Any | None = None,
     validation_context: dict[str, Any] | None = None,
+    image_urls: list[str] | None = None,
 ) -> T:
     """使用 function calling 生成并校验 Pydantic 结构化输出，失败时反馈错误重试一次。"""
     llm = model or get_chat_model(
@@ -221,9 +225,18 @@ def generate_structured_output[T: BaseModel](
         method="function_calling",
         include_raw=True,
     )
+
+    def _build_user_content(text: str) -> str | list[dict[str, Any]]:
+        if not image_urls:
+            return text
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        for url in image_urls:
+            blocks.append({"type": "image_url", "image_url": {"url": url}})
+        return blocks
+
     messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
-        HumanMessage(content=user_prompt),
+        HumanMessage(content=_build_user_content(user_prompt)),
     ]
 
     last_error: Exception | None = None
@@ -277,7 +290,7 @@ def generate_structured_output[T: BaseModel](
                 messages = [
                     SystemMessage(content=system_prompt),
                     HumanMessage(
-                        content=(
+                        content=_build_user_content(
                             f"{user_prompt}\n\n"
                             f"【输出格式校验错误反馈】\n"
                             f"上一次生成未通过校验: {exc}。\n"

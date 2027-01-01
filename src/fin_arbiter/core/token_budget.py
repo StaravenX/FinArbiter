@@ -77,6 +77,9 @@ def estimate_message_token_parts(msg: Any) -> tuple[int, int]:
             if isinstance(item, str):
                 total += _count(item)
             elif isinstance(item, Mapping):
+                if item.get("type") == "image_url":
+                    total += 258
+                    continue
                 for key in ("text", "thinking", "reasoning"):
                     val = item.get(key)
                     if isinstance(val, str) and val:

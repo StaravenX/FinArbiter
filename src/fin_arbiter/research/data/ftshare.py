@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
-from fin_arbiter.core.config import settings
+from fin_arbiter.core.config import register_settings_listener, settings
 from fin_arbiter.core.execution import check_execution_active
 
 logger = logging.getLogger(__name__)
@@ -1441,3 +1441,4 @@ class FtShareClient:
 
 
 ftshare_client = FtShareClient()
+register_settings_listener(ftshare_client.clear_cache)

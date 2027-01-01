@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from fin_arbiter.core.config import settings
+from fin_arbiter.core.config import register_settings_listener, settings
 from fin_arbiter.core.execution import check_execution_active
 from fin_arbiter.research.data.ftshare import _normalize_date_str, _to_float, to_ftshare_symbol
 
@@ -363,3 +363,4 @@ class HithinkClient:
 
 
 hithink_client = HithinkClient()
+register_settings_listener(hithink_client.clear_cache)

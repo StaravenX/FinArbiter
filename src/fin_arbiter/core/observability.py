@@ -10,7 +10,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from fin_arbiter.core.config import settings
+from fin_arbiter.core.config import register_settings_listener, settings
 
 logger = logging.getLogger(__name__)
 
@@ -205,3 +205,6 @@ def shutdown_langfuse() -> None:
             client.flush()
     except Exception as exc:
         logger.warning("Langfuse 关闭清理异常，已忽略: %s", exc)
+
+
+register_settings_listener(reset_langfuse_client)
