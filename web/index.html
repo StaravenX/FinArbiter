@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#FAFAFA" />
+    <title>FinArbiter · 投研仲裁台</title>
+    <link id="app-favicon" rel="icon" type="image/svg+xml" href="/favicon-light.svg?v=2" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("finarbiter-theme");
+          var mode = saved === "dark" ? "dark" : "light";
+          var root = document.documentElement;
+          root.dataset.theme = mode;
+          root.classList.toggle("dark", mode === "dark");
+          root.style.colorScheme = mode;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", mode === "dark" ? "#141415" : "#FAFAFA");
+          var icon = document.getElementById("app-favicon");
+          if (icon) icon.setAttribute("href", mode === "dark" ? "/favicon.svg?v=2" : "/favicon-light.svg?v=2");
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,591 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* ==========================================================================
+   FinArbiter 设计系统双主题变量（Graphite 中性灰阶 + 钴蓝强调 + A 股红绿语义）
+   ========================================================================== */
+
+:root {
+  /* 核心表面与画布 */
+  --bg-canvas: #FAFAFA;
+  --bg-sidebar: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-surface-2: #F4F4F5;
+  --bg-hover: #ECECEE;
+  --bg-input: #FFFFFF;
+
+  /* 边界体系 */
+  --border-subtle: rgba(23, 23, 23, 0.08);
+  --border-strong: rgba(23, 23, 23, 0.14);
+  --border-accent: rgba(37, 99, 235, 0.28);
+  --border-gold: rgba(161, 98, 7, 0.30);
+
+  /* 分层投影（浅色柔和中性投影） */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.08);
+
+  /* 文字层级（严格三阶，所有角色 ≥ 4.5:1） */
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-muted: #66666B;
+
+  /* 单一主强调色（钴蓝） */
+  --accent: #2563EB;
+  --accent-hover: #1D4ED8;
+  --accent-soft: rgba(37, 99, 235, 0.08);
+
+  /* 中性/持有状态辅助色 */
+  --gold: #A16207;
+  --gold-deep: #854D0E;
+  --gold-soft: rgba(161, 98, 7, 0.09);
+
+  /* A 股与系统状态语义色 */
+  --bull: #DC2626;
+  --bull-soft: rgba(220, 38, 38, 0.08);
+  --bear: #15803D;
+  --bear-soft: rgba(21, 128, 61, 0.08);
+  --amber: #B45309;
+  --amber-soft: rgba(180, 83, 9, 0.09);
+
+  /* 交互辅助变量 */
+  --scrim-bg: rgba(23, 23, 23, 0.38);
+  --scrollbar-thumb: rgba(23, 23, 23, 0.16);
+  --scrollbar-thumb-hover: rgba(23, 23, 23, 0.30);
+  --selection-bg: rgba(37, 99, 235, 0.16);
+  --selection-text: #171717;
+  --shimmer-base: #F4F4F5;
+  --shimmer-peak: #E4E4E7;
+
+  /* 统一动效曲线 */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  --t-mid: 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #141415;
+  --bg-sidebar: #0F0F10;
+  --bg-surface: #19191B;
+  --bg-surface-2: #222225;
+  --bg-hover: #2A2A2E;
+  --bg-input: #141415;
+
+  --border-subtle: rgba(237, 237, 237, 0.08);
+  --border-strong: rgba(237, 237, 237, 0.15);
+  --border-accent: rgba(59, 130, 246, 0.36);
+  --border-gold: rgba(212, 161, 84, 0.34);
+
+  /* 深色主题以表面阶梯与细线建立景深，浮层仅保留柔和中性阴影 */
+  --shadow-card: none;
+  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.45);
+
+  --text-primary: #EDEDED;
+  --text-secondary: #A1A1A6;
+  --text-muted: #8E8E93;
+
+  --accent: #3B82F6;
+  --accent-hover: #60A5FA;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+
+  --gold: #D4A154;
+  --gold-deep: #B5843A;
+  --gold-soft: rgba(212, 161, 84, 0.14);
+
+  --bull: #E5484D;
+  --bull-soft: rgba(229, 72, 77, 0.14);
+  --bear: #4CC38A;
+  --bear-soft: rgba(76, 195, 138, 0.14);
+  --amber: #E5A956;
+  --amber-soft: rgba(229, 169, 86, 0.14);
+
+  --scrim-bg: rgba(0, 0, 0, 0.68);
+  --scrollbar-thumb: rgba(237, 237, 237, 0.16);
+  --scrollbar-thumb-hover: rgba(237, 237, 237, 0.30);
+  --selection-bg: rgba(59, 130, 246, 0.28);
+  --selection-text: #EDEDED;
+  --shimmer-base: #19191B;
+  --shimmer-peak: #27272A;
+}
+
+/* Tailwind v4 语义工具类映射 */
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-sidebar: var(--bg-sidebar);
+  --color-surface: var(--bg-surface);
+  --color-surface-2: var(--bg-surface-2);
+  --color-hover: var(--bg-hover);
+  --color-input: var(--bg-input);
+
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+
+  --color-subtle: var(--border-subtle);
+  --color-strong: var(--border-strong);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-gold: var(--gold);
+  --color-gold-soft: var(--gold-soft);
+
+  --color-bull: var(--bull);
+  --color-bull-soft: var(--bull-soft);
+  --color-bear: var(--bear);
+  --color-bear-soft: var(--bear-soft);
+  --color-amber: var(--amber);
+  --color-amber-soft: var(--amber-soft);
+
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Noto Sans SC", Consolas, monospace;
+}
+
+@utility shadow-card {
+  box-shadow: var(--shadow-card);
+}
+
+@utility shadow-elevated {
+  box-shadow: var(--shadow-elevated);
+}
+
+/* ==========================================================================
+   基础文档与中文排版规范
+   ========================================================================== */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: light;
+  background-color: var(--bg-canvas);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  line-break: strict;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+textarea {
+  display: block;
+}
+
+.selectable,
+pre,
+code {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.data-table tbody td {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--selection-text);
+}
+
+/* 隐藏 Edge/IE 密码框自带明文切换与清除图标，统一使用自定义切换按钮 */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
+button,
+a,
+select,
+summary,
+[role="button"],
+[role="switch"] {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled {
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.heading-tight {
+  letter-spacing: 0;
+  text-wrap: balance;
+}
+
+.editorial-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+/* 滚动条样式 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ==========================================================================
+   核心语义组件类
+   ========================================================================== */
+
+/* 基础卡片容器 */
+.surface-card {
+  position: relative;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+/* 可交互卡片悬停状态 */
+.surface-card-interactive {
+  transition:
+    background-color var(--t-fast),
+    border-color var(--t-fast);
+}
+
+.surface-card-interactive:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+/* 抬升浮层（弹窗与下拉面板） */
+.popover-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-elevated);
+}
+
+/* 裁决摘要卡片（中性卡片基底，由左侧语义竖线标定方向） */
+.verdict-dossier {
+  position: relative;
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--t-fast);
+  overflow: hidden;
+}
+
+.verdict-dossier:hover {
+  border-color: var(--border-strong);
+}
+
+/* 主按钮、危险按钮与次级按钮 */
+.btn-primary {
+  background-color: #2563EB;
+  color: #FFFFFF;
+  font-weight: 500;
+  border: 1px solid transparent;
+  transition:
+    background-color var(--t-fast),
+    opacity var(--t-fast),
+    transform var(--t-fast);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: #1D4ED8;
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-primary:disabled {
+  background-color: var(--bg-surface-2);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+[data-theme="dark"] .btn-primary:not(:disabled) {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.btn-danger {
+  background-color: #DC2626;
+  color: #FFFFFF;
+  font-weight: 500;
+  border: 1px solid transparent;
+  transition:
+    background-color var(--t-fast),
+    opacity var(--t-fast),
+    transform var(--t-fast);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: #B91C1C;
+}
+
+.btn-danger:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  transition:
+    background-color var(--t-fast),
+    border-color var(--t-fast),
+    color var(--t-fast),
+    transform var(--t-fast);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+[data-theme="dark"] .btn-secondary {
+  background-color: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+}
+
+/* 自适应输入框 */
+.terminal-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  transition:
+    border-color var(--t-fast),
+    background-color var(--t-fast),
+    box-shadow var(--t-fast);
+}
+
+.terminal-input::placeholder {
+  color: var(--text-muted);
+}
+
+.terminal-input:hover:not(:disabled) {
+  border-color: var(--border-accent);
+}
+
+.terminal-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+@layer components {
+  /* 金融数据表格 */
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .data-table thead th {
+    background-color: var(--bg-surface-2);
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+
+  .data-table tbody tr {
+    border-bottom: 1px solid var(--border-subtle);
+    transition: background-color var(--t-fast);
+  }
+
+  .data-table tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  .data-table tbody tr:hover {
+    background-color: var(--bg-hover);
+  }
+
+  .data-table tbody td {
+    padding: 12px 16px;
+    color: var(--text-primary);
+    vertical-align: middle;
+  }
+}
+
+/* 键盘快捷键帽 */
+.kbd-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface-2);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+/* 滑动分段器指示条 */
+.sliding-indicator {
+  transition: transform 220ms var(--ease-out);
+}
+
+/* 侧栏收起态提示气泡 */
+.nav-tooltip {
+  opacity: 0;
+  transform: translate3d(-4px, -50%, 0);
+  transition: opacity 140ms var(--ease-out), transform 160ms var(--ease-out);
+}
+
+.group:hover .nav-tooltip,
+.group:focus-visible .nav-tooltip {
+  opacity: 1;
+  transform: translate3d(0, -50%, 0);
+}
+
+/* 金融数字滚轮 */
+.digit-slot {
+  display: inline-block;
+  height: 1.2em;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.digit-reel {
+  display: flex;
+  flex-direction: column;
+  transition: transform 420ms var(--ease-out);
+}
+
+.digit-reel span {
+  display: block;
+  height: 1.2em;
+  line-height: 1.2em;
+  text-align: center;
+}
+
+/* 骨架屏加载动画 */
+@keyframes surface-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--shimmer-base) 25%,
+    var(--shimmer-peak) 50%,
+    var(--shimmer-base) 75%
+  );
+  background-size: 200% 100%;
+  animation: surface-shimmer 1.8s ease-in-out infinite;
+}
+
+/* 降级保护：跟随系统减少动态效果设置 */
+@media (prefers-reduced-motion: reduce) {
+  .sliding-indicator,
+  .nav-tooltip,
+  .digit-reel,
+  .verdict-dossier,
+  .surface-card-interactive,
+  .terminal-input,
+  .btn-primary,
+  .btn-danger,
+  .btn-secondary {
+    transition: none !important;
+  }
+
+  .skeleton-shimmer {
+    animation: none !important;
+  }
+}
+
+/* 主题切换瞬间屏蔽过渡动画，避免局部闪烁 */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
