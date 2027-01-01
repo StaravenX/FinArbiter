@@ -40,8 +40,9 @@ def test_normalize_database_url():
     assert normalize_database_url("postgres://u:p@localhost:5432/db").startswith(
         "postgresql+psycopg://"
     )
+    assert normalize_database_url("sqlite:///data/finarbiter.db") == "sqlite:///data/finarbiter.db"
     with pytest.raises(ValueError, match="PostgreSQL"):
-        normalize_database_url("sqlite:///test.db")
+        normalize_database_url("mysql://u:p@localhost:3306/db")
 
 
 def test_get_db_session_requires_config(monkeypatch):

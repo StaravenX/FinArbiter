@@ -6,11 +6,12 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import fin_arbiter.core.models
 import fin_arbiter.records.models
 import fin_arbiter.runtime.models  # noqa: F401
 from fin_arbiter.api.app import create_app
 from fin_arbiter.api.routes.portfolio import get_portfolio_db
-from fin_arbiter.core.config import settings
+from fin_arbiter.core.config import clear_runtime_overrides, settings
 from fin_arbiter.core.database import Base
 from fin_arbiter.core.observability import reset_langfuse_client
 from fin_arbiter.research.data.ftshare import ftshare_client
@@ -25,7 +26,9 @@ os.environ.setdefault("DEEP_MODEL_NAME", "mock-deep-model")
 @pytest.fixture(autouse=True)
 def _isolate_default_external_configs(monkeypatch: pytest.MonkeyPatch):
     """默认隔离开发者本地 .env 的数据库、Langfuse 与外部行情密钥，避免单测误连外部服务。"""
+    settings.__dict__.clear()
     reset_langfuse_client()
+    clear_runtime_overrides()
     ftshare_client.clear_cache()
     hithink_client.clear_cache()
     monkeypatch.setattr(settings, "database_url", None)
@@ -37,7 +40,9 @@ def _isolate_default_external_configs(monkeypatch: pytest.MonkeyPatch):
     try:
         yield
     finally:
+        settings.__dict__.clear()
         reset_langfuse_client()
+        clear_runtime_overrides()
         ftshare_client.clear_cache()
         hithink_client.clear_cache()
 
