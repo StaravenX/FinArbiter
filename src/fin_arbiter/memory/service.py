@@ -121,6 +121,24 @@ def _to_response(m: AgentMemory) -> AgentMemoryResponse:
     )
 
 
+_HORIZON_STRATEGY_LABELS: dict[str, str] = {
+    "SHORT_TERM": "短线交易",
+    "MEDIUM_TERM": "波段中期",
+    "LONG_TERM": "中长线配置",
+}
+
+
+def _resolve_strategy_label(decision: DecisionArchive, explicit: str | None) -> str:
+    """解析记忆策略标签：优先采用显式传入值，否则按裁决持仓周期映射。"""
+    cleaned = (explicit or "").strip()
+    if cleaned and cleaned.upper() != "UNKNOWN":
+        return cleaned[:64]
+    raw_horizon = str(((decision.report_payload or {}).get("decision") or {}).get("holding_horizon") or "").strip()
+    if raw_horizon:
+        return _HORIZON_STRATEGY_LABELS.get(raw_horizon.upper(), raw_horizon)[:64]
+    return "UNKNOWN"
+
+
 def create_memory_observation(
     session: Session,
     request: MemoryCreateRequest,
@@ -149,7 +167,7 @@ def create_memory_observation(
         or (str(payload_industry).strip() if payload_industry else "")
         or "UNKNOWN"
     )
-    strategy = (request.strategy or "").strip() or "UNKNOWN"
+    strategy = _resolve_strategy_label(decision, request.strategy)
 
     memory = AgentMemory(
         id=uuid.uuid4(),
@@ -208,6 +226,8 @@ def list_memories(
     *,
     decision_id: uuid.UUID | None = None,
     status: MemoryStatus | None = None,
+    stock_code: str | None = None,
+    reflection_type: ReflectionType | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> list[AgentMemoryResponse]:
@@ -217,6 +237,10 @@ def list_memories(
         stmt = stmt.where(AgentMemory.decision_id == decision_id)
     if status is not None:
         stmt = stmt.where(AgentMemory.status == status.value)
+    if stock_code:
+        stmt = stmt.where(AgentMemory.stock_code == stock_code)
+    if reflection_type is not None:
+        stmt = stmt.where(AgentMemory.reflection_type == reflection_type.value)
     rows = (
         session.execute(
             stmt.order_by(AgentMemory.created_at.desc(), AgentMemory.id.desc())
@@ -352,6 +376,8 @@ def settle_memory(
     if memory is None:
         raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
 
+    if memory.decision_id is None:
+        raise InvalidMemoryOperationError("历史导入记忆无关联本地裁决档案，不支持重新结算")
     dec_row = session.execute(
         select(DecisionArchive, ResearchArchive.completed_at)
         .outerjoin(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
@@ -498,6 +524,8 @@ def generate_memory_reflection(
     if memory is None:
         raise MemoryNotFoundError(f"记忆记录不存在: {memory_id}")
 
+    if memory.decision_id is None:
+        raise InvalidMemoryOperationError("历史导入记忆无关联本地裁决档案，不支持重新生成复盘")
     row = session.execute(
         select(DecisionArchive, ResearchArchive)
         .join(ResearchArchive, DecisionArchive.research_id == ResearchArchive.id)
@@ -592,9 +620,9 @@ def evaluate_playbook_circuit_breakers(
         stmt = stmt.where(AgentPlaybookRule.rule_id.in_(rule_ids))
     retired: list[str] = []
     for rule in session.execute(stmt).scalars().all():
-        if (
-            (rule.helpful_count + rule.contradicted_count) >= 4
-            and rule.contradicted_count > rule.helpful_count
+        total = rule.helpful_count + rule.contradicted_count
+        if (total >= 4 and rule.contradicted_count > rule.helpful_count) or (
+            total >= 6 and rule.contradicted_count >= rule.helpful_count
         ):
             rule.status = PlaybookStatus.RETIRED.value
             rule.retired_at = now
@@ -614,7 +642,7 @@ def apply_playbook_feedback_for_decision(
     now: datetime,
     defer_circuit_breaker: bool = False,
 ) -> None:
-    """观察结算完成后，按决策携带的 Playbook 凭据回写正负反馈计数（幂等防重）。"""
+    """观察结算完成后，按决策引用的 Playbook 规则及版本精准回写正负反馈计数（幂等防重）。"""
     if prev_snapshot and prev_snapshot.get("playbook_feedback_applied"):
         snapshot_payload["playbook_feedback_applied"] = True
         return
@@ -646,21 +674,25 @@ def apply_playbook_feedback_for_decision(
     debate_verdict = str(((payload.get("debate_record") or {}).get("memo") or {}).get("debate_verdict") or "")
     combined_cite_text = f"{summary_text}\n{debate_verdict}"
     cited = [rid for rid in dict.fromkeys(_CITED_RULE_RE.findall(combined_cite_text)) if rid in rule_ids]
-    target_rule_ids = cited or rule_ids
+    if not cited:
+        snapshot_payload["playbook_feedback_applied"] = True
+        return
 
-    active_rules = list(
+    matched_rules = list(
         session.execute(
             select(AgentPlaybookRule).where(
-                AgentPlaybookRule.rule_id.in_(target_rule_ids),
-                AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
+                AgentPlaybookRule.rule_id.in_(cited),
             )
         )
         .scalars()
         .all()
     )
-    for rule in active_rules:
+    for rule in matched_rules:
         expected_ver = rule_versions.get(rule.rule_id)
-        if expected_ver is not None and int(rule.version) != expected_ver:
+        if expected_ver is not None:
+            if int(rule.version) != expected_ver:
+                continue
+        elif rule.status != PlaybookStatus.ACTIVE.value:
             continue
         if helpful:
             rule.helpful_count += 1
@@ -668,7 +700,7 @@ def apply_playbook_feedback_for_decision(
             rule.contradicted_count += 1
         rule.updated_at = now
     if not defer_circuit_breaker:
-        evaluate_playbook_circuit_breakers(session, now=now, rule_ids=target_rule_ids)
+        evaluate_playbook_circuit_breakers(session, now=now, rule_ids=cited)
     snapshot_payload["playbook_feedback_applied"] = True
 
 
@@ -757,14 +789,16 @@ class MemoryContext:
         self,
         as_of: datetime,
         use_memory: bool = True,
-        max_memories: int = 3,
+        max_memories: int | None = None,
         max_chars: int = 1500,
         lazy_settle: bool = True,
         session_factory: Callable[[], Generator[Session]] | None = None,
     ) -> None:
+        from fin_arbiter.core.config import settings
+
         self.as_of = ensure_utc(as_of) or as_of
         self.use_memory = use_memory
-        self.max_memories = max_memories
+        self.max_memories = max_memories if max_memories is not None else settings.memory_rag_max_items
         self.max_chars = max_chars
         self.lazy_settle = lazy_settle
         self.session_factory = session_factory
@@ -881,7 +915,7 @@ def fetch_memory_evidence_for_judge(
             ]
             norm_cur_regime = (current_regime or "").strip().upper()
             regime_by_dec: dict[uuid.UUID, str] = {}
-            dec_ids = list({it.memory.decision_id for it in raw_candidates})
+            dec_ids = list({it.memory.decision_id for it in raw_candidates if it.memory.decision_id is not None})
             if dec_ids:
                 dec_rows = s.execute(
                     select(DecisionArchive.id, DecisionArchive.report_payload).where(
@@ -919,7 +953,8 @@ def fetch_memory_evidence_for_judge(
                     it
                     for it in cross_items
                     if not (
-                        regime_by_dec.get(it.memory.decision_id) == "BULLISH"
+                        it.memory.decision_id is not None
+                        and regime_by_dec.get(it.memory.decision_id) == "BULLISH"
                         and not _is_risk_case(it)
                     )
                 ]

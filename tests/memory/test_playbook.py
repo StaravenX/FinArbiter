@@ -980,19 +980,19 @@ def test_playbook_citation_attribution_and_retired_history_prompt(db_session):
     assert "曾被淘汰的历史规则" in captured_prompts[0]
 
 
-def test_distill_regime_provenance_binding(db_session):
-    """验证单一市场体制来源记忆蒸馏的规则不得冒充 ALL，跨体制来源允许标注 ALL。"""
+def test_distill_preserves_general_all_regime_and_inherits_revise_metadata(db_session):
+    """验证单一体制来源的通用 ALL 规则不被强制降级，且 REVISE 自动继承旧版失效条件与作用域。"""
     from fin_arbiter.records.models import DecisionArchive
 
     now = datetime(2026, 4, 25, 1, 0, tzinfo=UTC)
     m_bull1 = _seed_analyzed_memory(db_session, lesson="牛市教训1", avail_offset_hours=1)
     m_bull2 = _seed_analyzed_memory(db_session, lesson="牛市教训2", avail_offset_hours=2)
-    m_bear = _seed_analyzed_memory(db_session, lesson="熊市教训3", avail_offset_hours=3)
-    for m_obj, reg in ((m_bull1, "BULLISH"), (m_bull2, "BULLISH"), (m_bear, "BEARISH")):
+    m_bull3 = _seed_analyzed_memory(db_session, lesson="牛市教训3", avail_offset_hours=3)
+    for m_obj in (m_bull1, m_bull2, m_bull3):
         dec = db_session.get(DecisionArchive, m_obj.decision_id)
         assert dec is not None
         payload = dict(dec.report_payload or {})
-        payload["market_regime_label"] = reg
+        payload["market_regime_label"] = "BULLISH"
         dec.report_payload = payload
     db_session.flush()
 
@@ -1003,23 +1003,55 @@ def test_distill_regime_provenance_binding(db_session):
             [
                 _DistillAction(
                     operation=PlaybookOperation.ADD,
-                    rule_text="纯牛市来源却误标ALL的规则",
+                    rule_text="通用止损缓冲风控规则",
+                    applicable_scope="高波动(ATR≥5%)标的止损缓冲",
                     applicable_regime="ALL",
+                    invalidation_conditions=["波动率回落至 ATR<3%"],
                     source_memory_ids=[str(m_bull1.id), str(m_bull2.id)],
                 ),
                 _DistillAction(
                     operation=PlaybookOperation.ADD,
-                    rule_text="跨牛熊来源的通用风控规则",
-                    applicable_regime="ALL",
-                    source_memory_ids=[str(m_bull1.id), str(m_bear.id)],
+                    rule_text="牛市趋势持股防洗盘规则",
+                    applicable_scope="多头趋势持股",
+                    applicable_regime="BULLISH",
+                    invalidation_conditions=["连续 2 日收盘跌破 MA20"],
+                    source_memory_ids=[str(m_bull1.id), str(m_bull2.id)],
                 ),
             ]
         ),
     )
     by_text = {r.rule_text: r for r in res.activated_rules}
-    assert by_text["纯牛市来源却误标ALL的规则"].applicable_regime == "BULLISH"
-    assert by_text["跨牛熊来源的通用风控规则"].applicable_regime == "ALL"
-    assert any("单一市场体制 BULLISH" in w for w in res.warnings)
+    general_rule = by_text["通用止损缓冲风控规则"]
+    assert general_rule.applicable_regime == "ALL"
+    assert by_text["牛市趋势持股防洗盘规则"].applicable_regime == "BULLISH"
+
+    # REVISE 时模型若漏填 invalidation_conditions 且将 applicable_scope 退化为 ALL，代码层自动继承旧值
+    res_rev = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(
+            memory_ids=[m_bull3.id],
+            auto_approve=True,
+            as_of=now + timedelta(hours=5),
+        ),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.REVISE,
+                    target_rule_ids=[general_rule.rule_id],
+                    rule_text="重写后的高波动标的 2×ATR 止损缓冲规则",
+                    applicable_scope="ALL",
+                    applicable_regime="ALL",
+                    invalidation_conditions=[],
+                    source_memory_ids=[str(m_bull3.id)],
+                )
+            ]
+        ),
+    )
+    assert len(res_rev.activated_rules) == 1
+    revised = res_rev.activated_rules[0]
+    assert revised.applicable_scope == "高波动(ATR≥5%)标的止损缓冲"
+    assert revised.invalidation_conditions == ["波动率回落至 ATR<3%"]
+    assert revised.applicable_regime == "ALL"
 
 
 def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker(db_session: Session):
@@ -1120,7 +1152,8 @@ def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker
     db_session.add_all([rule_keep, rule_trip, res_arc])
     db_session.flush()
 
-    def _make_dec(ordinal: int, rids: list[str]) -> DecisionArchive:
+    def _make_dec(ordinal: int, rids: list[str], cited_rids: list[str] | None = None) -> DecisionArchive:
+        cite_list = rids if cited_rids is None else cited_rids
         dec = DecisionArchive(
             id=uuid.uuid4(),
             research_id=res_arc.id,
@@ -1128,7 +1161,12 @@ def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker
             stock_code="600519",
             rating="BUY",
             dates={"trade_date": "2026-04-20"},
-            report_payload={"memory_provenance": {"playbook_rule_ids": rids}},
+            report_payload={
+                "decision": {
+                    "executive_summary": f"本次裁决遵循 {'、'.join(cite_list)} 执行。" if cite_list else "本次裁决未引用任何准则。"
+                },
+                "memory_provenance": {"playbook_rule_ids": rids},
+            },
         )
         db_session.add(dec)
         db_session.flush()
@@ -1147,8 +1185,8 @@ def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker
     assert rule_keep.status == PlaybookStatus.ACTIVE.value
     assert rule_trip.status == PlaybookStatus.ACTIVE.value
 
-    # 批内随后两条 PROFIT 仅命中 PB-301（计为 3/3）
-    for idx in (1, 2):
+    # 批内随后三条 PROFIT 仅命中 PB-301（计为 4/3，保持净正）
+    for idx in (1, 2, 3):
         apply_playbook_feedback_for_decision(
             session=db_session,
             decision=_make_dec(idx, ["PB-301"]),
@@ -1162,7 +1200,277 @@ def test_human_rule_auto_revise_resets_counts_and_batch_deferred_circuit_breaker
     retired = evaluate_playbook_circuit_breakers(db_session, now=now)
     assert retired == ["PB-302"]
     assert rule_keep.status == PlaybookStatus.ACTIVE.value
-    assert rule_keep.helpful_count == 3
+    assert rule_keep.helpful_count == 4
     assert rule_keep.contradicted_count == 3
     assert rule_trip.status == PlaybookStatus.RETIRED.value
     assert rule_trip.retired_at == now
+
+
+def test_playbook_feedback_precision_retired_version_no_broadcast_and_50pct_breaker(
+    db_session: Session,
+):
+    """验证按 (rule_id, version) 跨状态精准回写、未点名不连坐广播以及 50% 冲突率熔断出口。"""
+    from fin_arbiter.memory.models import AgentPlaybookRule
+    from fin_arbiter.memory.schema import AdviceOutcome
+    from fin_arbiter.memory.service import apply_playbook_feedback_for_decision
+    from fin_arbiter.records.models import DecisionArchive, ResearchArchive
+
+    now = datetime(2026, 4, 26, 10, 0, tzinfo=UTC)
+    old_v1 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-401",
+        version=1,
+        rule_text="已退休旧版规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        helpful_count=1,
+        contradicted_count=0,
+        status=PlaybookStatus.RETIRED.value,
+        approved_by="AUTO",
+        effective_at=now - timedelta(days=30),
+        retired_at=now - timedelta(days=5),
+        created_at=now - timedelta(days=30),
+        updated_at=now - timedelta(days=5),
+    )
+    new_v2 = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-401",
+        version=2,
+        rule_text="当前活跃新版规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="REVISE",
+        helpful_count=0,
+        contradicted_count=0,
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now - timedelta(days=5),
+        created_at=now - timedelta(days=5),
+        updated_at=now - timedelta(days=5),
+    )
+    tie_rule = AgentPlaybookRule(
+        id=uuid.uuid4(),
+        rule_id="PB-402",
+        version=1,
+        rule_text="50% 冲突率规则",
+        applicable_scope="ALL",
+        applicable_regime="ALL",
+        operation="ADD",
+        helpful_count=3,
+        contradicted_count=2,
+        status=PlaybookStatus.ACTIVE.value,
+        approved_by="AUTO",
+        effective_at=now - timedelta(days=10),
+        created_at=now - timedelta(days=10),
+        updated_at=now - timedelta(days=10),
+    )
+    res_arc = ResearchArchive(
+        id=uuid.uuid4(),
+        query="精准回写与熔断测试",
+        stock_codes=["300308"],
+        started_at=now,
+        completed_at=now,
+        request_payload={},
+        response_payload={},
+        model_info={},
+    )
+    db_session.add_all([old_v1, new_v2, tie_rule, res_arc])
+    db_session.flush()
+
+    # 1. 未点名引用任何 PB-xxx 时不向在线规则广播连坐
+    dec_uncited = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res_arc.id,
+        ordinal=0,
+        stock_code="300308",
+        rating="BUY",
+        dates={"trade_date": "2026-04-01"},
+        report_payload={
+            "decision": {"executive_summary": "纯基本面看多，未提及具体准则编号。"},
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-401", "PB-402"],
+                "playbook_rule_versions": {"PB-401": 2, "PB-402": 1},
+            },
+        },
+    )
+    db_session.add(dec_uncited)
+    db_session.flush()
+    snap_uncited: dict[str, object] = {}
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_uncited,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload=snap_uncited,
+        now=now,
+    )
+    assert snap_uncited["playbook_feedback_applied"] is True
+    assert new_v2.contradicted_count == 0
+    assert tie_rule.contradicted_count == 2
+
+    # 2. 滞后结算精准回写到已退休的 PB-401 v1，不影响活跃的 v2
+    dec_old_v1 = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res_arc.id,
+        ordinal=1,
+        stock_code="300308",
+        rating="BUY",
+        dates={"trade_date": "2026-03-25"},
+        report_payload={
+            "decision": {"executive_summary": "依据 PB-401 执行止损缓冲评估。"},
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-401"],
+                "playbook_rule_versions": {"PB-401": 1},
+            },
+        },
+    )
+    db_session.add(dec_old_v1)
+    db_session.flush()
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_old_v1,
+        outcome=AdviceOutcome.PROFIT,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert old_v1.helpful_count == 2
+    assert new_v2.helpful_count == 0
+
+    # 3. 累计 6 次且 3/3（冲突率 50%）触发熔断淘汰
+    dec_tie = DecisionArchive(
+        id=uuid.uuid4(),
+        research_id=res_arc.id,
+        ordinal=2,
+        stock_code="300308",
+        rating="BUY",
+        dates={"trade_date": "2026-04-15"},
+        report_payload={
+            "decision": {"executive_summary": "遵循 PB-402 介入。"},
+            "memory_provenance": {
+                "playbook_rule_ids": ["PB-402"],
+                "playbook_rule_versions": {"PB-402": 1},
+            },
+        },
+    )
+    db_session.add(dec_tie)
+    db_session.flush()
+    apply_playbook_feedback_for_decision(
+        session=db_session,
+        decision=dec_tie,
+        outcome=AdviceOutcome.LOSS,
+        prev_snapshot=None,
+        snapshot_payload={},
+        now=now,
+    )
+    assert tie_rule.helpful_count == 3
+    assert tie_rule.contradicted_count == 3
+    assert tie_rule.status == PlaybookStatus.RETIRED.value
+    assert tie_rule.retired_at == now
+
+
+def test_playbook_per_regime_bucket_cap_and_prompt_interleaving(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    """验证按行情体制分桶限额、同桶驱逐不误杀休眠体制，以及渲染时通用与体制规则交替保底。"""
+    monkeypatch.setattr(settings, "playbook_max_active_rules", 2)
+    t1 = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 5, 2, 10, 0, tzinfo=UTC)
+
+    # 1. 休眠的 BEARISH 规则零反馈，同时 BULLISH 塞满 2 条高分规则
+    bear_rule = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="熊市破位减仓纪律",
+            applicable_scope="熊市持仓",
+            applicable_regime="BEARISH",
+            as_of=t1,
+        ),
+    )
+    all_rule_1 = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="全行情通用止损防线一",
+            applicable_scope="通用风控",
+            applicable_regime="ALL",
+            as_of=t1,
+        ),
+    )
+    all_rule_2 = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="全行情通用赔率核验二",
+            applicable_scope="通用风控",
+            applicable_regime="ALL",
+            as_of=t1,
+        ),
+    )
+    bull_1 = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="牛市趋势回踩规则甲",
+            applicable_scope="牛市趋势",
+            applicable_regime="BULLISH",
+            as_of=t1,
+        ),
+    )
+    bull_2 = create_playbook_rule(
+        db_session,
+        PlaybookCreateRequest(
+            rule_text="牛市缩量突破规则乙",
+            applicable_scope="牛市趋势",
+            applicable_regime="BULLISH",
+            as_of=t1,
+        ),
+    )
+    for _ in range(3):
+        record_playbook_feedback(db_session, all_rule_1.id, helpful=True)
+        record_playbook_feedback(db_session, all_rule_2.id, helpful=True)
+    record_playbook_feedback(db_session, bull_1.id, helpful=True)
+    record_playbook_feedback(db_session, bull_1.id, helpful=True)
+    record_playbook_feedback(db_session, bull_2.id, helpful=True)
+
+    # 2. BULLISH 桶满后新增第 3 条 BULLISH 规则：仅淘汰同桶最弱 bull_2，绝不误杀 0 分的 bear_rule
+    m1 = _seed_analyzed_memory(db_session, lesson="牛市新经验", avail_offset_hours=1)
+    res_add = distill_playbook(
+        db_session,
+        PlaybookDistillRequest(memory_ids=[m1.id], auto_approve=True, as_of=t2),
+        model=_mock_distill_model(
+            [
+                _DistillAction(
+                    operation=PlaybookOperation.ADD,
+                    rule_text="牛市加速段防追高规则丙",
+                    applicable_scope="牛市加速",
+                    applicable_regime="BULLISH",
+                    invalidation_conditions=["回踩MA20缩量企稳"],
+                )
+            ]
+        ),
+    )
+    assert bull_2.rule_id in res_add.retired_rule_ids
+    assert bear_rule.rule_id not in res_add.retired_rule_ids
+    active_ids = {r.rule_id for r in list_playbook_rules(db_session, status=PlaybookStatus.ACTIVE)}
+    assert bear_rule.rule_id in active_ids
+    assert bull_1.rule_id in active_ids
+    assert bull_2.rule_id not in active_ids
+
+    # 3. 人工把 BEARISH 规则改到已满的 BULLISH 桶时须拦截
+    with pytest.raises(Exception, match="超过上限"):
+        update_playbook_rule(
+            db_session,
+            bear_rule.id,
+            PlaybookUpdateRequest(applicable_regime="BULLISH", as_of=t2),
+        )
+
+    # 4. 字符预算紧张时，ALL 与当前体制 BULLISH 交替渲染，不让高分 ALL 饿死 BULLISH
+    prompt_text, used_ids = render_active_playbook_prompt(
+        db_session,
+        as_of=t2,
+        current_regime="BULLISH",
+        max_chars=155,
+    )
+    assert prompt_text is not None
+    assert len(used_ids) == 2
+    assert all_rule_1.rule_id in used_ids
+    assert bull_1.rule_id in used_ids

@@ -260,6 +260,7 @@ class SubsequentEvidencePack(BaseMemorySchema):
 class BatchSettleRequest(BaseMemorySchema):
     """盘后批量扫描并结算到期观察记忆请求。"""
 
+    memory_id: uuid.UUID | None = None
     stock_code: str | None = Field(default=None, max_length=16)
     as_of: AwareDatetime | None = None
     limit: int = Field(default=50, ge=1, le=200)
@@ -303,7 +304,7 @@ class AgentMemoryResponse(BaseMemorySchema):
     """观察结算与反思记忆单表完整响应。"""
 
     id: uuid.UUID
-    decision_id: uuid.UUID
+    decision_id: uuid.UUID | None = None
     observation_days: int
     industry: str
     strategy: str

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from fin_arbiter.backtest.models import BacktestRun
+from fin_arbiter.core.config import settings
 from fin_arbiter.memory.schema import (
     ActualExecutionResult,
     ActualExecutionStatus,
@@ -34,12 +35,17 @@ HORIZON_OBSERVATION_DAYS: dict[str, int] = {
 
 
 def resolve_observation_days(decision: DecisionArchive, override_days: int | None = None) -> int:
-    """按裁决持有周期映射默认观察交易日天数，支持显式覆盖。"""
+    """按裁决持有周期映射观察交易日天数（读取运行时配置，支持显式覆盖）。"""
     if override_days is not None:
         return override_days
     dec = (decision.report_payload or {}).get("decision") or {}
     horizon = str(dec.get("holding_horizon") or "").upper()
-    return HORIZON_OBSERVATION_DAYS.get(horizon, 30)
+    dynamic_days = {
+        "SHORT_TERM": settings.memory_obs_days_short,
+        "MEDIUM_TERM": settings.memory_obs_days_medium,
+        "LONG_TERM": settings.memory_obs_days_long,
+    }
+    return dynamic_days.get(horizon, settings.memory_obs_days_medium)
 
 
 def _to_decimal(val: Any) -> Decimal | None:

@@ -6,6 +6,7 @@ import logging
 import re
 import uuid
 from datetime import UTC, datetime
+from itertools import zip_longest
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -37,17 +38,24 @@ logger = logging.getLogger(__name__)
 
 _NOISE_CATEGORIES = {"MARKET_CHANCE", "UNATTRIBUTED"}
 _RULE_ID_RE = re.compile(r"^PB-(\d+)$")
+_REGIME_BUCKETS: tuple[str, ...] = ("ALL", "BULLISH", "NEUTRAL", "BEARISH")
+
+
+def _norm_regime(value: str | None) -> str:
+    norm = (value or "ALL").strip().upper()
+    return norm if norm in _REGIME_BUCKETS else "ALL"
 
 PLAYBOOK_DISTILL_SYSTEM_PROMPT = (
     "你是一名投资研究系统的全局准则提炼人员。消费方为未来多空辩论与终审裁决。\n"
     "基于现有生效准则与增量高质量个案复盘教训，输出结构化的 Playbook 演进操作计划。\n"
     "【核心契约】\n"
     "1. 仅提炼跨多样本、事前可执行的投研分析、入场节奏、风控与赔率准则；不写入单只股票代码、具体价位、复盘方法、结算口径或脱敏/缺失说明；不覆盖程序级硬风控护栏（T+1、账本校验、ATR 止损底线）；WATCH 评级在执行层固定为空仓观察（0% 仓位），规则不得要求在 WATCH 评级下附加预挂仓、试探仓或突破自动成交条款。\n"
-    "2. 按适用市场体制标注 applicable_regime：跨体制通用的风控或估值核验标注 ALL，行情体制强相关的节奏准则标注对应的 BULLISH、NEUTRAL 或 BEARISH。\n"
-    "3. 原子化格式：单条聚焦单一原则，rule_text 控制在 100 字以内（硬上限 160 字），不堆砌多组细碎数值阈值，applicable_scope 控制在 40 字以内（硬上限 64 字），invalidation_conditions 最多 2 条。\n"
-    "4. ADD 新增准则须由至少 2 条不同复盘记忆共同支撑，单次蒸馏新增上限为 2 条；依据现有准则的 helpful_count / contradicted_count 净反馈优先执行 MERGE（合并相似规则）、REVISE（修正细化旧规则）、RETIRE（淘汰失效或净负规则）；缺乏跨样本共性时返回空动作列表 actions=[]。\n"
-    "5. source_memory_ids 仅引用本次提供的记忆 ID 白名单，target_rule_ids 仅引用现有 ACTIVE 规则编号。\n"
-    "6. 核对近期已淘汰准则历史与现有 ACTIVE 准则，输出的新提案须与现存 ACTIVE 准则逻辑自洽，且不得与因负反馈淘汰的历史准则语义重复。"
+    "2. 可观测指标与量化窗口：规则条件仅引用系统实际采集的指标（收盘价、MA5/MA10/MA20/MA60、量比、ATR14、RSI14、主力净流入及占比、两融余额与净买入、ROE/扣非ROE/经营现金流/净现比、PE/PB 分位、龙虎榜、全市场人气排名），不引用非龙虎榜“机构净卖”等未采集指标；时间窗口写明具体交易日数（如“连续 2 个交易日”）。\n"
+    "3. 适用体制区分：通用风控、止损缓冲、赔率核验、财务排雷与资金确认类规则标注 applicable_regime=ALL；仅与特定行情体制强相关的进攻节奏或洗盘过滤规则标注对应的 BULLISH、NEUTRAL 或 BEARISH。\n"
+    "4. 原子化与 REVISE 整体重写：单条聚焦单一原则，rule_text 控制在 100 字以内（硬上限 160 字），applicable_scope 控制在 40 字以内（硬上限 64 字），ADD/MERGE/REVISE 均须提供 1~2 条具体 invalidation_conditions。执行 REVISE 修订旧规则时，输出逻辑自洽、优先级清晰的完整新表述以替代旧条件，不在旧句末尾拼接反向条款，并与其余 ACTIVE 规则保持均线、止损、减仓口径一致。\n"
+    "5. ADD 新增准则须由至少 2 条不同复盘记忆共同支撑，单次蒸馏新增上限为 2 条；依据现有准则的 helpful_count / contradicted_count 净反馈优先执行 MERGE（合并相似规则）、REVISE（修正细化旧规则）、RETIRE（淘汰失效或净负规则）；缺乏跨样本共性时返回空动作列表 actions=[]。\n"
+    "6. source_memory_ids 仅引用本次提供的记忆 ID 白名单，target_rule_ids 仅引用现有 ACTIVE 规则编号。\n"
+    "7. 核对近期已淘汰准则历史与现有 ACTIVE 准则，输出的新提案须与现存 ACTIVE 准则逻辑自洽，且不得与因负反馈淘汰的历史准则语义重复。"
 )
 
 
@@ -203,6 +211,17 @@ def render_active_playbook_prompt(
     if not rules:
         return None, []
 
+    norm_regime = (current_regime or "").strip().upper()
+    if norm_regime in {"BULLISH", "NEUTRAL", "BEARISH"}:
+        universal = [r for r in rules if r.applicable_regime == "ALL"]
+        specific = [r for r in rules if r.applicable_regime == norm_regime]
+        rules = [
+            item
+            for pair in zip_longest(universal, specific)
+            for item in pair
+            if item is not None
+        ]
+
     header = "【全局交易准则 Playbook（跨标的经验沉淀，严禁覆盖程序硬风控护栏）】:\n"
     if len(header) >= char_budget:
         return None, []
@@ -278,24 +297,30 @@ def approve_playbook_rule(
 
     to_retire = [r for r in active_rows if r.rule_id in target_ids]
     remaining = [r for r in active_rows if r.rule_id not in target_ids]
-    projected_active = len(remaining) + 1
+    target_regime = _norm_regime(row.applicable_regime)
+    same_regime_remaining = [
+        r for r in remaining if _norm_regime(r.applicable_regime) == target_regime
+    ]
+    projected_active = len(same_regime_remaining) + 1
 
     if projected_active > max_active_rules:
         if not allow_evict_weakest:
             raise InvalidMemoryOperationError(
-                f"生效规则数将达 {projected_active}，超过上限 {max_active_rules}，请先淘汰旧规则或采用合并修订"
+                f"{target_regime} 体制生效规则数将达 {projected_active}，超过上限 {max_active_rules}，请先淘汰同体制旧规则或采用合并修订"
             )
         need_evict = projected_active - max_active_rules
-        remaining.sort(
+        same_regime_remaining.sort(
             key=lambda r: (
                 r.helpful_count - r.contradicted_count,
                 (ensure_utc(r.effective_at) or ensure_utc(r.created_at) or ts).timestamp(),
                 r.rule_id,
             )
         )
-        if len(remaining) < need_evict:
-            raise InvalidMemoryOperationError(f"无法腾出足够规则槽位（上限 {max_active_rules}）")
-        to_retire.extend(remaining[:need_evict])
+        if len(same_regime_remaining) < need_evict:
+            raise InvalidMemoryOperationError(
+                f"{target_regime} 体制无法腾出足够规则槽位（上限 {max_active_rules}）"
+            )
+        to_retire.extend(same_regime_remaining[:need_evict])
 
     for old in to_retire:
         old.status = PlaybookStatus.RETIRED.value
@@ -376,12 +401,16 @@ def create_playbook_rule(
         raise InvalidMemoryOperationError("准则正文 rule_text 不能为空")
 
     max_active_rules = settings.playbook_max_active_rules
+    target_regime = _norm_regime(request.applicable_regime)
     active_rows = session.execute(
-        select(AgentPlaybookRule.id).where(AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value)
+        select(AgentPlaybookRule.id).where(
+            AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
+            AgentPlaybookRule.applicable_regime == target_regime,
+        )
     ).scalars().all()
     if len(active_rows) + 1 > max_active_rules:
         raise InvalidMemoryOperationError(
-            f"生效规则数将达 {len(active_rows) + 1}，超过上限 {max_active_rules}，请先淘汰旧规则或修改现有规则"
+            f"{target_regime} 体制生效规则数将达 {len(active_rows) + 1}，超过上限 {max_active_rules}，请先淘汰同体制旧规则或修改现有规则"
         )
 
     existing_ids = session.execute(select(AgentPlaybookRule.rule_id)).scalars().all()
@@ -468,6 +497,21 @@ def update_playbook_rule(
         session.flush()
         return _to_playbook_response(row)
 
+    target_regime = _norm_regime(new_regime)
+    if target_regime != _norm_regime(row.applicable_regime):
+        max_active_rules = settings.playbook_max_active_rules
+        target_active = session.execute(
+            select(AgentPlaybookRule.id).where(
+                AgentPlaybookRule.status == PlaybookStatus.ACTIVE.value,
+                AgentPlaybookRule.applicable_regime == target_regime,
+                AgentPlaybookRule.id != row.id,
+            )
+        ).scalars().all()
+        if len(target_active) + 1 > max_active_rules:
+            raise InvalidMemoryOperationError(
+                f"{target_regime} 体制生效规则数将达 {len(target_active) + 1}，超过上限 {max_active_rules}，请先淘汰目标体制旧规则"
+            )
+
     new_ver = _next_rule_version(session, row.rule_id)
     row.status = PlaybookStatus.RETIRED.value
     row.retired_at = ts
@@ -553,11 +597,19 @@ def rollback_playbook_rule(
         )
         to_restore.append(matched or candidates[0])
 
-    projected = len(active_rows) - (1 if row.status == PlaybookStatus.ACTIVE.value else 0) + len(to_restore)
-    if projected > max_active_rules:
-        raise InvalidMemoryOperationError(
-            f"撤回恢复后生效规则数将达 {projected}，超过上限 {max_active_rules}，请先淘汰部分准则"
-        )
+    regime_counts: dict[str, int] = {}
+    for active in active_rows:
+        if row.status == PlaybookStatus.ACTIVE.value and active.id == row.id:
+            continue
+        reg = _norm_regime(active.applicable_regime)
+        regime_counts[reg] = regime_counts.get(reg, 0) + 1
+    for old in to_restore:
+        reg = _norm_regime(old.applicable_regime)
+        regime_counts[reg] = regime_counts.get(reg, 0) + 1
+        if regime_counts[reg] > max_active_rules:
+            raise InvalidMemoryOperationError(
+                f"撤回恢复后 {reg} 体制生效规则数将达 {regime_counts[reg]}，超过上限 {max_active_rules}，请先淘汰部分准则"
+            )
 
     if row.status == PlaybookStatus.ACTIVE.value:
         row.status = PlaybookStatus.RETIRED.value
@@ -682,7 +734,7 @@ def distill_playbook(
         ]
         retired_block = "【近期已淘汰准则历史（供查重与逻辑一致性核对）】:\n" + "\n".join(retired_lines) + "\n\n"
 
-    dec_ids = list({m.decision_id for m, _ in selected})
+    dec_ids = list({m.decision_id for m, _ in selected if m.decision_id is not None})
     regime_by_decision: dict[uuid.UUID, str] = {}
     if dec_ids:
         dec_rows = session.execute(
@@ -697,26 +749,27 @@ def distill_playbook(
 
     valid_mem_ids = [str(m.id) for m, _ in selected]
     valid_mem_set = set(valid_mem_ids)
-    regime_by_mem_id: dict[str, str] = {
-        str(m.id): regime_by_decision[m.decision_id]
-        for m, _ in selected
-        if m.decision_id in regime_by_decision
-        and regime_by_decision[m.decision_id] in {"BULLISH", "NEUTRAL", "BEARISH"}
-    }
     lesson_lines: list[str] = []
     for mem, lessons in selected:
         items_text = "；".join(
             f"[{le.get('confidence')}] {le.get('lesson')} (适用: {', '.join(le.get('applicability_conditions') or []) or '通用'})"
             for le in lessons
         )
-        regime_label = regime_by_decision.get(mem.decision_id)
+        regime_label = regime_by_decision.get(mem.decision_id) if mem.decision_id is not None else None
         regime_tag = f" | 体制: {regime_label}" if regime_label else ""
         lesson_lines.append(
             f"- [memory_id: {mem.id}{regime_tag} | 行业: {mem.industry} | 策略: {mem.strategy}] {items_text}"
         )
 
+    bucket_counts = {reg: 0 for reg in _REGIME_BUCKETS}
+    for r in active_rows:
+        bucket_counts[_norm_regime(r.applicable_regime)] += 1
+    bucket_summary = " | ".join(
+        f"{reg} {bucket_counts[reg]}/{max_active_rules}" for reg in _REGIME_BUCKETS
+    )
+
     user_prompt = (
-        f"当前 ACTIVE 准则数量: {len(active_rows)} / 上限 {max_active_rules}。\n\n"
+        f"当前 ACTIVE 准则分布（单体制上限 {max_active_rules} 条）: {bucket_summary}。\n\n"
         f"【现有 ACTIVE 准则】:\n" + "\n".join(active_lines) + "\n\n"
         f"{retired_block}"
         f"【待蒸馏增量高质量复盘教训（共 {len(selected)} 条）】:\n" + "\n".join(lesson_lines)
@@ -783,6 +836,9 @@ def distill_playbook(
 
         carried_helpful = 0
         carried_contradicted = 0
+        invalidation_conds = [
+            s.strip() for s in (act.invalidation_conditions or []) if isinstance(s, str) and s.strip()
+        ]
         if act.operation == PlaybookOperation.REVISE:
             if len(targets) != 1:
                 warnings.append("REVISE 动作须精确指定 1 条现有 ACTIVE 目标规则，已跳过")
@@ -792,6 +848,10 @@ def distill_playbook(
             if not (old_rule.approved_by == "HUMAN" and request.auto_approve):
                 carried_helpful = old_rule.helpful_count // 2
                 carried_contradicted = old_rule.contradicted_count // 2
+            if not invalidation_conds and old_rule.invalidation_conditions:
+                invalidation_conds = list(old_rule.invalidation_conditions)
+            if scope.upper() == "ALL" and old_rule.applicable_scope.strip().upper() != "ALL":
+                scope = old_rule.applicable_scope
             ver = max_ver_by_id.get(rid, 0) + 1
             max_ver_by_id[rid] = ver
             replaces = [rid]
@@ -800,6 +860,14 @@ def distill_playbook(
             if not targets:
                 warnings.append("MERGE 动作缺少有效目标规则，已跳过")
                 continue
+            if not invalidation_conds:
+                inherited: list[str] = []
+                for tid in targets:
+                    for cond in active_by_id[tid].invalidation_conditions or []:
+                        c_str = str(cond).strip()
+                        if c_str and c_str not in inherited:
+                            inherited.append(c_str)
+                invalidation_conds = inherited[:2]
             rid = f"PB-{next_seq:03d}"
             next_seq += 1
             ver = 1
@@ -821,20 +889,6 @@ def distill_playbook(
             replaces = []
             srcs = raw_srcs or valid_mem_ids[:2]
 
-        resolved_regime = act.applicable_regime
-        if resolved_regime == "ALL":
-            src_regimes = {regime_by_mem_id[sid] for sid in srcs if sid in regime_by_mem_id}
-            for tid in replaces:
-                old_r = active_by_id.get(tid)
-                if old_r is not None and old_r.applicable_regime in {"BULLISH", "NEUTRAL", "BEARISH"}:
-                    src_regimes.add(old_r.applicable_regime)
-            if len(src_regimes) == 1:
-                only_regime = next(iter(src_regimes))
-                resolved_regime = only_regime  # type: ignore[assignment]
-                warnings.append(
-                    f"规则 {rid} 来源记忆仅覆盖单一市场体制 {only_regime}，applicable_regime 已收敛为 {only_regime}"
-                )
-
         drafts.append(
             AgentPlaybookRule(
                 id=uuid.uuid4(),
@@ -842,8 +896,8 @@ def distill_playbook(
                 version=ver,
                 rule_text=text,
                 applicable_scope=scope,
-                applicable_regime=resolved_regime,
-                invalidation_conditions=act.invalidation_conditions,
+                applicable_regime=act.applicable_regime,
+                invalidation_conditions=invalidation_conds,
                 source_memory_ids=srcs,
                 operation=act.operation.value,
                 replaces_rule_ids=replaces,

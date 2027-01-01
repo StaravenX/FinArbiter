@@ -323,6 +323,8 @@ def settle_due_memories(
     norm_code = normalize_stock_code(request.stock_code) if request.stock_code else None
 
     stmt = select(AgentMemory).where(AgentMemory.status == MemoryStatus.PENDING.value)
+    if request.memory_id is not None:
+        stmt = stmt.where(AgentMemory.id == request.memory_id)
     if norm_code:
         stmt = stmt.where(AgentMemory.stock_code == norm_code)
     pending_rows = list(
@@ -466,7 +468,9 @@ def settle_due_memories(
 
     distilled_rule_ids: list[str] = []
     should_distill = (
-        request.auto_distill if request.auto_distill is not None else request.auto_reflect
+        request.auto_distill
+        if request.auto_distill is not None
+        else (request.auto_reflect and bool(reflected_ids))
     )
     if should_distill:
         try:

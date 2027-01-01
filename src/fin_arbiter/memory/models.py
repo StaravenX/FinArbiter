@@ -52,10 +52,10 @@ class AgentMemory(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    decision_id: Mapped[uuid.UUID] = mapped_column(
+    decision_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("decision_archives.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     observation_days: Mapped[int] = mapped_column(Integer, nullable=False)

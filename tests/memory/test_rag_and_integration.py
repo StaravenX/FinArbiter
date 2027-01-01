@@ -355,6 +355,7 @@ def test_settlement_auto_updates_playbook_feedback_idempotently(db_session: Sess
                 "stop_loss_price": 90.0 if rating == "BUY" else None,
                 "target_profit_price": 120.0 if rating == "BUY" else None,
                 "recommended_position_pct": 20.0 if rating == "BUY" else 0.0,
+                "executive_summary": f"本次评估依据 {pb.rule_id} 执行。",
             }
         )
         dec = DecisionArchive(
@@ -698,7 +699,10 @@ def test_auto_playbook_feedback_circuit_breaker(db_session: Session):
         stock_code="600519",
         rating="BUY",
         dates={"trade_date": "2026-04-17"},
-        report_payload={"memory_provenance": {"playbook_rule_ids": ["PB-901", "PB-902"]}},
+        report_payload={
+            "decision": {"executive_summary": "本次裁决参考 PB-901 与 PB-902 执行。"},
+            "memory_provenance": {"playbook_rule_ids": ["PB-901", "PB-902"]},
+        },
     )
     snap: dict[str, object] = {}
     apply_playbook_feedback_for_decision(
