@@ -1,0 +1,360 @@
+# 历史 PIT 脱敏全市场周频回测报告
+
+- **回测区间**：`2026-04-01` ~ `2026-09-30`（共 125 个交易日，25 次周频调仓）
+- **调仓日列表**：2026-04-01, 2026-04-09, 2026-04-16, 2026-04-23, 2026-04-30, 2026-05-12, 2026-05-19, 2026-05-26, 2026-06-02, 2026-06-09, 2026-06-16, 2026-06-24, 2026-07-01, 2026-07-08, 2026-07-15, 2026-07-22, 2026-07-29, 2026-08-05, 2026-08-12, 2026-08-19, 2026-08-26, 2026-09-02, 2026-09-09, 2026-09-16, 2026-09-23
+- **初始资金**：¥1,000,000 | **最多持仓**：5 只 | **每周新选**：动态区间 3–5 只（Planner 自主确定） | **选股模式**：`dynamic` | **组合管理师**：`True` | **行情口径**：`qfq`
+- **基线口径**：`quant_only` 为纯选股基线（等权，直接复用同套选股打分结果等权买入 Top 标的，跳过单股 AI 分析、多空辩论与 PM 裁决，配固定 `-8%` 止损 / `+15%` 止盈与跌出候选池轮换）；报告拆解动态 Planner 入选股 5 日等权收益与 PM/执行层组合净值。
+- **反泄露口径**：真实代码/名称脱敏为 `STKxxx`，行业置为 `脱敏行业`，日期整体平移 `-4` 年，屏蔽自由文本新闻/公告/异动正文，仅保留量化三面与结构化风控/外盘涨跌。
+
+## 一、6 组消融对比总表
+
+| 实验臂 | 期末权益 | 总收益率 | 超额收益(vs沪深300) | 最大回撤 | 夏普 | 成交笔数 | 限价成交率 | 平仓胜率 | 总费用 | LLM调用 | Token(输入/输出) | 耗时(s) | 风控拦截 | 记忆结算/命中 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `csi300` | ¥962,782.28 | -3.72% | +0.00% | -14.21% | — | 0 | — | — | ¥0.00 | 0 | — | 0.0 | 0 | — |
+| `quant_only` | ¥804,343.95 | -19.57% | -15.84% | -28.24% | -1.32 | 231 | 100.0% | 40.4% | ¥21,392.40 | 25 | 75,547/77,630 | 991.1 | 0 | — |
+| `baseline_a_single_llm` | ¥989,262.14 | -1.07% | +2.65% | -11.16% | -0.12 | 88 | 73.1% | 54.0% | ¥4,583.73 | 258 | 1,122,691/872,742 | 5925.1 | 0 | — |
+| `baseline_b_analysts_only` | ¥1,012,334.16 | +1.23% | +4.96% | -13.34% | 0.13 | 89 | 77.4% | 52.1% | ¥5,461.73 | 265 | 2,100,737/1,162,756 | 8071.2 | 0 | — |
+| `full_memory_off` | ¥1,144,009.24 | +14.40% | +18.12% | -11.74% | 1.24 | 59 | 76.0% | 65.0% | ¥3,662.69 | 1141 | 10,411,498/2,322,913 | 13671.4 | 0 | — |
+| `full_memory_on` | ¥1,147,041.62 | +14.70% | +18.43% | -11.74% | 1.25 | 47 | 63.2% | 77.1% | ¥3,007.26 | 1121 | 10,189,503/2,549,503 | 9604.2 | 0 | 165/83 |
+
+- 共享四维分析师层累计：调用 `1092` 次，耗时 `8212.0s`，Token `1,624,420/3,277,704`（缓存命中 `642,944`）
+- 共享动态 Planner 累计：调用 `25` 次，耗时 `991.1s`，Token `75,547/77,630`（缓存命中 `61,376`）
+
+## 一（附）、决策质量与风险调整指标对比
+
+| 实验臂 | PM建仓/加仓指令数 | 指令5日胜率 | 指令5日跑赢基准率 | 指令5日均收益 | 排雷信号数 | 排雷下跌准确率 | 排雷跑输基准率 | 盈亏比 | 止损率 | 卡玛比率 | 后半程收益 | 后半程指令胜率 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `quant_only` | 117 | 43.6% | 41.0% | -0.95% | 0 | — | — | 1.06 | 26.3% | -0.69 | -6.21% | 45.5% |
+| `baseline_a_single_llm` | 53 | 45.3% | 43.4% | -0.71% | 68 | 57.4% | 61.8% | 0.68 | 20.0% | -0.10 | -2.90% | 47.8% |
+| `baseline_b_analysts_only` | 53 | 43.4% | 39.6% | -0.28% | 68 | 55.9% | 58.8% | 1.04 | 16.7% | 0.09 | -4.27% | 36.8% |
+| `full_memory_off` | 25 | 60.0% | 60.0% | +0.84% | 98 | 59.2% | 63.3% | 1.39 | 12.5% | 1.23 | -0.25% | 72.7% |
+| `full_memory_on` | 19 | 63.2% | 57.9% | +1.26% | 101 | 59.4% | 63.4% | 0.92 | 11.4% | 1.25 | +0.35% | 100.0% |
+
+- 口径说明：「PM建仓/加仓指令数」统计 `PM:BUY`（含对已有持仓的加仓指令，不含 `PM:HOLD`）；真实持有期决策准确率请结合总表及分阶段表的「平仓胜率」评估。
+
+## 二、周度选股与调仓日志
+
+### 信号日 `2026-04-01` -> 执行日 `2026-04-02`
+- 静态量化候选 Top 标的：600873, 601919, 600011, 600901, 002352
+- 动态 Planner 候选 Top 标的：600873, 601919, 600011, 600901, 002352（策略：`周频全市场防御型多因子选股（BEARISH 质量+低波+估值再平衡）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.3, "value": 0.3, "low_volatility": 0.25, "momentum_20d_ex_5d": 0.1, "momentum_20d": 0.05, "momentum_5d": 0.0} | 5日等权均收益:-1.38%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`36.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`30.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`20.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`20.0%`
+- `quant_only`：600873:BUY(QUEUED), 601919:BUY(QUEUED), 600011:BUY(QUEUED), 600901:BUY(QUEUED), 002352:BUY(QUEUED)
+- `baseline_a_single_llm`：002352:BUY->PM:BUY(11%)(PASSED), 600873:BUY->PM:BUY(9%)(PASSED), 600011:BUY->PM:BUY(8%)(PASSED), 600901:BUY->PM:BUY(8%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：002352:BUY->PM:BUY(12%)(PASSED), 600873:BUY->PM:BUY(10%)(PASSED), 600901:BUY->PM:BUY(8%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002352:BUY->PM:BUY(20%)(PASSED), 600873:WATCH->PM:SKIP(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 600901:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002352:BUY->PM:BUY(20%)(PASSED), 600873:WATCH->PM:SKIP(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 600901:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-04-09` -> 执行日 `2026-04-10`
+- 静态量化候选 Top 标的：603202, 002432, 600741, 603259, 603296
+- 动态 Planner 候选 Top 标的：603202, 002432, 600741, 603259, 603296（策略：`周频全市场·弱广度防御型多因子选股（ST剔除+流动性底线+行业分散）` | 情绪:`NEUTRAL` | 权重:{"value": 0.3, "implied_roe": 0.25, "momentum_20d_ex_5d": 0.2, "momentum_20d": 0.15, "momentum_5d": 0.1, "low_volatility": 0.0} | 5日等权均收益:-3.13%）
+- `baseline_a_single_llm` PM 计划：环境=`NEUTRAL` | 目标总仓=`55.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`55.0%`
+- `full_memory_off` PM 计划：环境=`NEUTRAL` | 目标总仓=`8.0%`
+- `full_memory_on` PM 计划：环境=`NEUTRAL` | 目标总仓=`8.0%`
+- `quant_only`：600873:SELL(QUEUED), 601919:SELL(QUEUED), 600011:SELL(QUEUED), 600901:SELL(QUEUED), 002352:SELL(QUEUED), 603202:BUY(QUEUED), 002432:BUY(QUEUED), 600741:BUY(QUEUED), 603259:BUY(QUEUED), 603296:BUY(QUEUED)
+- `baseline_a_single_llm`：603202:BUY->PM:BUY(12%)(PASSED), 603259:BUY->PM:BUY(12%)(PASSED), 600901:HOLD->PM:HOLD(12%)(PASSED), 603296:BUY->PM:BUY(11%)(PASSED), 002352:HOLD->PM:HOLD(8%)(PASSED), 600741:BUY->PM:SKIP(0%)(PASSED), 002432:BUY->PM:SKIP(0%)(PASSED), 600873:HOLD->PM:SELL(0%)(PASSED), 600011:HOLD->PM:SELL(0%)(PASSED)
+- `baseline_b_analysts_only`：603202:BUY->PM:BUY(13%)(PASSED), 600741:BUY->PM:BUY(13%)(PASSED), 603259:BUY->PM:BUY(12%)(PASSED), 600901:HOLD->PM:HOLD(9%)(PASSED), 603296:BUY->PM:BUY(8%)(PASSED), 002352:HOLD->PM:SELL(0%)(PASSED), 600873:REDUCE->PM:SELL(0%)(PASSED), 002432:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002352:REDUCE->PM:REDUCE(8%)(PASSED), 600741:WATCH->PM:SKIP(0%)(PASSED), 002432:WATCH->PM:SKIP(0%)(PASSED), 603202:WATCH->PM:SKIP(0%)(PASSED), 603259:WATCH->PM:SKIP(0%)(PASSED), 603296:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002352:REDUCE->PM:REDUCE(8%)(PASSED), 600741:WATCH->PM:SKIP(0%)(PASSED), 002432:WATCH->PM:SKIP(0%)(PASSED), 603202:WATCH->PM:SKIP(0%)(PASSED), 603259:WATCH->PM:SKIP(0%)(PASSED), 603296:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-04-16` -> 执行日 `2026-04-17`
+- 静态量化候选 Top 标的：002192, 300432, 301196, 300502, 603115
+- 动态 Planner 候选 Top 标的：002192, 300432, 301196, 300502, 603115（策略：`周频全市场·广度修复期质量动量轮动（Growth-Momentum）` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.2, "value": 0.05, "momentum_20d": 0.25, "momentum_5d": 0.15, "momentum_20d_ex_5d": 0.35, "low_volatility": 0.0} | 5日等权均收益:+8.30%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`80.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `quant_only`：603202:SELL(QUEUED), 600741:SELL(QUEUED), 603259:SELL(QUEUED), 603296:SELL(QUEUED), 002192:BUY(QUEUED), 300432:BUY(QUEUED), 301196:BUY(QUEUED), 300502:BUY(QUEUED), 603115:BUY(QUEUED)
+- `baseline_a_single_llm`：300502:BUY->PM:BUY(19%)(PASSED), 002192:BUY->PM:BUY(17%)(PASSED), 301196:BUY->PM:BUY(14%)(PASSED), 002352:HOLD->PM:HOLD(13%)(PASSED), 600901:HOLD->PM:HOLD(13%)(PASSED), 603296:HOLD->PM:SELL(0%)(PASSED), 300432:BUY->PM:SKIP(0%)(PASSED), 603115:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：002192:BUY->PM:BUY(21%)(PASSED), 300502:BUY->PM:BUY(18%)(PASSED), 301196:BUY->PM:BUY(15%)(PASSED), 600741:HOLD->PM:HOLD(13%)(PASSED), 603115:BUY->PM:BUY(13%)(PASSED), 600901:REDUCE->PM:SELL(0%)(PASSED), 300432:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：300502:BUY->PM:BUY(27%)(PASSED), 301196:BUY->PM:BUY(22%)(PASSED), 002192:BUY->PM:BUY(21%)(PASSED), 002352:HOLD->PM:HOLD(8%)(PASSED), 300432:WATCH->PM:SKIP(0%)(PASSED), 603115:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：300502:BUY->PM:BUY(27%)(PASSED), 301196:BUY->PM:BUY(22%)(PASSED), 002192:BUY->PM:BUY(21%)(PASSED), 002352:HOLD->PM:HOLD(8%)(PASSED), 300432:WATCH->PM:SKIP(0%)(PASSED), 603115:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-04-23` -> 执行日 `2026-04-24`
+- 静态量化候选 Top 标的：300308, 301219, 002475, 002273, 300857
+- 动态 Planner 候选 Top 标的：300308, 301219, 002475, 002273, 300857（策略：`牛市中期广度修复·质量动量周频全市场多因子选股` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.3, "value": 0.15, "momentum_20d_ex_5d": 0.3, "momentum_20d": 0.15, "momentum_5d": 0.1, "low_volatility": 0.0} | 5日等权均收益:+1.01%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `quant_only`：002192:SELL(QUEUED), 300432:SELL(QUEUED), 301196:SELL(QUEUED), 300502:SELL(QUEUED), 603115:SELL(QUEUED), 300308:BUY(QUEUED), 301219:BUY(QUEUED), 002475:BUY(QUEUED), 002273:BUY(QUEUED), 300857:BUY(QUEUED)
+- `baseline_a_single_llm`：002475:BUY->PM:BUY(21%)(PASSED), 002273:BUY->PM:BUY(17%)(PASSED), 301219:BUY->PM:BUY(15%)(PASSED), 002352:HOLD->PM:HOLD(11%)(PASSED), 600901:HOLD->PM:HOLD(11%)(PASSED), 300308:BUY->PM:SKIP(0%)(PASSED), 300857:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：600741:HOLD->PM:HOLD(15%)(PASSED), 002475:BUY->PM:BUY(18%)(PASSED), 300308:BUY->PM:BUY(20%)(PASSED), 002192:REDUCE->PM:REDUCE(15%)(PASSED), 603115:REDUCE->PM:REDUCE(10%)(PASSED), 002273:BUY->PM:SKIP(0%)(PASSED), 300857:BUY->PM:SKIP(0%)(PASSED), 301219:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002475:BUY->PM:BUY(29%)(PASSED), 002273:BUY->PM:BUY(26%)(PASSED), 002192:HOLD->PM:HOLD(21%)(PASSED), 002352:REDUCE->PM:SELL(0%)(PASSED), 300308:WATCH->PM:SKIP(0%)(PASSED), 300857:WATCH->PM:SKIP(0%)(PASSED), 301219:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002475:BUY->PM:BUY(29%)(PASSED), 002273:BUY->PM:BUY(26%)(PASSED), 002192:HOLD->PM:HOLD(21%)(PASSED), 002352:REDUCE->PM:SELL(0%)(PASSED), 300308:WATCH->PM:SKIP(0%)(PASSED), 300857:WATCH->PM:SKIP(0%)(PASSED), 301219:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-04-30` -> 执行日 `2026-05-06`
+- 静态量化候选 Top 标的：301219, 002947, 001309, 688677, 300390
+- 动态 Planner 候选 Top 标的：301219, 002947, 001309, 688677, 300390（策略：`周频全市场·牛市动量+质量成长多因子选股（行业分散版）` | 情绪:`BULLISH` | 权重:{"momentum_20d": 0.3, "momentum_20d_ex_5d": 0.25, "implied_roe": 0.25, "value": 0.1, "momentum_5d": 0.1, "low_volatility": 0.0} | 5日等权均收益:+5.59%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`80.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`80.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `quant_only`：002475:SELL(QUEUED), 002273:SELL(QUEUED), 300857:SELL(QUEUED), 002947:BUY(QUEUED), 001309:BUY(QUEUED), 688677:BUY(QUEUED), 300390:BUY(QUEUED)
+- `baseline_a_single_llm`：001309:BUY->PM:BUY(18%)(PASSED), 002273:HOLD->PM:HOLD(17%)(PASSED), 301219:BUY->PM:BUY(18%)(PASSED), 002475:HOLD->PM:REDUCE(17%)(PASSED), 002352:HOLD->PM:HOLD(10%)(PASSED), 002947:BUY->PM:SKIP(0%)(PASSED), 300390:BUY->PM:SKIP(0%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：002947:BUY->PM:BUY(16%)(PASSED), 301219:BUY->PM:BUY(16%)(PASSED), 001309:BUY->PM:BUY(16%)(PASSED), 002192:HOLD->PM:REDUCE(16%)(PASSED), 300308:HOLD->PM:HOLD(16%)(PASSED), 002475:HOLD->PM:SELL(0%)(PASSED), 603115:HOLD->PM:SELL(0%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED), 300390:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002273:HOLD->PM:HOLD(24%)(PASSED), 002947:BUY->PM:BUY(17%)(PASSED), 002475:REDUCE->PM:REDUCE(18%)(PASSED), 002192:REDUCE->PM:REDUCE(17%)(PASSED), 301219:WATCH->PM:SKIP(0%)(PASSED), 001309:WATCH->PM:SKIP(0%)(PASSED), 300390:WATCH->PM:SKIP(0%)(PASSED), 688677:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002273:HOLD->PM:HOLD(24%)(PASSED), 002947:BUY->PM:BUY(17%)(PASSED), 002475:REDUCE->PM:REDUCE(18%)(PASSED), 002192:REDUCE->PM:REDUCE(17%)(PASSED), 301219:WATCH->PM:SKIP(0%)(PASSED), 001309:WATCH->PM:SKIP(0%)(PASSED), 300390:WATCH->PM:SKIP(0%)(PASSED), 688677:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-05-12` -> 执行日 `2026-05-13`
+- 静态量化候选 Top 标的：688677, 600961, 301603, 300604, 601126
+- 动态 Planner 候选 Top 标的：688677, 600961, 301603, 300604, 601126（策略：`周频全市场·多头趋势动量+盈利质量复合选股（行业中性打分）` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.25, "value": 0.0, "momentum_20d": 0.35, "momentum_5d": 0.15, "momentum_20d_ex_5d": 0.25, "low_volatility": 0.0} | 5日等权均收益:+1.53%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`88.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`85.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`85.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`85.0%`
+- `quant_only`：301219:SELL(QUEUED), 002947:SELL(QUEUED), 001309:SELL(QUEUED), 600961:BUY(QUEUED), 301603:BUY(QUEUED), 300604:BUY(QUEUED), 601126:BUY(QUEUED)
+- `baseline_a_single_llm`：600961:BUY->PM:BUY(20%)(PASSED), 300604:BUY->PM:BUY(20%)(PASSED), 002475:HOLD->PM:HOLD(17%)(PASSED), 002273:HOLD->PM:HOLD(17%)(PASSED), 601126:BUY->PM:BUY(14%)(PASSED), 002352:HOLD->PM:SELL(0%)(PASSED), 301603:BUY->PM:SKIP(0%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：600961:BUY->PM:BUY(21%)(PASSED), 301603:BUY->PM:BUY(19%)(PASSED), 300308:HOLD->PM:HOLD(18%)(PASSED), 300604:BUY->PM:BUY(19%)(PASSED), 002192:REDUCE->PM:REDUCE(8%)(PASSED), 601126:BUY->PM:SKIP(0%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002273:HOLD->PM:HOLD(25%)(PASSED), 002475:HOLD->PM:HOLD(19%)(PASSED), 600961:BUY->PM:BUY(16%)(PASSED), 301603:BUY->PM:BUY(16%)(PASSED), 002192:REDUCE->PM:REDUCE(9%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED), 601126:BUY->PM:SKIP(0%)(PASSED), 300604:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002273:HOLD->PM:HOLD(25%)(PASSED), 002475:HOLD->PM:HOLD(19%)(PASSED), 600961:BUY->PM:BUY(16%)(PASSED), 301603:BUY->PM:BUY(16%)(PASSED), 002192:REDUCE->PM:REDUCE(9%)(PASSED), 688677:BUY->PM:SKIP(0%)(PASSED), 601126:BUY->PM:SKIP(0%)(PASSED), 300604:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-05-19` -> 执行日 `2026-05-20`
+- 静态量化候选 Top 标的：688313, 600961, 603268, 001389, 603256
+- 动态 Planner 候选 Top 标的：688313, 600961, 603268, 001389, 603256（策略：`周频全市场·多头趋势回踩+成长动量多因子选股（5只≤，行业分散）` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.25, "value": 0.0, "momentum_20d": 0.35, "momentum_5d": 0.0, "momentum_20d_ex_5d": 0.3, "low_volatility": 0.1} | 5日等权均收益:+7.07%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`82.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `quant_only`：688677:SELL(QUEUED), 301603:SELL(QUEUED), 601126:SELL(QUEUED), 688313:BUY(QUEUED), 600961:BUY(QUEUED), 603268:BUY(QUEUED), 001389:BUY(QUEUED), 603256:BUY(QUEUED)
+- `baseline_a_single_llm`：300604:HOLD->PM:HOLD(21%)(PASSED), 603268:BUY->PM:BUY(13%)(PASSED), 002273:HOLD->PM:REDUCE(17%)(PASSED), 600961:HOLD->PM:REDUCE(16%)(PASSED), 002475:HOLD->PM:REDUCE(15%)(PASSED), 001389:BUY->PM:SKIP(0%)(PASSED), 603256:BUY->PM:SKIP(0%)(PASSED), 688313:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：001389:BUY->PM:BUY(18%)(PASSED), 300604:HOLD->PM:HOLD(18%)(PASSED), 603268:BUY->PM:BUY(17%)(PASSED), 688313:BUY->PM:BUY(15%)(PASSED), 300308:REDUCE->PM:REDUCE(10%)(PASSED), 002192:REDUCE->PM:SELL(0%)(PASSED), 600961:REDUCE->PM:SELL(0%)(PASSED), 603256:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002273:HOLD->PM:HOLD(29%)(PASSED), 001389:BUY->PM:BUY(17%)(PASSED), 002475:HOLD->PM:REDUCE(16%)(PASSED), 600961:REDUCE->PM:REDUCE(13%)(PASSED), 002192:REDUCE->PM:SELL(0%)(PASSED), 688313:WATCH->PM:SKIP(0%)(PASSED), 603268:WATCH->PM:SKIP(0%)(PASSED), 603256:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002273:HOLD->PM:HOLD(29%)(PASSED), 001389:BUY->PM:BUY(17%)(PASSED), 002475:HOLD->PM:REDUCE(16%)(PASSED), 600961:REDUCE->PM:REDUCE(13%)(PASSED), 002192:REDUCE->PM:SELL(0%)(PASSED), 688313:WATCH->PM:SKIP(0%)(PASSED), 603268:WATCH->PM:SKIP(0%)(PASSED), 603256:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-05-26` -> 执行日 `2026-05-27`
+- 静态量化候选 Top 标的：300124, 688059, 001359, 002290, 001337
+- 动态 Planner 候选 Top 标的：300124, 688059, 001359, 002290, 001337（策略：`周频全市场·趋势确认+质量动量多因子选股（窄幅结构性行情版）` | 情绪:`NEUTRAL` | 权重:{"implied_roe": 0.25, "value": 0.1, "momentum_20d": 0.25, "momentum_5d": 0.05, "momentum_20d_ex_5d": 0.25, "low_volatility": 0.1} | 5日等权均收益:-8.82%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`86.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`80.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `quant_only`：688313:SELL(QUEUED), 600961:SELL(QUEUED), 001389:SELL(QUEUED), 603256:SELL(QUEUED), 300124:BUY(QUEUED), 688059:BUY(QUEUED), 001359:BUY(QUEUED), 002290:BUY(QUEUED), 001337:BUY(QUEUED)
+- `baseline_a_single_llm`：001337:BUY->PM:BUY(18%)(PASSED), 300604:HOLD->PM:HOLD(19%)(PASSED), 600961:HOLD->PM:HOLD(17%)(PASSED), 002273:HOLD->PM:REDUCE(16%)(PASSED), 688059:BUY->PM:BUY(16%)(PASSED), 603268:HOLD->PM:SELL(0%)(PASSED), 002475:HOLD->PM:SELL(0%)(PASSED), 002290:BUY->PM:SKIP(0%)(PASSED), 300124:BUY->PM:SKIP(0%)(PASSED), 001359:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300124:BUY->PM:BUY(18%)(PASSED), 001337:BUY->PM:BUY(17%)(PASSED), 688059:BUY->PM:BUY(18%)(PASSED), 300604:HOLD->PM:REDUCE(15%)(PASSED), 300308:REDUCE->PM:REDUCE(12%)(PASSED), 603268:REDUCE->PM:SELL(0%)(PASSED), 688313:REDUCE->PM:SELL(0%)(PASSED), 001359:BUY->PM:SKIP(0%)(PASSED), 002290:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：001337:BUY->PM:BUY(26%)(PASSED), 002273:HOLD->PM:HOLD(27%)(PASSED), 002475:REDUCE->PM:REDUCE(14%)(PASSED), 600961:REDUCE->PM:REDUCE(8%)(PASSED), 002290:WATCH->PM:SKIP(0%)(PASSED), 300124:WATCH->PM:SKIP(0%)(PASSED), 001359:WATCH->PM:SKIP(0%)(PASSED), 688059:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：001337:BUY->PM:BUY(26%)(PASSED), 002273:HOLD->PM:HOLD(27%)(PASSED), 002475:REDUCE->PM:REDUCE(14%)(PASSED), 600961:REDUCE->PM:REDUCE(8%)(PASSED), 002290:WATCH->PM:SKIP(0%)(PASSED), 300124:WATCH->PM:SKIP(0%)(PASSED), 001359:WATCH->PM:SKIP(0%)(PASSED), 688059:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-06-02` -> 执行日 `2026-06-03`
+- 静态量化候选 Top 标的：000651, 688332, 000685, 002011, 601799
+- 动态 Planner 候选 Top 标的：000651, 688332, 000685, 002011, 601799（策略：`周频全市场·熊市防御型质量价值+中期动量多因子轮动` | 情绪:`BEARISH` | 权重:{"value": 0.3, "implied_roe": 0.3, "momentum_20d_ex_5d": 0.2, "low_volatility": 0.2, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:-4.17%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`36.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`32.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`33.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`33.0%`
+- `quant_only`：000651:BUY(QUEUED), 688332:BUY(QUEUED), 000685:BUY(QUEUED), 002011:BUY(QUEUED), 601799:BUY(QUEUED)
+- `baseline_a_single_llm`：000651:BUY->PM:BUY(10%)(PASSED), 002273:HOLD->PM:REDUCE(10%)(PASSED), 600961:HOLD->PM:REDUCE(8%)(PASSED), 688059:HOLD->PM:REDUCE(8%)(PASSED), 688332:BUY->PM:SKIP(0%)(PASSED), 000685:BUY->PM:SKIP(0%)(PASSED), 002011:BUY->PM:SKIP(0%)(PASSED), 601799:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300308:HOLD->PM:HOLD(16%)(PASSED), 000651:BUY->PM:BUY(8%)(PASSED), 688332:BUY->PM:BUY(8%)(PASSED), 300124:HOLD->PM:SELL(0%)(PASSED), 688059:REDUCE->PM:SELL(0%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 601799:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:BUY->PM:BUY(12%)(PASSED), 002475:REDUCE->PM:REDUCE(11%)(PASSED), 002273:REDUCE->PM:REDUCE(10%)(PASSED), 600961:REDUCE->PM:SELL(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED), 688332:WATCH->PM:SKIP(0%)(PASSED), 601799:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:BUY->PM:BUY(12%)(PASSED), 002475:REDUCE->PM:REDUCE(11%)(PASSED), 002273:REDUCE->PM:REDUCE(10%)(PASSED), 600961:REDUCE->PM:SELL(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED), 688332:WATCH->PM:SKIP(0%)(PASSED), 601799:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-06-09` -> 执行日 `2026-06-10`
+- 静态量化候选 Top 标的：000651, 600323, 002011, 601919, 000682
+- 动态 Planner 候选 Top 标的：000651, 600323, 002011, 601919, 000682（策略：`周频全市场·质量价值防御多因子策略（BEARISH）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.35, "value": 0.3, "momentum_20d_ex_5d": 0.15, "low_volatility": 0.2, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:-0.63%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`35.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`28.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`18.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`18.0%`
+- `quant_only`：601799:SELL(QUEUED), 600323:BUY(QUEUED), 002011:BUY(QUEUED), 601919:BUY(QUEUED), 000682:BUY(QUEUED)
+- `baseline_a_single_llm`：688059:HOLD->PM:HOLD(10%)(PASSED), 002273:HOLD->PM:HOLD(9%)(PASSED), 600323:BUY->PM:BUY(8%)(PASSED), 000651:HOLD->PM:HOLD(8%)(PASSED), 002011:BUY->PM:SKIP(0%)(PASSED), 000682:BUY->PM:SKIP(0%)(PASSED), 600961:REDUCE->PM:SELL(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300308:REDUCE->PM:REDUCE(12%)(PASSED), 688332:HOLD->PM:HOLD(8%)(PASSED), 601919:BUY->PM:BUY(8%)(PASSED), 000651:REDUCE->PM:SELL(0%)(PASSED), 600323:WATCH->PM:SKIP(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 000682:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：002475:REDUCE->PM:REDUCE(9%)(PASSED), 002273:REDUCE->PM:REDUCE(9%)(PASSED), 000651:REDUCE->PM:SELL(0%)(PASSED), 000682:WATCH->PM:SKIP(0%)(PASSED), 600323:WATCH->PM:SKIP(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：002475:REDUCE->PM:REDUCE(9%)(PASSED), 002273:REDUCE->PM:REDUCE(9%)(PASSED), 000651:REDUCE->PM:SELL(0%)(PASSED), 000682:WATCH->PM:SKIP(0%)(PASSED), 600323:WATCH->PM:SKIP(0%)(PASSED), 002011:WATCH->PM:SKIP(0%)(PASSED), 601919:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-06-16` -> 执行日 `2026-06-17`
+- 静态量化候选 Top 标的：603379, 603605, 688401, 001301, 300308
+- 动态 Planner 候选 Top 标的：603379, 603605, 688401, 001301, 300308（策略：`周频全市场·大市值结构强势 × 质量动量复合（BULLISH-窄广度适配）` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.3, "value": 0.15, "momentum_20d": 0.25, "momentum_5d": 0.1, "momentum_20d_ex_5d": 0.15, "low_volatility": 0.05} | 5日等权均收益:+1.20%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `quant_only`：000651:SELL(QUEUED), 600323:SELL(QUEUED), 002011:SELL(QUEUED), 601919:SELL(QUEUED), 000682:SELL(QUEUED), 603379:BUY(QUEUED), 603605:BUY(QUEUED), 688401:BUY(QUEUED), 001301:BUY(QUEUED), 300308:BUY(QUEUED)
+- `baseline_a_single_llm`：603379:BUY->PM:BUY(21%)(PASSED), 688401:BUY->PM:BUY(16%)(PASSED), 300308:BUY->PM:BUY(16%)(PASSED), 688059:HOLD->PM:HOLD(13%)(PASSED), 000651:HOLD->PM:HOLD(10%)(PASSED), 002273:HOLD->PM:SELL(0%)(PASSED), 600323:HOLD->PM:SELL(0%)(PASSED), 603605:BUY->PM:SKIP(0%)(PASSED), 001301:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300308:REDUCE->PM:REDUCE(12%)(PASSED), 688332:REDUCE->PM:SELL(0%)(PASSED), 601919:REDUCE->PM:SELL(0%)(PASSED), 603605:BUY->PM:BUY(17%)(PASSED), 001301:BUY->PM:BUY(16%)(PASSED), 603379:BUY->PM:BUY(16%)(PASSED), 688401:BUY->PM:BUY(16%)(PASSED)
+- `full_memory_off`：688401:BUY->PM:BUY(30%)(PASSED), 603379:BUY->PM:BUY(30%)(PASSED), 002273:REDUCE->PM:REDUCE(8%)(PASSED), 002475:REDUCE->PM:REDUCE(8%)(PASSED), 603605:WATCH->PM:SKIP(0%)(PASSED), 001301:WATCH->PM:SKIP(0%)(PASSED), 300308:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：688401:BUY->PM:BUY(30%)(PASSED), 603379:BUY->PM:BUY(30%)(PASSED), 002273:REDUCE->PM:REDUCE(8%)(PASSED), 002475:REDUCE->PM:REDUCE(8%)(PASSED), 603605:WATCH->PM:SKIP(0%)(PASSED), 001301:WATCH->PM:SKIP(0%)(PASSED), 300308:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-06-24` -> 执行日 `2026-06-25`
+- 静态量化候选 Top 标的：688332, 301377, 688498, 603663, 603186
+- 动态 Planner 候选 Top 标的：688332, 301377, 688498, 603663, 603186（策略：`周频全市场多因子结构轮动精选（质量+动量，行业内中性打分）` | 情绪:`NEUTRAL` | 权重:{"implied_roe": 0.3, "value": 0.1, "momentum_20d": 0.25, "momentum_5d": 0.15, "momentum_20d_ex_5d": 0.2, "low_volatility": 0.0} | 5日等权均收益:-6.99%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`62.0%`
+- `full_memory_off` PM 计划：环境=`NEUTRAL` | 目标总仓=`58.0%`
+- `full_memory_on` PM 计划：环境=`NEUTRAL` | 目标总仓=`58.0%`
+- `quant_only`：603379:SELL(QUEUED), 688401:SELL(QUEUED), 001301:SELL(QUEUED), 300308:SELL(QUEUED), 688332:BUY(QUEUED), 301377:BUY(QUEUED), 688498:BUY(QUEUED), 603663:BUY(QUEUED), 603186:BUY(QUEUED)
+- `baseline_a_single_llm`：603379:HOLD->PM:HOLD(23%)(PASSED), 688059:HOLD->PM:HOLD(13%)(PASSED), 688498:BUY->PM:BUY(15%)(PASSED), 688332:BUY->PM:BUY(15%)(PASSED), 688401:REDUCE->PM:REDUCE(12%)(PASSED), 000651:HOLD->PM:SELL(0%)(PASSED), 603663:BUY->PM:SKIP(0%)(PASSED), 301377:WATCH->PM:SKIP(0%)(PASSED), 603186:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：001301:HOLD->PM:HOLD(14%)(PASSED), 603379:HOLD->PM:HOLD(13%)(PASSED), 300308:HOLD->PM:HOLD(13%)(PASSED), 688332:BUY->PM:BUY(12%)(PASSED), 688401:REDUCE->PM:REDUCE(10%)(PASSED), 688498:BUY->PM:SKIP(0%)(PASSED), 603663:BUY->PM:SKIP(0%)(PASSED), 301377:WATCH->PM:SKIP(0%)(PASSED), 603186:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：603379:HOLD->PM:HOLD(30%)(PASSED), 688401:REDUCE->PM:REDUCE(20%)(PASSED), 002475:REDUCE->PM:REDUCE(8%)(PASSED), 002273:REDUCE->PM:SELL(0%)(PASSED), 688332:WATCH->PM:SKIP(0%)(PASSED), 301377:WATCH->PM:SKIP(0%)(PASSED), 603663:WATCH->PM:SKIP(0%)(PASSED), 603186:WATCH->PM:SKIP(0%)(PASSED), 688498:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：603379:HOLD->PM:HOLD(30%)(PASSED), 688401:REDUCE->PM:REDUCE(20%)(PASSED), 002475:REDUCE->PM:REDUCE(8%)(PASSED), 002273:REDUCE->PM:SELL(0%)(PASSED), 688332:WATCH->PM:SKIP(0%)(PASSED), 301377:WATCH->PM:SKIP(0%)(PASSED), 603663:WATCH->PM:SKIP(0%)(PASSED), 603186:WATCH->PM:SKIP(0%)(PASSED), 688498:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-07-01` -> 执行日 `2026-07-02`
+- 静态量化候选 Top 标的：002409, 688120, 301611, 688766, 603929
+- 动态 Planner 候选 Top 标的：002409, 688120, 301611, 688766, 603929（策略：`周频全市场·中性偏防守多因子（质量+中期动量）选股` | 情绪:`NEUTRAL` | 权重:{"implied_roe": 0.2, "value": 0.1, "momentum_20d": 0.3, "momentum_5d": 0.15, "momentum_20d_ex_5d": 0.25, "low_volatility": 0.0} | 5日等权均收益:-10.86%）
+- `baseline_a_single_llm` PM 计划：环境=`NEUTRAL` | 目标总仓=`56.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`62.0%`
+- `full_memory_off` PM 计划：环境=`NEUTRAL` | 目标总仓=`42.0%`
+- `full_memory_on` PM 计划：环境=`NEUTRAL` | 目标总仓=`46.0%`
+- `quant_only`：688332:SELL(QUEUED), 002409:BUY(QUEUED), 688120:BUY(QUEUED), 301611:BUY(QUEUED), 688766:BUY(QUEUED), 603929:BUY(QUEUED)
+- `baseline_a_single_llm`：603379:HOLD->PM:REDUCE(20%)(PASSED), 603929:BUY->PM:BUY(8%)(PASSED), 688401:HOLD->PM:REDUCE(12%)(PASSED), 688120:BUY->PM:BUY(8%)(PASSED), 688059:HOLD->PM:REDUCE(8%)(PASSED), 688766:BUY->PM:SKIP(0%)(PASSED), 002409:WATCH->PM:SKIP(0%)(PASSED), 301611:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603379:HOLD->PM:HOLD(16%)(PASSED), 688120:BUY->PM:BUY(12%)(PASSED), 688401:HOLD->PM:HOLD(11%)(PASSED), 300308:REDUCE->PM:REDUCE(11%)(PASSED), 001301:HOLD->PM:HOLD(12%)(PASSED), 301611:BUY->PM:SKIP(0%)(PASSED), 688766:BUY->PM:SKIP(0%)(PASSED), 002409:WATCH->PM:SKIP(0%)(PASSED), 603929:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：688401:HOLD->PM:HOLD(22%)(PASSED), 603379:REDUCE->PM:REDUCE(20%)(PASSED), 002409:WATCH->PM:SKIP(0%)(PASSED), 301611:WATCH->PM:SKIP(0%)(PASSED), 688766:WATCH->PM:SKIP(0%)(PASSED), 603929:WATCH->PM:SKIP(0%)(PASSED), 688120:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：603379:HOLD->PM:REDUCE(28%)(PASSED), 688401:HOLD->PM:REDUCE(18%)(PASSED), 002409:WATCH->PM:SKIP(0%)(PASSED), 688120:WATCH->PM:SKIP(0%)(PASSED), 301611:WATCH->PM:SKIP(0%)(PASSED), 603929:WATCH->PM:SKIP(0%)(PASSED), 688766:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-07-08` -> 执行日 `2026-07-09`
+- 静态量化候选 Top 标的：000685, 000651, 600704, 601336, 601117
+- 动态 Planner 候选 Top 标的：000685, 000651, 600704, 601336, 601117（策略：`熊市防御型周频全市场多因子选股（价值+质量+低波，行业中性、单行业限2只）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.3, "value": 0.3, "low_volatility": 0.3, "momentum_20d_ex_5d": 0.1, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:+3.79%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`24.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`35.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`10.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`15.0%`
+- `quant_only`：000685:BUY(QUEUED), 000651:BUY(QUEUED), 600704:BUY(QUEUED), 601336:BUY(QUEUED), 601117:BUY(QUEUED)
+- `baseline_a_single_llm`：601336:BUY->PM:BUY(8%)(PASSED), 000651:BUY->PM:BUY(8%)(PASSED), 000685:BUY->PM:BUY(8%)(PASSED), 603929:HOLD->PM:SELL(0%)(PASSED), 600704:BUY->PM:SKIP(0%)(PASSED), 601117:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300308:HOLD->PM:HOLD(19%)(PASSED), 601336:BUY->PM:BUY(8%)(PASSED), 688120:HOLD->PM:REDUCE(8%)(PASSED), 000651:BUY->PM:SKIP(0%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED), 600704:WATCH->PM:SKIP(0%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:BUY->PM:BUY(10%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 600704:WATCH->PM:SKIP(0%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:BUY->PM:BUY(15%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED), 600704:WATCH->PM:SKIP(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 000685:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-07-15` -> 执行日 `2026-07-16`
+- 静态量化候选 Top 标的：600704, 000651, 600060, 600323, 000987
+- 动态 Planner 候选 Top 标的：600704, 000651, 600060, 600323, 000987（策略：`周频全市场·熊市防御型质量价值多因子选股（Composite Score）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.35, "value": 0.35, "low_volatility": 0.15, "momentum_20d_ex_5d": 0.15, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:+1.21%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`34.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`38.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`26.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`25.0%`
+- `quant_only`：000685:SELL(QUEUED), 601336:SELL(QUEUED), 601117:SELL(QUEUED), 600060:BUY(QUEUED), 600323:BUY(QUEUED), 000987:BUY(QUEUED)
+- `baseline_a_single_llm`：601336:HOLD->PM:HOLD(9%)(PASSED), 000651:HOLD->PM:HOLD(9%)(PASSED), 600323:BUY->PM:BUY(8%)(PASSED), 600060:BUY->PM:BUY(8%)(PASSED), 600704:BUY->PM:SKIP(0%)(PASSED), 000987:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：300308:HOLD->PM:HOLD(14%)(PASSED), 601336:HOLD->PM:HOLD(8%)(PASSED), 688120:REDUCE->PM:SELL(0%)(PASSED), 600323:BUY->PM:BUY(8%)(PASSED), 000651:BUY->PM:BUY(8%)(PASSED), 600704:BUY->PM:SKIP(0%)(PASSED), 600060:BUY->PM:SKIP(0%)(PASSED), 000987:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：600060:BUY->PM:BUY(8%)(PASSED), 600323:BUY->PM:BUY(8%)(PASSED), 000651:HOLD->PM:HOLD(10%)(PASSED), 600704:WATCH->PM:SKIP(0%)(PASSED), 000987:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:HOLD->PM:REDUCE(14%)(PASSED), 600323:BUY->PM:BUY(11%)(PASSED), 600060:BUY->PM:SKIP(0%)(PASSED), 600704:WATCH->PM:SKIP(0%)(PASSED), 000987:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-07-22` -> 执行日 `2026-07-23`
+- 静态量化候选 Top 标的：600919, 600926, 600690, 601717, 600873
+- 动态 Planner 候选 Top 标的：600919, 600926, 600690, 601717, 600873（策略：`熊市防御型周频全市场多因子选股（低估值+高质量+低波动）` | 情绪:`BEARISH` | 权重:{"value": 0.35, "implied_roe": 0.3, "low_volatility": 0.25, "momentum_20d_ex_5d": 0.1, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:+2.82%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`33.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`16.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`27.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`20.0%`
+- `quant_only`：000651:SELL(QUEUED), 600704:SELL(QUEUED), 600060:SELL(QUEUED), 600323:SELL(QUEUED), 000987:SELL(QUEUED), 600919:BUY(QUEUED), 600926:BUY(QUEUED), 600690:BUY(QUEUED), 601717:BUY(QUEUED), 600873:BUY(QUEUED)
+- `baseline_a_single_llm`：601336:HOLD->PM:HOLD(8%)(PASSED), 000651:HOLD->PM:HOLD(8%)(PASSED), 600919:BUY->PM:BUY(8%)(PASSED), 600323:HOLD->PM:HOLD(8%)(PASSED), 600060:HOLD->PM:SELL(0%)(PASSED), 600926:BUY->PM:SKIP(0%)(PASSED), 601717:BUY->PM:SKIP(0%)(PASSED), 600690:BUY->PM:SKIP(0%)(PASSED), 600873:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：601336:HOLD->PM:HOLD(8%)(PASSED), 600323:HOLD->PM:HOLD(8%)(PASSED), 600926:WATCH->PM:SKIP(0%)(PASSED), 600873:WATCH->PM:SKIP(0%)(PASSED), 600919:WATCH->PM:SKIP(0%)(PASSED), 601717:WATCH->PM:SKIP(0%)(PASSED), 600690:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:HOLD->PM:HOLD(11%)(PASSED), 600060:HOLD->PM:HOLD(8%)(PASSED), 600323:HOLD->PM:HOLD(8%)(PASSED), 600926:WATCH->PM:SKIP(0%)(PASSED), 600690:WATCH->PM:SKIP(0%)(PASSED), 600919:WATCH->PM:SKIP(0%)(PASSED), 601717:WATCH->PM:SKIP(0%)(PASSED), 600873:HIGH_RISK_AVOID->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:HOLD->PM:HOLD(12%)(PASSED), 600323:REDUCE->PM:REDUCE(8%)(PASSED), 600919:WATCH->PM:SKIP(0%)(PASSED), 600926:WATCH->PM:SKIP(0%)(PASSED), 600690:WATCH->PM:SKIP(0%)(PASSED), 601717:WATCH->PM:SKIP(0%)(PASSED), 600873:HIGH_RISK_AVOID->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-07-29` -> 执行日 `2026-07-30`
+- 静态量化候选 Top 标的：600011, 601318, 601877, 600989, 601688
+- 动态 Planner 候选 Top 标的：600011, 601318, 601877, 600989, 601688（策略：`熊市防御型周频全市场多因子（低波+价值+质量，行业分散）` | 情绪:`BEARISH` | 权重:{"low_volatility": 0.4, "value": 0.3, "implied_roe": 0.3, "momentum_20d": 0.0, "momentum_5d": 0.0, "momentum_20d_ex_5d": 0.0} | 5日等权均收益:+0.11%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`33.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`33.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`28.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`23.0%`
+- `quant_only`：600919:SELL(QUEUED), 600926:SELL(QUEUED), 600690:SELL(QUEUED), 601717:SELL(QUEUED), 600873:SELL(QUEUED), 600011:BUY(QUEUED), 601318:BUY(QUEUED), 601877:BUY(QUEUED), 600989:BUY(QUEUED), 601688:BUY(QUEUED)
+- `baseline_a_single_llm`：000651:HOLD->PM:HOLD(8%)(PASSED), 601318:BUY->PM:BUY(8%)(PASSED), 600919:HOLD->PM:HOLD(8%)(PASSED), 600323:HOLD->PM:HOLD(8%)(PASSED), 601336:HOLD->PM:SELL(0%)(PASSED), 600989:BUY->PM:SKIP(0%)(PASSED), 601688:BUY->PM:SKIP(0%)(PASSED), 600011:BUY->PM:SKIP(0%)(PASSED), 601877:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：600323:HOLD->PM:HOLD(9%)(PASSED), 601318:BUY->PM:BUY(8%)(PASSED), 600989:BUY->PM:BUY(8%)(PASSED), 601336:HOLD->PM:HOLD(8%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:HOLD->PM:HOLD(10%)(PASSED), 600060:HOLD->PM:HOLD(8%)(PASSED), 600989:BUY->PM:BUY(10%)(PASSED), 600323:REDUCE->PM:SELL(0%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 601318:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:HOLD->PM:HOLD(15%)(PASSED), 600323:HOLD->PM:HOLD(8%)(PASSED), 600989:WATCH->PM:SKIP(0%)(PASSED), 600011:WATCH->PM:SKIP(0%)(PASSED), 601318:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-08-05` -> 执行日 `2026-08-06`
+- 静态量化候选 Top 标的：601717, 600064, 601877, 002533, 601117
+- 动态 Planner 候选 Top 标的：601717, 600064, 601877, 002533, 601117（策略：`周频·低波价值均衡多因子全市场选股（趋势待确认/反弹初期）` | 情绪:`NEUTRAL` | 权重:{"low_volatility": 0.25, "value": 0.25, "implied_roe": 0.25, "momentum_20d": 0.1, "momentum_20d_ex_5d": 0.1, "momentum_5d": 0.05} | 5日等权均收益:-1.57%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`68.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `quant_only`：600011:SELL(QUEUED), 601318:SELL(QUEUED), 600989:SELL(QUEUED), 601688:SELL(QUEUED), 601717:BUY(QUEUED), 600064:BUY(QUEUED), 002533:BUY(QUEUED), 601117:BUY(QUEUED)
+- `baseline_a_single_llm`：600323:HOLD->PM:HOLD(16%)(PASSED), 601717:BUY->PM:BUY(17%)(PASSED), 600919:HOLD->PM:HOLD(15%)(PASSED), 002533:BUY->PM:BUY(15%)(PASSED), 601318:HOLD->PM:HOLD(13%)(PASSED), 000651:HOLD->PM:SELL(0%)(PASSED), 601877:BUY->PM:SKIP(0%)(PASSED), 601117:BUY->PM:SKIP(0%)(PASSED), 600064:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：601717:BUY->PM:BUY(18%)(PASSED), 600323:HOLD->PM:HOLD(16%)(PASSED), 600064:BUY->PM:BUY(16%)(PASSED), 600989:HOLD->PM:HOLD(12%)(PASSED), 601318:HOLD->PM:HOLD(14%)(PASSED), 601336:HOLD->PM:SELL(0%)(PASSED), 601877:BUY->PM:SKIP(0%)(PASSED), 002533:BUY->PM:SKIP(0%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：600989:HOLD->PM:HOLD(30%)(PASSED), 600060:HOLD->PM:HOLD(30%)(PASSED), 000651:REDUCE->PM:REDUCE(8%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601717:WATCH->PM:SKIP(0%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED), 002533:WATCH->PM:SKIP(0%)(PASSED), 600064:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：600323:HOLD->PM:HOLD(8%)(PASSED), 000651:REDUCE->PM:REDUCE(12%)(PASSED), 601117:WATCH->PM:SKIP(0%)(PASSED), 600064:WATCH->PM:SKIP(0%)(PASSED), 601717:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 002533:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-08-12` -> 执行日 `2026-08-13`
+- 静态量化候选 Top 标的：002612, 000975, 000603, 603198, 000506
+- 动态 Planner 候选 Top 标的：002612, 000975, 000603, 603198, 000506（策略：`周频全市场·多头扩散期质量动量优选（5因子综合打分）` | 情绪:`BULLISH` | 权重:{"implied_roe": 0.2, "value": 0.1, "momentum_20d": 0.3, "momentum_5d": 0.2, "momentum_20d_ex_5d": 0.15, "low_volatility": 0.05} | 5日等权均收益:-4.87%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`78.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `quant_only`：601877:SELL(QUEUED), 601717:SELL(QUEUED), 600064:SELL(QUEUED), 002533:SELL(QUEUED), 601117:SELL(QUEUED), 002612:BUY(QUEUED), 000975:BUY(QUEUED), 000603:BUY(QUEUED), 603198:BUY(QUEUED), 000506:BUY(QUEUED)
+- `baseline_a_single_llm`：000975:BUY->PM:BUY(20%)(PASSED), 603198:BUY->PM:BUY(19%)(PASSED), 000603:BUY->PM:BUY(18%)(PASSED), 601318:HOLD->PM:HOLD(12%)(PASSED), 600919:HOLD->PM:HOLD(9%)(PASSED), 600323:HOLD->PM:SELL(0%)(PASSED), 002533:HOLD->PM:SELL(0%)(PASSED), 601717:HOLD->PM:SELL(0%)(PASSED), 000506:BUY->PM:SKIP(0%)(PASSED), 002612:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603198:BUY->PM:BUY(17%)(PASSED), 000975:BUY->PM:BUY(17%)(PASSED), 000603:BUY->PM:BUY(16%)(PASSED), 600064:HOLD->PM:HOLD(15%)(PASSED), 600989:HOLD->PM:HOLD(10%)(PASSED), 601717:REDUCE->PM:SELL(0%)(PASSED), 600323:HOLD->PM:SELL(0%)(PASSED), 601318:HOLD->PM:SELL(0%)(PASSED), 000506:BUY->PM:SKIP(0%)(PASSED), 002612:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：600989:HOLD->PM:BUY(22%)(PASSED), 000975:BUY->PM:BUY(20%)(PASSED), 000651:HOLD->PM:BUY(18%)(PASSED), 600060:HOLD->PM:BUY(16%)(PASSED), 000506:WATCH->PM:SKIP(0%)(PASSED), 002612:WATCH->PM:SKIP(0%)(PASSED), 000603:WATCH->PM:SKIP(0%)(PASSED), 603198:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000975:BUY->PM:BUY(30%)(PASSED), 000651:HOLD->PM:HOLD(30%)(PASSED), 600323:REDUCE->PM:REDUCE(15%)(PASSED), 603198:WATCH->PM:SKIP(0%)(PASSED), 000603:WATCH->PM:SKIP(0%)(PASSED), 000506:WATCH->PM:SKIP(0%)(PASSED), 002612:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-08-19` -> 执行日 `2026-08-20`
+- 静态量化候选 Top 标的：002532, 002920, 002546, 603596, 600711
+- 动态 Planner 候选 Top 标的：002532, 002920, 002546, 603596, 600711（策略：`周频全市场·防御性质量价值多因子选股（BEARISH）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.3, "value": 0.3, "momentum_20d_ex_5d": 0.25, "low_volatility": 0.15, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:+1.00%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`38.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`34.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`34.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`27.0%`
+- `quant_only`：002612:SELL(QUEUED), 000975:SELL(QUEUED), 603198:SELL(QUEUED), 002532:BUY(QUEUED), 002920:BUY(QUEUED), 002546:BUY(QUEUED), 603596:BUY(QUEUED), 600711:BUY(QUEUED)
+- `baseline_a_single_llm`：000975:HOLD->PM:REDUCE(11%)(PASSED), 600919:HOLD->PM:HOLD(10%)(PASSED), 002532:BUY->PM:BUY(8%)(PASSED), 600711:BUY->PM:BUY(9%)(PASSED), 000603:HOLD->PM:SELL(0%)(PASSED), 603198:HOLD->PM:SELL(0%)(PASSED), 601318:HOLD->PM:SELL(0%)(PASSED), 603596:BUY->PM:SKIP(0%)(PASSED), 002920:BUY->PM:SKIP(0%)(PASSED), 002546:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：600989:HOLD->PM:HOLD(9%)(PASSED), 000975:HOLD->PM:REDUCE(9%)(PASSED), 600064:HOLD->PM:REDUCE(8%)(PASSED), 600711:BUY->PM:BUY(8%)(PASSED), 000603:REDUCE->PM:SELL(0%)(PASSED), 603198:HOLD->PM:SELL(0%)(PASSED), 002532:BUY->PM:SKIP(0%)(PASSED), 002920:WATCH->PM:SKIP(0%)(PASSED), 603596:WATCH->PM:SKIP(0%)(PASSED), 002546:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:HOLD->PM:HOLD(13%)(PASSED), 600989:HOLD->PM:REDUCE(11%)(PASSED), 000975:HOLD->PM:REDUCE(10%)(PASSED), 600060:REDUCE->PM:SELL(0%)(PASSED), 002532:WATCH->PM:SKIP(0%)(PASSED), 002920:WATCH->PM:SKIP(0%)(PASSED), 002546:WATCH->PM:SKIP(0%)(PASSED), 603596:WATCH->PM:SKIP(0%)(PASSED), 600711:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:HOLD->PM:HOLD(12%)(PASSED), 000975:REDUCE->PM:REDUCE(15%)(PASSED), 600323:REDUCE->PM:SELL(0%)(PASSED), 002546:WATCH->PM:SKIP(0%)(PASSED), 002920:WATCH->PM:SKIP(0%)(PASSED), 600711:WATCH->PM:SKIP(0%)(PASSED), 603596:WATCH->PM:SKIP(0%)(PASSED), 002532:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-08-26` -> 执行日 `2026-08-27`
+- 静态量化候选 Top 标的：688508, 001337, 688300, 603268, 603132
+- 动态 Planner 候选 Top 标的：688508, 001337, 688300, 603268, 603132（策略：`周频全市场多因子均衡选股（中性市·广度强/趋势弱·成长中小盘占优）` | 情绪:`NEUTRAL` | 权重:{"momentum_20d": 0.3, "momentum_20d_ex_5d": 0.2, "implied_roe": 0.25, "momentum_5d": 0.15, "value": 0.1, "low_volatility": 0.0} | 5日等权均收益:+2.60%）
+- `baseline_a_single_llm` PM 计划：环境=`NEUTRAL` | 目标总仓=`60.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`55.0%`
+- `full_memory_off` PM 计划：环境=`NEUTRAL` | 目标总仓=`52.0%`
+- `full_memory_on` PM 计划：环境=`NEUTRAL` | 目标总仓=`50.0%`
+- `quant_only`：002532:SELL(QUEUED), 002920:SELL(QUEUED), 002546:SELL(QUEUED), 603596:SELL(QUEUED), 600711:SELL(QUEUED), 688508:BUY(QUEUED), 001337:BUY(QUEUED), 688300:BUY(QUEUED), 603268:BUY(QUEUED), 603132:BUY(QUEUED)
+- `baseline_a_single_llm`：603268:BUY->PM:BUY(15%)(PASSED), 600711:HOLD->PM:HOLD(12%)(PASSED), 603132:BUY->PM:BUY(11%)(PASSED), 600919:HOLD->PM:HOLD(12%)(PASSED), 000975:HOLD->PM:REDUCE(10%)(PASSED), 002532:HOLD->PM:SELL(0%)(PASSED), 001337:BUY->PM:SKIP(0%)(PASSED), 688508:BUY->PM:SKIP(0%)(PASSED), 688300:BUY->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603132:BUY->PM:BUY(14%)(PASSED), 603268:BUY->PM:BUY(11%)(PASSED), 600711:HOLD->PM:HOLD(11%)(PASSED), 000975:HOLD->PM:HOLD(11%)(PASSED), 600064:HOLD->PM:HOLD(8%)(PASSED), 600989:HOLD->PM:SELL(0%)(PASSED), 688508:BUY->PM:SKIP(0%)(PASSED), 001337:BUY->PM:SKIP(0%)(PASSED), 688300:BUY->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：603132:BUY->PM:BUY(17%)(PASSED), 001337:BUY->PM:BUY(14%)(PASSED), 000975:HOLD->PM:HOLD(13%)(PASSED), 000651:REDUCE->PM:REDUCE(8%)(PASSED), 600989:REDUCE->PM:SELL(0%)(PASSED), 603268:WATCH->PM:SKIP(0%)(PASSED), 688300:WATCH->PM:SKIP(0%)(PASSED), 688508:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：603132:BUY->PM:BUY(12%)(PASSED), 000651:HOLD->PM:HOLD(12%)(PASSED), 000975:HOLD->PM:HOLD(14%)(PASSED), 001337:BUY->PM:BUY(11%)(PASSED), 688508:WATCH->PM:SKIP(0%)(PASSED), 688300:WATCH->PM:SKIP(0%)(PASSED), 603268:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-09-02` -> 执行日 `2026-09-03`
+- 静态量化候选 Top 标的：603565, 601886, 688169, 002215, 601058
+- 动态 Planner 候选 Top 标的：603565, 601886, 688169, 002215, 601058（策略：`周频全市场·质量-估值防御型多因子（NEUTRAL 扩散）` | 情绪:`NEUTRAL` | 权重:{"implied_roe": 0.3, "value": 0.15, "momentum_20d": 0.2, "momentum_5d": 0.05, "momentum_20d_ex_5d": 0.15, "low_volatility": 0.15} | 5日等权均收益:-0.57%）
+- `baseline_a_single_llm` PM 计划：环境=`NEUTRAL` | 目标总仓=`52.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`52.0%`
+- `full_memory_off` PM 计划：环境=`NEUTRAL` | 目标总仓=`40.0%`
+- `full_memory_on` PM 计划：环境=`NEUTRAL` | 目标总仓=`40.0%`
+- `quant_only`：688508:SELL(QUEUED), 001337:SELL(QUEUED), 688300:SELL(QUEUED), 603268:SELL(QUEUED), 603132:SELL(QUEUED), 603565:BUY(QUEUED), 601886:BUY(QUEUED), 688169:BUY(QUEUED), 002215:BUY(QUEUED), 601058:BUY(QUEUED)
+- `baseline_a_single_llm`：688169:BUY->PM:BUY(12%)(PASSED), 603268:HOLD->PM:HOLD(14%)(PASSED), 600919:HOLD->PM:HOLD(9%)(PASSED), 600711:HOLD->PM:HOLD(8%)(PASSED), 000975:HOLD->PM:REDUCE(8%)(PASSED), 002215:BUY->PM:SKIP(0%)(PASSED), 603565:BUY->PM:SKIP(0%)(PASSED), 601058:BUY->PM:SKIP(0%)(PASSED), 601886:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603565:BUY->PM:BUY(11%)(PASSED), 603132:HOLD->PM:HOLD(13%)(PASSED), 603268:HOLD->PM:HOLD(11%)(PASSED), 601058:BUY->PM:BUY(9%)(PASSED), 600064:HOLD->PM:HOLD(8%)(PASSED), 000975:REDUCE->PM:SELL(0%)(PASSED), 600711:HOLD->PM:SELL(0%)(PASSED), 688169:BUY->PM:SKIP(0%)(PASSED), 002215:BUY->PM:SKIP(0%)(PASSED), 601886:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：001337:HOLD->PM:HOLD(15%)(PASSED), 000651:HOLD->PM:HOLD(13%)(PASSED), 601058:BUY->PM:BUY(12%)(PASSED), 000975:REDUCE->PM:SELL(0%)(PASSED), 603565:WATCH->PM:SKIP(0%)(PASSED), 601886:WATCH->PM:SKIP(0%)(PASSED), 688169:WATCH->PM:SKIP(0%)(PASSED), 002215:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:HOLD->PM:HOLD(30%)(PASSED), 000975:REDUCE->PM:REDUCE(10%)(PASSED), 601058:WATCH->PM:SKIP(0%)(PASSED), 688169:WATCH->PM:SKIP(0%)(PASSED), 603565:WATCH->PM:SKIP(0%)(PASSED), 601886:WATCH->PM:SKIP(0%)(PASSED), 002215:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-09-09` -> 执行日 `2026-09-10`
+- 静态量化候选 Top 标的：601336, 601216, 600415, 000651
+- 动态 Planner 候选 Top 标的：601336, 601216, 600415, 000651（策略：`熊市防御型周频全市场多因子选股（质量+低估值+低波，行业中性分散）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.3, "value": 0.25, "low_volatility": 0.25, "momentum_20d_ex_5d": 0.2, "momentum_5d": 0.0, "momentum_20d": 0.0} | 5日等权均收益:-4.26%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`38.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`37.0%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`24.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`10.0%`
+- `quant_only`：603565:SELL(QUEUED), 601886:SELL(QUEUED), 688169:SELL(QUEUED), 002215:SELL(QUEUED), 601336:BUY(QUEUED), 601216:BUY(QUEUED), 600415:BUY(QUEUED), 000651:BUY(QUEUED)
+- `baseline_a_single_llm`：603268:HOLD->PM:REDUCE(11%)(PASSED), 600711:HOLD->PM:HOLD(9%)(PASSED), 600919:HOLD->PM:HOLD(9%)(PASSED), 600415:BUY->PM:BUY(9%)(PASSED), 000975:HOLD->PM:SELL(0%)(PASSED), 688169:HOLD->PM:SELL(0%)(PASSED), 601336:BUY->PM:SKIP(0%)(PASSED), 601216:BUY->PM:SKIP(0%)(PASSED), 000651:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603268:HOLD->PM:HOLD(10%)(PASSED), 603132:HOLD->PM:REDUCE(9%)(PASSED), 600064:HOLD->PM:HOLD(9%)(PASSED), 603565:HOLD->PM:REDUCE(8%)(PASSED), 601058:HOLD->PM:SELL(0%)(PASSED), 600415:BUY->PM:SKIP(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 601216:WATCH->PM:SKIP(0%)(PASSED), 000651:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：000651:REDUCE->PM:REDUCE(8%)(PASSED), 001337:REDUCE->PM:REDUCE(8%)(PASSED), 601058:REDUCE->PM:REDUCE(8%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 601216:WATCH->PM:SKIP(0%)(PASSED), 600415:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:REDUCE->PM:REDUCE(10%)(PASSED), 000975:REDUCE->PM:SELL(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 601216:WATCH->PM:SKIP(0%)(PASSED), 600415:WATCH->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-09-16` -> 执行日 `2026-09-17`
+- 静态量化候选 Top 标的：601877, 601336, 601688, 603613, 600096
+- 动态 Planner 候选 Top 标的：601877, 601336, 601688, 603613, 600096（策略：`熊市防御型多因子全市场选股（质量+价值+低波，剔除短期动量）` | 情绪:`BEARISH` | 权重:{"implied_roe": 0.3, "value": 0.25, "low_volatility": 0.25, "momentum_20d_ex_5d": 0.2, "momentum_20d": 0.0, "momentum_5d": 0.0} | 5日等权均收益:+1.43%）
+- `baseline_a_single_llm` PM 计划：环境=`BEARISH` | 目标总仓=`36.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`BEARISH` | 目标总仓=`33.5%`
+- `full_memory_off` PM 计划：环境=`BEARISH` | 目标总仓=`9.0%`
+- `full_memory_on` PM 计划：环境=`BEARISH` | 目标总仓=`0.0%`
+- `quant_only`：601216:SELL(QUEUED), 000651:SELL(QUEUED), 601877:BUY(QUEUED), 601688:BUY(QUEUED), 603613:BUY(QUEUED), 600096:BUY(QUEUED)
+- `baseline_a_single_llm`：601336:BUY->PM:BUY(8%)(PASSED), 601688:BUY->PM:BUY(8%)(PASSED), 600919:HOLD->PM:HOLD(9%)(PASSED), 603268:HOLD->PM:HOLD(11%)(PASSED), 601877:BUY->PM:SKIP(0%)(PASSED), 603613:BUY->PM:SKIP(0%)(PASSED), 600096:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603613:BUY->PM:BUY(8%)(PASSED), 600064:HOLD->PM:HOLD(8%)(PASSED), 603132:HOLD->PM:HOLD(8%)(PASSED), 603268:REDUCE->PM:REDUCE(8%)(PASSED), 603565:HOLD->PM:SELL(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED), 600096:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：001337:HOLD->PM:HOLD(9%)(PASSED), 000651:REDUCE->PM:SELL(0%)(PASSED), 601058:REDUCE->PM:SELL(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED), 603613:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 600096:HIGH_RISK_AVOID->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：000651:REDUCE->PM:SELL(0%)(PASSED), 601688:WATCH->PM:SKIP(0%)(PASSED), 603613:WATCH->PM:SKIP(0%)(PASSED), 601877:WATCH->PM:SKIP(0%)(PASSED), 601336:WATCH->PM:SKIP(0%)(PASSED), 600096:HIGH_RISK_AVOID->PM:SKIP(0%)(PASSED)
+
+### 信号日 `2026-09-23` -> 执行日 `2026-09-24`
+- 静态量化候选 Top 标的：300456, 300378, 300454, 603583, 300475
+- 动态 Planner 候选 Top 标的：300456, 300378, 300454, 603583, 300475（策略：`周频全市场·短中动量共振+盈利质量复合选股（趋势确认、行业分散）` | 情绪:`NEUTRAL` | 权重:{"implied_roe": 0.2, "value": 0.1, "momentum_20d": 0.25, "momentum_5d": 0.25, "momentum_20d_ex_5d": 0.2, "low_volatility": 0.0} | 5日等权均收益:-6.87%）
+- `baseline_a_single_llm` PM 计划：环境=`BULLISH` | 目标总仓=`76.0%`
+- `baseline_b_analysts_only` PM 计划：环境=`NEUTRAL` | 目标总仓=`66.0%`
+- `full_memory_off` PM 计划：环境=`BULLISH` | 目标总仓=`4.0%`
+- `full_memory_on` PM 计划：环境=`BULLISH` | 目标总仓=`75.0%`
+- `quant_only`：601336:SELL(QUEUED), 601877:SELL(QUEUED), 601688:SELL(QUEUED), 603613:SELL(QUEUED), 600096:SELL(QUEUED), 300456:BUY(QUEUED), 300378:BUY(QUEUED), 300454:BUY(QUEUED), 603583:BUY(QUEUED), 300475:BUY(QUEUED)
+- `baseline_a_single_llm`：300475:BUY->PM:BUY(20%)(PASSED), 300378:BUY->PM:BUY(18%)(PASSED), 603583:BUY->PM:BUY(17%)(PASSED), 603268:HOLD->PM:HOLD(12%)(PASSED), 600919:HOLD->PM:HOLD(9%)(PASSED), 601688:HOLD->PM:SELL(0%)(PASSED), 300454:BUY->PM:SKIP(0%)(PASSED), 300456:WATCH->PM:SKIP(0%)(PASSED)
+- `baseline_b_analysts_only`：603583:BUY->PM:BUY(17%)(PASSED), 300378:BUY->PM:BUY(16%)(PASSED), 300456:BUY->PM:BUY(16%)(PASSED), 600064:HOLD->PM:HOLD(8%)(PASSED), 603613:HOLD->PM:HOLD(9%)(PASSED), 603268:REDUCE->PM:SELL(0%)(PASSED), 603132:HOLD->PM:SELL(0%)(PASSED), 300475:BUY->PM:SKIP(0%)(PASSED), 300454:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_off`：001337:REDUCE->PM:REDUCE(4%)(PASSED), 603583:WATCH->PM:SKIP(0%)(PASSED), 300456:WATCH->PM:SKIP(0%)(PASSED), 300475:WATCH->PM:SKIP(0%)(PASSED), 300454:WATCH->PM:SKIP(0%)(PASSED), 300378:WATCH->PM:SKIP(0%)(PASSED)
+- `full_memory_on`：603583:WATCH->PM:SKIP(0%)(PASSED), 300378:WATCH->PM:SKIP(0%)(PASSED), 300475:WATCH->PM:SKIP(0%)(PASSED), 300454:WATCH->PM:SKIP(0%)(PASSED), 300456:WATCH->PM:SKIP(0%)(PASSED)

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" fill="none">
+  <defs>
+    <linearGradient id="kc-canvas-d" x1="0" y1="0" x2="960" y2="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0C0C0E" />
+      <stop offset="55%" stop-color="#111215" />
+      <stop offset="100%" stop-color="#16171B" />
+    </linearGradient>
+    <pattern id="kc-dots-d" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#EDEDED" fill-opacity="0.06" />
+    </pattern>
+    <filter id="kc-shadow-d" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.45" />
+    </filter>
+  </defs>
+
+  <rect width="960" height="280" rx="20" fill="url(#kc-canvas-d)" />
+  <rect width="960" height="280" rx="20" fill="url(#kc-dots-d)" />
+  <rect x="0.75" y="0.75" width="958.5" height="278.5" rx="19.25" stroke="#EDEDED" stroke-opacity="0.10" stroke-width="1.5" />
+
+  <g transform="translate(244, 84) scale(1.75)" filter="url(#kc-shadow-d)">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#19191B" />
+    <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" stroke="#EDEDED" stroke-opacity="0.14" stroke-width="1.5" />
+    <line x1="17" y1="19" x2="17" y2="39" stroke="#4CC38A" stroke-width="2.5" stroke-linecap="round" />
+    <rect x="12.5" y="24" width="9" height="10" rx="1.5" fill="#4CC38A" />
+    <line x1="47" y1="22" x2="47" y2="44" stroke="#E5484D" stroke-width="2.5" stroke-linecap="round" />
+    <rect x="42.5" y="27" width="9" height="12" rx="1.5" fill="#E5484D" />
+    <rect x="30.25" y="13" width="3.5" height="35" rx="1.5" fill="#EDEDED" />
+    <rect x="22" y="48" width="20" height="3.5" rx="1.5" fill="#EDEDED" />
+    <path d="M16 19L48 22.5" stroke="#A1A1A6" stroke-width="2.8" stroke-linecap="round" />
+    <path d="M32 15.5L36.5 20.5L32 25.5L27.5 20.5Z" fill="#EDEDED" />
+  </g>
+
+  <text x="392" y="144" fill="#EDEDED" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="60" font-weight="700" letter-spacing="-1.8">
+    Fin<tspan fill="#60A5FA">Arbiter</tspan>
+  </text>
+  <text x="394" y="182" fill="#A1A1A6" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="19.5" font-weight="500" letter-spacing="1.2">
+    多智能体金融投研与决策仲裁系统
+  </text>
+</svg>
