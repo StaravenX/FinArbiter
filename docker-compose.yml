@@ -12,12 +12,41 @@ services:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-finarbiter} -d $${POSTGRES_DB:-finarbiter}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  finarbiter:
+    image: ${FINARBITER_IMAGE:-ghcr.io/staravenx/finarbiter:latest}
+    container_name: fin-arbiter-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-finarbiter}:${POSTGRES_PASSWORD:-finarbiter}@postgres:5432/${POSTGRES_DB:-finarbiter}
+      SANDBOX_MODE: ${SANDBOX_MODE:-local}
+      TZ: Asia/Shanghai
+    ports:
+      - "${FINARBITER_PORT:-8000}:8000"
+    volumes:
+      - app_charts:/app/charts
+      - app_cache:/app/cache
+      - app_eval_runs:/app/eval_runs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
 volumes:
   pg_data:
+  app_charts:
+  app_cache:
+  app_eval_runs:
