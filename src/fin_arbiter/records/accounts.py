@@ -23,6 +23,7 @@ from fin_arbiter.records.schema import (
     PositionSnapshot,
     RecordEntriesRequest,
     SnapshotResponse,
+    UpdateAccountRequest,
 )
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
@@ -42,9 +43,25 @@ def create_account(session: Session, request: CreateAccountRequest) -> Portfolio
         name=request.name.strip(),
         mode=str(request.mode),
         version=0,
+        fee_config=request.fee_config.model_dump(mode="json") if request.fee_config is not None else None,
         created_at=datetime.now(UTC),
     )
     session.add(account)
+    session.flush()
+    return account
+
+
+def update_account(
+    session: Session,
+    account_id: uuid.UUID,
+    request: UpdateAccountRequest,
+) -> PortfolioAccount:
+    """更新投资组合账户名称或自定义交易费率配置。"""
+    account = get_account(session, account_id)
+    if request.name is not None:
+        account.name = request.name.strip()
+    if request.fee_config is not None:
+        account.fee_config = request.fee_config.model_dump(mode="json")
     session.flush()
     return account
 

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from fin_arbiter.records.fees import AccountFeeConfig, resolve_account_fee_config
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.research.data.market_data import normalize_stock_code
 
@@ -54,6 +55,23 @@ class CreateAccountRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=128, description="账户名称")
     mode: AccountMode = Field(..., description="账户模式 (REAL/SIMULATION/BACKTEST)")
+    fee_config: AccountFeeConfig | None = Field(
+        default=None, description="可选自定义交易费率配置，未传时使用默认费率"
+    )
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_name(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+
+class UpdateAccountRequest(BaseModel):
+    """更新投资组合账户名称或自定义费率请求。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="账户名称")
+    fee_config: AccountFeeConfig | None = Field(default=None, description="自定义交易费率配置")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -70,7 +88,13 @@ class AccountResponse(BaseModel):
     name: str
     mode: AccountMode
     version: int
+    fee_config: AccountFeeConfig = Field(default_factory=AccountFeeConfig)
     created_at: datetime
+
+    @field_validator("fee_config", mode="before")
+    @classmethod
+    def normalize_fee_config(cls, v: Any) -> AccountFeeConfig:
+        return resolve_account_fee_config(v)
 
     @field_validator("created_at")
     @classmethod
@@ -355,6 +379,10 @@ class ParseEntriesRequest(BaseModel):
         default_factory=list,
         max_length=4,
         description="持仓页或交割单截图 Base64 Data URL 列表（最多 4 张）",
+    )
+    account_id: uuid.UUID | None = Field(
+        default=None,
+        description="可选目标账户 ID，传入后按该账户自定义费率估算缺失手续费",
     )
 
     @model_validator(mode="after")

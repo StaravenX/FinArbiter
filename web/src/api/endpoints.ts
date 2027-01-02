@@ -48,6 +48,7 @@ import type {
   TaskListResponse,
   TaskResultResponse,
   ThreadMessagesResponse,
+  UpdateAccountRequest,
 } from "./types";
 
 // 进程探针
@@ -160,6 +161,13 @@ export function createAccount(body: CreateAccountRequest) {
   });
 }
 
+export function updateAccount(accountId: string, body: UpdateAccountRequest) {
+  return requestApi<AccountResponse>(`/api/v1/portfolio/accounts/${encodeURIComponent(accountId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
 export function deleteAccount(accountId: string) {
   return requestRaw<void>(`/api/v1/portfolio/accounts/${encodeURIComponent(accountId)}`, {
     method: "DELETE",
@@ -201,10 +209,14 @@ export function getAccountEquityCurve(accountId: string, days = 90) {
   );
 }
 
-export function parsePortfolioEntries(text: string, images: string[] = []) {
+export function parsePortfolioEntries(text: string, images: string[] = [], accountId?: string) {
   return requestApi<ParseEntriesResponse>("/api/v1/portfolio/parse-entries", {
     method: "POST",
-    body: JSON.stringify({ text, images }),
+    body: JSON.stringify({
+      text,
+      images,
+      ...(accountId ? { account_id: accountId } : {}),
+    }),
   });
 }
 

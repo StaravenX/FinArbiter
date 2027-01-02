@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 # 老数据卷增量补列清单：(表名, 列名, DDL 定义)
 _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("agent_playbooks", "applicable_regime", "VARCHAR(16) NOT NULL DEFAULT 'ALL'"),
+    ("portfolio_accounts", "fee_config", "JSON"),
 )
 
 

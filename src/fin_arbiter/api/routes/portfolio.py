@@ -36,8 +36,14 @@ from fin_arbiter.records.accounts import (
     get_snapshot,
     list_accounts,
     record_entries,
+    update_account,
 )
 from fin_arbiter.records.advice import build_account_valuation_snapshot
+from fin_arbiter.records.fees import (
+    AccountFeeConfig,
+    estimate_trade_fees,
+    resolve_account_fee_config,
+)
 from fin_arbiter.records.ledger import ensure_utc
 from fin_arbiter.records.models import DecisionArchive, LedgerEntry, ResearchArchive
 from fin_arbiter.records.schema import (
@@ -56,6 +62,7 @@ from fin_arbiter.records.schema import (
     RecordEntriesRequest,
     RecordEntriesResponse,
     SnapshotResponse,
+    UpdateAccountRequest,
 )
 from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
@@ -117,6 +124,18 @@ def list_accounts_endpoint(
     with _map_portfolio_errors():
         accounts = list_accounts(session)
     return ApiResponse(data=[AccountResponse.model_validate(acc) for acc in accounts])
+
+
+@router.patch("/accounts/{account_id}", response_model=ApiResponse[AccountResponse])
+def update_account_endpoint(
+    account_id: uuid.UUID,
+    request: UpdateAccountRequest,
+    session: Annotated[Session, Depends(get_portfolio_db)],
+) -> ApiResponse[AccountResponse]:
+    """更新投资组合账户名称或自定义交易费率配置。"""
+    with _map_portfolio_errors(), session.begin():
+        data = AccountResponse.model_validate(update_account(session, account_id, request))
+    return ApiResponse(data=data)
 
 
 @router.delete("/accounts/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -539,17 +558,6 @@ def record_entries_endpoint(
     return ApiResponse(data=data)
 
 
-def _estimate_ashare_fees(kind: LedgerEntryKind, price: Decimal, quantity: int) -> Decimal:
-    """按 A 股常规费率估算单笔成交费用（佣金万2.5 最低5元 + 过户费万0.1 + 卖出印花税万5）。"""
-    turnover = price * Decimal(quantity)
-    if turnover <= 0:
-        return Decimal(0)
-    commission = max(Decimal(5), turnover * Decimal("0.00025"))
-    transfer = turnover * Decimal("0.00001")
-    stamp = turnover * Decimal("0.0005") if kind == LedgerEntryKind.SELL else Decimal(0)
-    return (commission + transfer + stamp).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
 def _lookup_stock_hint(raw_code: str) -> QuoteHintResponse:
     code = normalize_stock_code(raw_code)
     stock_name: str | None = None
@@ -628,7 +636,11 @@ def _parse_occurred_at(raw: str | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _parse_entries_from_text(text: str, images: list[str] | None = None) -> ParseEntriesResponse:
+def _parse_entries_from_text(
+    text: str,
+    images: list[str] | None = None,
+    fee_config: AccountFeeConfig | None = None,
+) -> ParseEntriesResponse:
     now_cn = datetime.now(_SHANGHAI_TZ)
     system_prompt = (
         "你是股票持仓账本分录解析器。根据用户提供的自然语言描述、券商交割单文本或券商持仓/成交截图，"
@@ -710,7 +722,7 @@ def _parse_entries_from_text(text: str, images: list[str] | None = None) -> Pars
         if item.fees is not None and item.fees >= 0:
             fees = Decimal(str(item.fees)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         elif kind in {LedgerEntryKind.BUY, LedgerEntryKind.SELL} and price and quantity:
-            fees = _estimate_ashare_fees(kind, price, quantity)
+            fees = estimate_trade_fees(kind, stock_code, price, quantity, fee_config)
         else:
             fees = Decimal(0)
 
@@ -752,8 +764,19 @@ async def parse_entries_endpoint(
     session: Annotated[Session, Depends(get_portfolio_db)],
 ) -> ApiResponse[ParseEntriesResponse]:
     """解析自然语言记账描述、交割单文本或持仓/成交截图为待确认分录草案，并匹配同标的研判档案。"""
+    fee_config: AccountFeeConfig | None = None
+    if request.account_id is not None:
+        with _map_portfolio_errors():
+            account = get_account(session, request.account_id)
+            fee_config = resolve_account_fee_config(account.fee_config)
+
     try:
-        data = await asyncio.to_thread(_parse_entries_from_text, request.text, request.images)
+        data = await asyncio.to_thread(
+            _parse_entries_from_text,
+            request.text,
+            request.images,
+            fee_config,
+        )
     except Exception as exc:
         logger.warning("解析记账内容失败: %s", exc)
         msg = str(exc)

@@ -524,9 +524,25 @@ export type LedgerEntryKind =
   | "SELL"
   | "REVERSAL";
 
+export interface AccountFeeConfig {
+  stock_commission_rate: string | number;
+  stock_min_commission: string | number;
+  stock_transfer_fee_rate: string | number;
+  stock_stamp_tax_rate: string | number;
+  etf_commission_rate: string | number;
+  etf_min_commission: string | number;
+  etf_transfer_fee_rate: string | number;
+}
+
 export interface CreateAccountRequest {
   name: string;
   mode: AccountMode;
+  fee_config?: AccountFeeConfig;
+}
+
+export interface UpdateAccountRequest {
+  name?: string;
+  fee_config?: AccountFeeConfig;
 }
 
 export interface AccountResponse {
@@ -534,6 +550,7 @@ export interface AccountResponse {
   name: string;
   mode: AccountMode;
   version: number;
+  fee_config: AccountFeeConfig;
   created_at: string;
 }
 

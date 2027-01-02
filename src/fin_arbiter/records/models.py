@@ -49,6 +49,7 @@ class PortfolioAccount(Base):
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     mode: Mapped[str] = mapped_column(String(32), nullable=False)
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    fee_config: Mapped[dict[str, Any] | None] = mapped_column(_JSONVariant, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     entries: Mapped[list[LedgerEntry]] = relationship(

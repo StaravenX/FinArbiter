@@ -15,6 +15,7 @@ import {
   ReceiptText,
   RefreshCw,
   RotateCcw,
+  Settings2,
   ShieldAlert,
   Trash2,
   X,
@@ -32,8 +33,10 @@ import {
   listDecisionArchives,
   parsePortfolioEntries,
   recordAccountEntries,
+  updateAccount,
 } from "@/api/endpoints";
 import type {
+  AccountFeeConfig,
   AccountMode,
   AccountResponse,
   AccountValuationPosition,
@@ -255,14 +258,211 @@ function toLocalDatetimeInput(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function estimateAshareFees(kind: LedgerEntryKind, priceNum: number, qtyNum: number): string {
+interface FeeFormDraft {
+  stockCommissionWan: string;
+  stockMinCommission: string;
+  stockTransferWan: string;
+  stockStampWan: string;
+  etfCommissionWan: string;
+  etfMinCommission: string;
+  etfTransferWan: string;
+}
+
+const DEFAULT_FEE_CONFIG: AccountFeeConfig = {
+  stock_commission_rate: "0.00025",
+  stock_min_commission: "5.00",
+  stock_transfer_fee_rate: "0.00001",
+  stock_stamp_tax_rate: "0.0005",
+  etf_commission_rate: "0.0001",
+  etf_min_commission: "5.00",
+  etf_transfer_fee_rate: "0.00",
+};
+
+function isEtfCode(rawCode: string): boolean {
+  const digits = rawCode.replace(/\D/g, "");
+  if (digits.length !== 6) return false;
+  return /^(50|51|56|58|15|16)/.test(digits);
+}
+
+function toWanString(rate: string | number | undefined, fallback: number): string {
+  const num = Number(rate);
+  const val = Number.isFinite(num) ? num * 10000 : fallback;
+  return String(Number(val.toFixed(4)));
+}
+
+function feeConfigToDraft(cfg?: AccountFeeConfig | null): FeeFormDraft {
+  const src = cfg ?? DEFAULT_FEE_CONFIG;
+  return {
+    stockCommissionWan: toWanString(src.stock_commission_rate, 2.5),
+    stockMinCommission: String(Number(src.stock_min_commission ?? 5)),
+    stockTransferWan: toWanString(src.stock_transfer_fee_rate, 0.1),
+    stockStampWan: toWanString(src.stock_stamp_tax_rate, 5),
+    etfCommissionWan: toWanString(src.etf_commission_rate, 1),
+    etfMinCommission: String(Number(src.etf_min_commission ?? 5)),
+    etfTransferWan: toWanString(src.etf_transfer_fee_rate, 0),
+  };
+}
+
+function draftToFeeConfig(draft: FeeFormDraft): AccountFeeConfig {
+  const parseRate = (wanStr: string, fallback: number) => {
+    const n = Number(wanStr);
+    const safe = Number.isFinite(n) && n >= 0 ? n : fallback;
+    return (safe / 10000).toFixed(7).replace(/0+$/, "").replace(/\.$/, "") || "0";
+  };
+  const parseYuan = (yuanStr: string, fallback: number) => {
+    const n = Number(yuanStr);
+    const safe = Number.isFinite(n) && n >= 0 ? n : fallback;
+    return safe.toFixed(2);
+  };
+  return {
+    stock_commission_rate: parseRate(draft.stockCommissionWan, 2.5),
+    stock_min_commission: parseYuan(draft.stockMinCommission, 5),
+    stock_transfer_fee_rate: parseRate(draft.stockTransferWan, 0.1),
+    stock_stamp_tax_rate: parseRate(draft.stockStampWan, 5),
+    etf_commission_rate: parseRate(draft.etfCommissionWan, 1),
+    etf_min_commission: parseYuan(draft.etfMinCommission, 5),
+    etf_transfer_fee_rate: parseRate(draft.etfTransferWan, 0),
+  };
+}
+
+function estimateTradeFees(
+  kind: LedgerEntryKind,
+  stockCode: string,
+  priceNum: number,
+  qtyNum: number,
+  feeConfig?: AccountFeeConfig | null,
+): string {
   if (kind !== "BUY" && kind !== "SELL") return "0";
   const turnover = priceNum * qtyNum;
   if (!Number.isFinite(turnover) || turnover <= 0) return "0";
-  const commission = Math.max(5, turnover * 0.00025);
-  const transfer = turnover * 0.00001;
-  const stamp = kind === "SELL" ? turnover * 0.0005 : 0;
+  const cfg = feeConfig ?? DEFAULT_FEE_CONFIG;
+  if (isEtfCode(stockCode)) {
+    const commRate = Number(cfg.etf_commission_rate) || 0;
+    const minComm = Number(cfg.etf_min_commission) || 0;
+    const transRate = Number(cfg.etf_transfer_fee_rate) || 0;
+    const commission = Math.max(minComm, turnover * commRate);
+    const transfer = turnover * transRate;
+    return (commission + transfer).toFixed(2);
+  }
+  const commRate = Number(cfg.stock_commission_rate) || 0;
+  const minComm = Number(cfg.stock_min_commission) || 0;
+  const transRate = Number(cfg.stock_transfer_fee_rate) || 0;
+  const stampRate = Number(cfg.stock_stamp_tax_rate) || 0;
+  const commission = Math.max(minComm, turnover * commRate);
+  const transfer = turnover * transRate;
+  const stamp = kind === "SELL" ? turnover * stampRate : 0;
   return (commission + transfer + stamp).toFixed(2);
+}
+
+function FeeConfigFields({
+  draft,
+  onChange,
+}: {
+  draft: FeeFormDraft;
+  onChange: (next: FeeFormDraft) => void;
+}) {
+  return (
+    <div className="space-y-3 rounded-lg border border-subtle bg-surface-2/40 p-3">
+      <div>
+        <div className="mb-2 text-xs font-medium text-primary">A 股股票费率</div>
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">佣金（万分之）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={draft.stockCommissionWan}
+              onChange={(e) => onChange({ ...draft, stockCommissionWan: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">最低佣金（元）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              value={draft.stockMinCommission}
+              onChange={(e) => onChange({ ...draft, stockMinCommission: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">过户费（万分之）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={draft.stockTransferWan}
+              onChange={(e) => onChange({ ...draft, stockTransferWan: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">卖出印花税（万分之）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              value={draft.stockStampWan}
+              onChange={(e) => onChange({ ...draft, stockStampWan: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="border-t border-subtle pt-2.5">
+        <div className="mb-2 flex items-center justify-between text-xs">
+          <span className="font-medium text-primary">场内 ETF 费率</span>
+          <span className="text-[11px] text-muted">免印花税；最低佣金填 0 即免 5</span>
+        </div>
+        <div className="grid grid-cols-3 gap-2.5">
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">佣金（万分之）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={draft.etfCommissionWan}
+              onChange={(e) => onChange({ ...draft, etfCommissionWan: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">最低佣金（元）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              value={draft.etfMinCommission}
+              onChange={(e) => onChange({ ...draft, etfMinCommission: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[11px] text-muted">过户费（万分之）</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={draft.etfTransferWan}
+              onChange={(e) => onChange({ ...draft, etfTransferWan: e.target.value })}
+              className="terminal-input mono w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // 资产分布图双主题色板（现金中性灰阶 + 首仓钴蓝 + 其余灰阶递进）
@@ -315,6 +515,11 @@ export function PortfolioPage() {
   // 新建账户表单
   const [accName, setAccName] = useState("");
   const [accMode, setAccMode] = useState<AccountMode>("SIMULATION");
+  const [accFeeDraft, setAccFeeDraft] = useState<FeeFormDraft>(() => feeConfigToDraft(DEFAULT_FEE_CONFIG));
+
+  // 编辑账户费率弹窗
+  const [feeModalOpen, setFeeModalOpen] = useState(false);
+  const [editFeeDraft, setEditFeeDraft] = useState<FeeFormDraft>(() => feeConfigToDraft(DEFAULT_FEE_CONFIG));
 
   // 登记流水表单
   const [entryKind, setEntryKind] = useState<LedgerEntryKind>("BUY");
@@ -395,11 +600,28 @@ export function PortfolioPage() {
   });
 
   const createAccountMut = useMutation({
-    mutationFn: () => createAccount({ name: accName.trim(), mode: accMode }),
+    mutationFn: () =>
+      createAccount({
+        name: accName.trim(),
+        mode: accMode,
+        fee_config: draftToFeeConfig(accFeeDraft),
+      }),
     onSuccess: (created) => {
       setSelectedAccountId(created.id);
       setAccName("");
+      setAccFeeDraft(feeConfigToDraft(DEFAULT_FEE_CONFIG));
       setCreateAccountOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["portfolio", "accounts"] });
+    },
+  });
+
+  const updateAccountFeeMut = useMutation({
+    mutationFn: () =>
+      updateAccount(activeAccountId, {
+        fee_config: draftToFeeConfig(editFeeDraft),
+      }),
+    onSuccess: () => {
+      setFeeModalOpen(false);
       void queryClient.invalidateQueries({ queryKey: ["portfolio", "accounts"] });
     },
   });
@@ -472,7 +694,7 @@ export function PortfolioPage() {
 
   const parseEntriesMut = useMutation({
     mutationFn: ({ text, images }: { text: string; images: string[] }) =>
-      parsePortfolioEntries(text, images),
+      parsePortfolioEntries(text, images, activeAccountId || undefined),
     onSuccess: (res) => {
       recordEntryMut.reset();
       setAutoFillInitialCash(true);
@@ -791,11 +1013,11 @@ export function PortfolioPage() {
       if (lots > 0) {
         const qty = lots * 100;
         setEntryQty(String(qty));
-        setEntryFees(estimateAshareFees("BUY", priceNum, qty));
+        setEntryFees(estimateTradeFees("BUY", entryCode, priceNum, qty, activeAccount?.fee_config));
       }
       setPendingPrefillPct(null);
     }
-  }, [pendingPrefillPct, entryModalOpen, entryKind, entryPrice, bookEquityNum, cashNum]);
+  }, [pendingPrefillPct, entryModalOpen, entryKind, entryCode, entryPrice, bookEquityNum, cashNum, activeAccount?.fee_config]);
 
   // 输入 6 位代码后自动拉取最新参考价、标的名称与同代码研判档案
   useEffect(() => {
@@ -819,7 +1041,7 @@ export function PortfolioPage() {
           if (cancelled) return;
           setQuoteHint(hint);
           if (hint.latest_price && !entryPrice.trim()) {
-            setEntryPrice(Number(hint.latest_price).toFixed(2));
+            setEntryPrice(Number(hint.latest_price).toFixed(isEtfCode(clean) ? 3 : 2));
           }
         })
         .catch(() => {
@@ -858,17 +1080,17 @@ export function PortfolioPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entryCode, entryKind, entryModalOpen, entryModalTab]);
 
-  // 单价或股数变化时自动估算 A 股交易费用
+  // 单价、股数或代码变化时按账户自定义费率自动估算交易费用
   useEffect(() => {
     if (feesTouched) return;
     const p = Number(entryPrice);
     const q = Number(entryQty);
     if ((entryKind === "BUY" || entryKind === "SELL") && p > 0 && q > 0) {
-      setEntryFees(estimateAshareFees(entryKind, p, q));
+      setEntryFees(estimateTradeFees(entryKind, entryCode, p, q, activeAccount?.fee_config));
     } else if (entryKind === "OPENING_POSITION") {
       setEntryFees("0");
     }
-  }, [entryKind, entryPrice, entryQty, feesTouched]);
+  }, [entryKind, entryCode, entryPrice, entryQty, feesTouched, activeAccount?.fee_config]);
 
   const currentHoldingForEntryCode = useMemo(() => {
     const clean = entryCode.trim().replace(/\.(SH|SZ|BJ)$/i, "");
@@ -1074,6 +1296,20 @@ export function PortfolioPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          {activeAccount && (
+            <button
+              type="button"
+              onClick={() => {
+                updateAccountFeeMut.reset();
+                setEditFeeDraft(feeConfigToDraft(activeAccount.fee_config));
+                setFeeModalOpen(true);
+              }}
+              className="btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+            >
+              <Settings2 className="h-4 w-4 text-muted" strokeWidth={1.5} />
+              <span>费率设置</span>
+            </button>
+          )}
           {!asOfIso && activeAccount && (snapshot?.positions.length ?? 0) > 0 && (
             <button
               type="button"
@@ -2073,6 +2309,11 @@ export function PortfolioPage() {
             </div>
           </div>
 
+          <div>
+            <div className="mb-1.5 font-medium text-secondary">交易费率设置</div>
+            <FeeConfigFields draft={accFeeDraft} onChange={setAccFeeDraft} />
+          </div>
+
           <div className="flex justify-end gap-2 border-t border-subtle pt-4">
             <button
               type="button"
@@ -2087,6 +2328,46 @@ export function PortfolioPage() {
               className="btn-primary rounded-lg px-4 py-2 text-xs"
             >
               {createAccountMut.isPending ? "创建中…" : "确认创建"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* 编辑账户交易费率弹窗 */}
+      <Modal
+        open={feeModalOpen}
+        title="账户交易费率设置"
+        subtitle={activeAccount ? `当前账本：${activeAccount.name}` : undefined}
+        onClose={() => setFeeModalOpen(false)}
+        maxWidth="max-w-xl"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            updateAccountFeeMut.mutate();
+          }}
+          className="space-y-4 text-xs"
+        >
+          {updateAccountFeeMut.error && (
+            <ErrorBanner message={(updateAccountFeeMut.error as Error).message} />
+          )}
+
+          <FeeConfigFields draft={editFeeDraft} onChange={setEditFeeDraft} />
+
+          <div className="flex justify-end gap-2 border-t border-subtle pt-4">
+            <button
+              type="button"
+              onClick={() => setFeeModalOpen(false)}
+              className="btn-secondary rounded-lg px-4 py-2 text-xs font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={updateAccountFeeMut.isPending}
+              className="btn-primary rounded-lg px-4 py-2 text-xs"
+            >
+              {updateAccountFeeMut.isPending ? "保存中…" : "保存费率"}
             </button>
           </div>
         </form>
