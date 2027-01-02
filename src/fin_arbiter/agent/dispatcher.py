@@ -4,15 +4,18 @@
 """
 
 import asyncio
+import contextvars
 import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_tool_call
+from langchain.agents.middleware import wrap_model_call, wrap_tool_call
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -20,7 +23,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 
 from fin_arbiter.agent.compaction import build_context_middlewares
-from fin_arbiter.agent.formatters import render_final_answer
+from fin_arbiter.agent.formatters import _format_portfolio_plan, render_final_answer
 from fin_arbiter.agent.schema import (
     CodeBlock,
     DispatchArtifacts,
@@ -41,6 +44,7 @@ from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import (
     ExecutionContext,
     ExecutionControlSignal,
+    emit_tool_progress,
     execution_context_scope,
     execution_stage_scope,
     get_current_execution_context,
@@ -58,7 +62,10 @@ from fin_arbiter.core.token_budget import (
     estimate_model_input_tokens,
     estimate_tool_definitions_tokens,
 )
-from fin_arbiter.records.advice import check_aggregate_cash_constraints
+from fin_arbiter.records.advice import (
+    check_aggregate_cash_constraints,
+    check_execution_constraints,
+)
 from fin_arbiter.records.context import AccountBinding, get_current_account_binding
 from fin_arbiter.records.schema import AccountPositionsSnapshot
 from fin_arbiter.research.analysts.schema import AnalystReportsBundle
@@ -86,7 +93,7 @@ SYSTEM_PROMPT = """你是 FinArbiter 投资研究助手，自主规划并组合�
 【工作底线】：
 - 事实真实：严禁编造未获取的行情、财报、持仓与日期；如实展示数据日期与缺失项，工具失败时直接说明原因。
 - 忠实约束：保留用户明确提出的筛选条件与硬限制，不擅自放宽或篡改。
-- 职责边界：买卖评级、仓位与价位计划须通过权威评估工具产出，不在评估外口头改写交易参数；沙箱仅用于数值计算与自定义绘图，不替代历史回测。
+- 职责边界：买卖评级、仓位与价位计划由 arbitrate_stock 产出，正文基于其返回参数陈述，不另行改写交易数值；沙箱仅用于数值计算与自定义绘图，不替代历史回测。
 - 高效收敛：个股近期动态、行业催化与外盘传导优先通过 run_analysts 获取垂直财经资讯；若 web_search 可用且需追查涨跌或事件归因，同类主题收敛在 1~2 次内，信息不足时如实说明边界直接作答。
 - 横向对比：当四维分析显示个股与所属板块资金或走势明显背离时，主动对比 2~3 只同行业可比标的的同期涨跌幅，区分板块普跌与个股定向受损。
 - 表格与图表分工：静态少项数值对比（如少量关键价位或有限仓位情景枚举）直接以 Markdown 表格呈现；run_python_analysis 绘图用于时间序列走势（收盘价与均线叠加关键价位参考线）、多标的归一化收益对比、多维分布/相关性/资金流时序以及用户明确要求作图的场景。
@@ -308,6 +315,84 @@ def _build_tool_done_card(
     return None
 
 
+@dataclass
+class _ActivePMSession:
+    """单次对话内共享的 PM 前置配置状态容器。"""
+
+    artifacts: DispatchArtifacts
+    active_ctx: ExecutionContext
+    screening_market_breadth: dict[str, Any] | None = None
+    last_evaluated_sig: tuple[tuple[str, str, int], ...] | None = None
+    injected_summary: str | None = None
+
+
+_CURRENT_PM_SESSION: contextvars.ContextVar[_ActivePMSession | None] = contextvars.ContextVar(
+    "fin_arbiter_current_pm_session",
+    default=None,
+)
+
+
+@contextmanager
+def _pm_session_scope(session: _ActivePMSession) -> Iterator[None]:
+    token = _CURRENT_PM_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _CURRENT_PM_SESSION.reset(token)
+
+
+def _reports_signature(artifacts: DispatchArtifacts) -> tuple[tuple[str, str, int], ...]:
+    return tuple(
+        (normalize_stock_code(r.stock_code), r.decision.rating.value, id(r))
+        for r in artifacts.arbitration_reports
+    )
+
+
+def _apply_portfolio_plan_to_reports(
+    artifacts: DispatchArtifacts,
+    binding: AccountBinding,
+) -> None:
+    """将 PM 配权结果回写至各标的裁决建议仓位与执行约束校验。"""
+    plan = artifacts.portfolio_plan
+    if plan is None:
+        return
+    orders_by_code = {
+        normalize_stock_code(order.stock_code): order for order in plan.orders
+    }
+    for idx, report in enumerate(artifacts.arbitration_reports):
+        norm_code = normalize_stock_code(report.stock_code)
+        order = orders_by_code.get(norm_code)
+        if order is None:
+            continue
+        pm_note = f"[PM组合配权:{order.action} {order.target_position_pct:.2f}%]"
+        if order.rationale.strip():
+            pm_note = f"{pm_note} {order.rationale.strip()}"
+        orig_rationale = (report.decision.position_sizing_rationale or "").strip()
+        if orig_rationale and not orig_rationale.startswith("[PM组合配权:"):
+            merged_rationale = f"{pm_note}；{orig_rationale}"
+        else:
+            merged_rationale = pm_note
+
+        updated_decision = report.decision.model_copy(
+            update={
+                "recommended_position_pct": round(float(order.target_position_pct), 2),
+                "pm_action": order.action,
+                "position_sizing_rationale": merged_rationale,
+            }
+        )
+        updated_check = check_execution_constraints(
+            decision=updated_decision,
+            holding_context=report.holding_context,
+            snapshot=binding.snapshot,
+        )
+        artifacts.arbitration_reports[idx] = report.model_copy(
+            update={
+                "decision": updated_decision,
+                "execution_check": updated_check,
+            }
+        )
+
+
 def _build_tool_call_scope_middleware() -> Any:
     @wrap_tool_call(state_schema=DispatcherAgentState)
     async def _bind_tool_call_scope(request: Any, handler: Any) -> Any:
@@ -493,9 +578,59 @@ class DispatcherAgent:
             tools=self.tools,
             system_prompt=SYSTEM_PROMPT,
             state_schema=DispatcherAgentState,
-            middleware=[*middleware, _build_tool_call_scope_middleware()],
+            middleware=[
+                self._build_pm_before_model_middleware(),
+                *middleware,
+                _build_tool_call_scope_middleware(),
+            ],
             checkpointer=self.checkpointer,
         )
+
+    def _build_pm_before_model_middleware(self) -> Any:
+        """在回复模型调用前自动执行 PM 组合配权并将最终仓位方案注入系统上下文。"""
+
+        @wrap_model_call(state_schema=DispatcherAgentState)
+        async def _pm_before_model(request: Any, handler: Any) -> Any:
+            pm_session = _CURRENT_PM_SESSION.get()
+            binding = get_current_account_binding()
+            if (
+                pm_session is not None
+                and binding is not None
+                and pm_session.artifacts.arbitration_reports
+            ):
+                sig = _reports_signature(pm_session.artifacts)
+                if sig != pm_session.last_evaluated_sig:
+                    emit_tool_progress(
+                        sub_stage="pm_start",
+                        stage="组合配置",
+                        message="正在结合绑定账户持仓与市场状态生成组合仓位方案...",
+                    )
+                    await self._run_portfolio_manager(
+                        pm_session.artifacts,
+                        binding,
+                        pm_session.screening_market_breadth,
+                        pm_session.active_ctx,
+                    )
+                    pm_session.last_evaluated_sig = _reports_signature(pm_session.artifacts)
+                    if pm_session.artifacts.portfolio_plan is not None:
+                        pm_session.injected_summary = _format_portfolio_plan(
+                            pm_session.artifacts.portfolio_plan,
+                            pm_session.artifacts.portfolio_buy_tranches,
+                        )
+                if pm_session.injected_summary:
+                    base_sys = getattr(request, "system_message", None)
+                    base_text = str(getattr(base_sys, "content", "") or SYSTEM_PROMPT)
+                    injected_sys = SystemMessage(
+                        content=(
+                            f"{base_text}\n\n"
+                            "【组合管理师（PM）最终配置方案（已同步回写至各标的建议仓位，回复正文中的仓位与调仓口径须与该方案一致）】\n"
+                            f"{pm_session.injected_summary}"
+                        )
+                    )
+                    request = request.override(system_message=injected_sys)
+            return await handler(request)
+
+        return _pm_before_model
 
     async def _repair_dangling_tool_calls(self, config: dict[str, Any]) -> list[Any]:
         """检查会话最新快照中是否存在因中断遗留的未闭合 tool_calls，并自动补全 ToolMessage。"""
@@ -636,7 +771,7 @@ class DispatcherAgent:
         tool_rounds = 0
         screener_failed = False
         final_answer_text = ""
-        screening_market_breadth: dict[str, Any] | None = None
+        pm_session = _ActivePMSession(artifacts=artifacts, active_ctx=active_ctx)
         agent_stream = None
         loop = asyncio.get_running_loop()
         progress_queue: asyncio.Queue[DispatchStreamEvent] = asyncio.Queue()
@@ -660,6 +795,7 @@ class DispatcherAgent:
                 execution_context_scope(active_ctx),
                 fact_reuse_scope(active_fact_store),
                 progress_emitter_scope(_enqueue_progress),
+                _pm_session_scope(pm_session),
             ):
                 run_config = build_langchain_config(run_config, stage="dispatcher")
                 stream_kwargs: dict[str, Any] = {
@@ -676,6 +812,7 @@ class DispatcherAgent:
                     execution_context_scope(active_ctx),
                     fact_reuse_scope(active_fact_store),
                     progress_emitter_scope(_enqueue_progress),
+                    _pm_session_scope(pm_session),
                 ):
                     try:
                         return await anext(aiter_chunks)
@@ -841,7 +978,9 @@ class DispatcherAgent:
                                 and isinstance(artifact_obj, ScreeningResult)
                                 and artifact_obj.market_breadth
                             ):
-                                screening_market_breadth = dict(artifact_obj.market_breadth)
+                                pm_session.screening_market_breadth = dict(
+                                    artifact_obj.market_breadth
+                                )
                             if (
                                 _record_tool_artifact(
                                     tc_name, text_summary, artifact_obj, record, artifacts
@@ -892,9 +1031,12 @@ class DispatcherAgent:
                 flush_langfuse_async()
 
         cleaned_text = _INTERNAL_TOKEN_RE.sub("", final_answer_text).strip() or "投研分析完成。"
-        _apply_account_final_checks(artifacts)
         binding = get_current_account_binding()
-        if binding is not None and artifacts.arbitration_reports:
+        if (
+            binding is not None
+            and artifacts.arbitration_reports
+            and _reports_signature(artifacts) != pm_session.last_evaluated_sig
+        ):
             yield DispatchStreamEvent(
                 event="tool_progress",
                 stage="组合配置",
@@ -903,9 +1045,10 @@ class DispatcherAgent:
             await self._run_portfolio_manager(
                 artifacts,
                 binding,
-                screening_market_breadth,
+                pm_session.screening_market_breadth,
                 active_ctx,
             )
+        _apply_account_final_checks(artifacts)
         answer = render_final_answer(cleaned_text, artifacts, max_steps=resolved_steps)
 
         if self.checkpointer is not None:
@@ -1113,6 +1256,7 @@ class DispatcherAgent:
                 if tranches:
                     buy_tranches[order.stock_code] = tranches
             artifacts.portfolio_buy_tranches = buy_tranches
+            _apply_portfolio_plan_to_reports(artifacts, binding)
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except Exception as exc:

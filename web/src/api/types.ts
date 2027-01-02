@@ -179,6 +179,7 @@ export interface FinalArbitrationDecision {
   entry_reference_basis?: string | null;
   risk_reward_ratio?: number | null;
   recommended_position_pct: number | null;
+  pm_action?: string | null;
   position_sizing_rationale: string;
   executive_summary: string;
   review_conditions: string[];

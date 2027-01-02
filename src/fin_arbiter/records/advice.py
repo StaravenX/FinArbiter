@@ -355,7 +355,7 @@ def check_execution_constraints(
     pos_px = pos.current_price if pos else None
     sellable_shares = pos.sellable_shares if pos else 0
 
-    if decision.rating == RatingAction.HOLD:
+    if decision.rating == RatingAction.HOLD and decision.pm_action not in {"BUY", "REDUCE", "SELL"}:
         return _make_check(
             ExecutionCheckStatus.PASSED,
             "维持现有持仓，无需调整资金或股数",

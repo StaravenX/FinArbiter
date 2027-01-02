@@ -106,6 +106,10 @@ class FinalArbitrationDecision(BaseModel):
         le=100.0,
         description="目标总仓位百分比(0-100)；HOLD 且未知当前总仓位占比时为 null",
     )
+    pm_action: SkipJsonSchema[str | None] = Field(
+        default=None,
+        description="组合管理师配权执行动作（BUY/HOLD/REDUCE/SELL/SKIP）",
+    )
     position_sizing_rationale: str = Field(default="", description="仓位配置与执行说明")
     executive_summary: str = Field(description="最终投资决议摘要")
     review_conditions: list[str] = Field(default_factory=list, description="观察状态下的重新评估条件")
@@ -234,7 +238,9 @@ class FinalArbitrationDecision(BaseModel):
                 f"（当前: stop_loss_price={stop}, entry_price_low={low}, "
                 f"entry_price_high={high}, target_profit_price={target}）"
             )
-        if self.recommended_position_pct is None or self.recommended_position_pct <= 0:
+        if self.pm_action != "SKIP" and (
+            self.recommended_position_pct is None or self.recommended_position_pct <= 0
+        ):
             raise ValueError("买入评估结果必须提供大于零的建议仓位")
 
         if self.entry_tranches:

@@ -476,7 +476,26 @@ export function ReportPage() {
                   <div className="mt-1 text-xs text-muted">策略预期窗口</div>
                 </div>
                 <div className="flex flex-col justify-center">
-                  <div className="text-xs font-medium text-muted">建议仓位</div>
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
+                    <span>建议仓位</span>
+                    {decision.pm_action && (
+                      <span
+                        title={decision.position_sizing_rationale || undefined}
+                        className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                      >
+                        PM{" "}
+                        {decision.pm_action === "REDUCE"
+                          ? "减仓"
+                          : decision.pm_action === "SKIP"
+                            ? "暂缓"
+                            : decision.pm_action === "SELL"
+                              ? "清仓"
+                              : decision.pm_action === "HOLD"
+                                ? "维持"
+                                : "配权"}
+                      </span>
+                    )}
+                  </div>
                   <div className="mt-1.5 text-xl font-semibold text-gold">
                     <NumberTicker
                       value={
@@ -486,7 +505,9 @@ export function ReportPage() {
                       }
                     />
                   </div>
-                  <div className="mt-1 text-xs text-muted">单标的上限建议</div>
+                  <div className="mt-1 text-xs text-muted">
+                    {decision.pm_action ? "组合管理师配权目标" : "单标的上限建议"}
+                  </div>
                 </div>
                 <div className="flex flex-col justify-center">
                   <div className="text-xs font-medium text-muted">预期盈亏比</div>

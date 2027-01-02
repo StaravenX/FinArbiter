@@ -327,7 +327,17 @@ function VerdictDossierCard({
           </div>
         </div>
         <div className="bg-surface px-3 py-2">
-          <div className="text-xs text-muted">建议仓位</div>
+          <div className="flex items-center gap-1.5 text-xs text-muted">
+            <span>建议仓位</span>
+            {decision.pm_action && decision.pm_action !== decision.rating && (
+              <span
+                title={decision.position_sizing_rationale || undefined}
+                className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent"
+              >
+                PM {decision.pm_action === "REDUCE" ? "减仓" : decision.pm_action === "SKIP" ? "暂缓" : decision.pm_action === "SELL" ? "清仓" : decision.pm_action === "HOLD" ? "维持" : "配权"}
+              </span>
+            )}
+          </div>
           <div className="mt-1 text-sm font-semibold text-primary">
             <NumberTicker
               value={

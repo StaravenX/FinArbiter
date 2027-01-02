@@ -1,7 +1,9 @@
 """研究服务原生工具集定义与异步分发执行器。"""
 
 import asyncio
+import inspect
 import logging
+import time
 from asyncio import Semaphore
 from collections.abc import Callable, Coroutine
 from datetime import UTC, date, datetime
@@ -308,6 +310,26 @@ class DispatchToolExecutor:
         self._analyst_config_version: int = -1
         self._config_version: int = -1
         self._arbitrate_semaphore = Semaphore(max(1, max_arbitrate_concurrency))
+        self._market_regime_cache: tuple[float, dict[str, Any]] | None = None
+
+    def _get_market_regime_snapshot(self) -> dict[str, Any] | None:
+        """获取带 5 分钟缓存的全市场状态简报，供工作台个股评估消除牛熊信息不对称。"""
+        now = time.monotonic()
+        if self._market_regime_cache is not None and (now - self._market_regime_cache[0]) < 300.0:
+            return dict(self._market_regime_cache[1])
+        try:
+            df = self.screener_engine.get_market_snapshot()
+            breadth = self.screener_engine.evaluate_market_breadth(
+                df,
+                include_index_trend=True,
+                include_industry_names=False,
+            )
+            if isinstance(breadth, dict) and breadth:
+                self._market_regime_cache = (now, dict(breadth))
+                return dict(breadth)
+        except Exception as exc:
+            logger.debug("工作台获取市场状态简报跳过: %s", exc)
+        return None
 
     async def resolve_stock_code(self, **kwargs: Any) -> tuple[str, Any]:
         """按股票名称或代码片段查询对应的 6 位 A 股代码。"""
@@ -485,6 +507,13 @@ class DispatchToolExecutor:
                     extra_kwargs["supplementary_facts"] = merged_sup
                 if args.force_refresh:
                     extra_kwargs["force_refresh"] = True
+                accepts_regime = self.arbitrate_handler is None or (
+                    "market_regime" in inspect.signature(handler).parameters
+                )
+                if accepts_regime:
+                    regime = await asyncio.to_thread(self._get_market_regime_snapshot)
+                    if regime is not None:
+                        extra_kwargs["market_regime"] = regime
                 res: ArbitrationResult = await handler(
                     stock_code=code,
                     holding_context=ctx,

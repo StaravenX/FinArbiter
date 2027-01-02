@@ -1252,3 +1252,165 @@ async def test_dispatcher_runs_pm_mode_a_when_bound_with_arbitration(mock_arbitr
     assert "000001" in resp.artifacts.portfolio_buy_tranches
     assert "【组合管理师配置方案】" in resp.answer
     assert "限价挂单参考" in resp.answer
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_runs_pm_before_reply_injects_context_and_overrides_position(
+    mock_arbitration_result,
+):
+    from fin_arbiter.agent.schema import DispatchResponse
+    from fin_arbiter.records.context import bound_account_context
+    from fin_arbiter.research.judgement.portfolio_manager import (
+        PortfolioAllocationOrder,
+        PortfolioAllocationPlan,
+    )
+
+    binding = _make_sample_account_binding()
+    seen_system_prompts: list[str] = []
+    captured_regime: dict[str, object] = {}
+
+    class _RecordingFakeModel(BindableFakeChatModel):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            if messages and getattr(messages[0], "type", None) == "system":
+                seen_system_prompts.append(str(messages[0].content))
+            return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    async def fake_arbitrate(
+        *,
+        stock_code: str,
+        holding_context: StockHoldingContext,
+        include_chart: bool,
+        market_regime: dict | None = None,
+    ):
+        captured_regime["value"] = market_regime
+        return mock_arbitration_result.model_copy(
+            update={"stock_code": stock_code, "holding_context": holding_context},
+            deep=True,
+        )
+
+    mock_engine = MagicMock()
+    mock_engine.get_market_snapshot.return_value = MagicMock()
+    mock_engine.evaluate_market_breadth.return_value = {
+        "total_count": 5000,
+        "decline_ratio": 0.62,
+    }
+
+    mock_pm = MagicMock()
+    mock_pm.allocate.return_value = PortfolioAllocationPlan(
+        market_regime_view="BEARISH",
+        target_total_position_pct=18.6,
+        allocation_rationale="大盘防守期暂缓新增建仓",
+        orders=[
+            PortfolioAllocationOrder(
+                stock_code="000001",
+                action="SKIP",
+                target_position_pct=0.0,
+                priority=1,
+                rationale="组合防守暂缓买入",
+            )
+        ],
+    )
+
+    model = _RecordingFakeModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "name": "arbitrate_stock",
+                            "args": {"stock_code": "000001"},
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="按组合管理师方案暂缓建仓。"),
+            ]
+        )
+    )
+    dispatcher = DispatcherAgent(
+        model=model,
+        tool_executor=DispatchToolExecutor(
+            arbitrate_handler=fake_arbitrate,
+            screener_engine=mock_engine,
+        ),
+        portfolio_manager=mock_pm,
+    )
+    with bound_account_context(binding):
+        resp = await dispatcher.chat_async("看看 000001 能不能买")
+
+    # 1. 工作台已将大盘状态传入 arbitrate_stock
+    assert captured_regime["value"] == {"total_count": 5000, "decline_ratio": 0.62}
+    # 2. PM 在回复 LLM 生成正文前运行，并将最终配置方案注入第二次模型调用的系统提示
+    assert len(seen_system_prompts) == 2
+    assert "组合管理师（PM）最终配置方案" not in seen_system_prompts[0]
+    assert "组合管理师（PM）最终配置方案" in seen_system_prompts[1]
+    assert "组合防守暂缓买入" in seen_system_prompts[1]
+    # 3. 回写至裁决建议仓位与 pm_action，并可经 DispatchResponse 完整反序列化
+    rep = resp.artifacts.arbitration_reports[0]
+    assert rep.decision.recommended_position_pct == 0.0
+    assert rep.decision.pm_action == "SKIP"
+    assert "PM组合配权:SKIP 0.00%" in rep.decision.position_sizing_rationale
+    rehydrated = DispatchResponse.model_validate(resp.model_dump(mode="json"))
+    assert rehydrated.artifacts.arbitration_reports[0].decision.recommended_position_pct == 0.0
+    assert rehydrated.artifacts.arbitration_reports[0].decision.pm_action == "SKIP"
+
+
+def test_hold_reduced_by_pm_runs_sellable_shares_check():
+    import uuid
+    from decimal import Decimal
+
+    from fin_arbiter.records.advice import check_execution_constraints
+    from fin_arbiter.records.schema import AccountPositionsSnapshot, AccountValuationPosition
+    from fin_arbiter.research.judgement.schema import (
+        ExecutionCheckStatus,
+        FinalArbitrationDecision,
+        RatingAction,
+    )
+
+    snapshot = AccountPositionsSnapshot(
+        account_id=uuid.uuid4(),
+        account_name="测试账户",
+        mode="SIMULATION",
+        account_version=1,
+        cash=Decimal(0),
+        total_market_value=Decimal(100000),
+        total_equity=Decimal(100000),
+        valuation_complete=True,
+        positions=[
+            AccountValuationPosition(
+                stock_code="002142",
+                quantity=2000,
+                sellable_shares=0,
+                average_cost=Decimal(50),
+                remaining_total_cost=Decimal(100000),
+                current_price=Decimal(50),
+                market_value=Decimal(100000),
+                unrealized_pnl=Decimal(0),
+                unrealized_pnl_pct=Decimal(0),
+                position_pct=Decimal(100),
+            )
+        ],
+    )
+    holding = StockHoldingContext(
+        stock_code="002142",
+        is_holding=True,
+        cost_price=50.0,
+        holding_shares=2000,
+        current_position_pct=100.0,
+        source="ACCOUNT",
+        sellable_shares=0,
+    )
+    decision = FinalArbitrationDecision(
+        stock_code="002142",
+        current_price=50.0,
+        rating=RatingAction.HOLD,
+        confidence_score=70,
+        recommended_position_pct=50.0,
+        pm_action="REDUCE",
+        executive_summary="单股维持持有，PM 要求降至 50%",
+    )
+    chk = check_execution_constraints(decision=decision, holding_context=holding, snapshot=snapshot)
+    assert chk.status == ExecutionCheckStatus.BLOCKED
+    assert chk.required_reduction_shares is not None and chk.required_reduction_shares > 0
