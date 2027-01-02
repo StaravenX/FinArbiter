@@ -447,3 +447,37 @@ print("local_ok")
     assert len(res.charts) == 1
     assert res.charts[0].filename.endswith("_trend.png")
     assert Path(res.charts[0].path).is_file()
+
+
+def test_local_sandbox_applies_publication_matplotlib_style(tmp_path: Path):
+    """验证本地沙箱 runner 预置研报级 Matplotlib 视觉基线且可被脚本覆盖。"""
+    script = """
+import json
+import matplotlib.pyplot as plt
+
+with open("/output/result.json", "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "dpi": plt.rcParams["figure.dpi"],
+            "spine_top": plt.rcParams["axes.spines.top"],
+            "spine_right": plt.rcParams["axes.spines.right"],
+            "bbox": plt.rcParams["savefig.bbox"],
+            "facecolor": plt.rcParams["figure.facecolor"],
+        },
+        f,
+    )
+"""
+    res = run_python_analysis(
+        script,
+        title="样式基线校验",
+        output_dir=tmp_path / "charts",
+        mode="local",
+    )
+    assert res.status == "SUCCEEDED", f"stderr={res.stderr}"
+    assert res.structured_output == {
+        "dpi": 150.0,
+        "spine_top": False,
+        "spine_right": False,
+        "bbox": "tight",
+        "facecolor": "#F8FAFC",
+    }

@@ -154,7 +154,12 @@ class _PythonAnalysisArguments(_ToolArguments):
             "待在隔离沙箱中执行的 Python 脚本正文。可从 /data 读取预置的 manifest.json、"
             "kline_<代码>.csv、fundamental_<代码>.json 与 <dataset>.json；"
             "可将结构化结果写入 /output/result.json，图表保存为 /output/*.png 或 .svg。"
-            "沙箱已预装并配置中文字体（WenQuanYi Zen Hei）与负号显示，图表标题、坐标轴标签及图例直接使用简体中文"
+            "沙箱已预装中文字体（WenQuanYi Zen Hei）、负号显示与研报级 Matplotlib 样式基线，"
+            "图表标题、坐标轴标签及图例直接使用简体中文。"
+            "绘图契约：涉及仓位占比、涨跌幅与盈亏比的图表在脚本内基于原始输入或 /data 文件公式计算，"
+            "并将核对值同步写入 /output/result.json；价格位展示采用收盘价时序折线叠加水平参考线"
+            "（条形对比以现价 0% 为中轴作有序双向涨跌幅条形图）；占比对比纵轴从 0% 起步并包含当前基线项；"
+            "单图主色控制在 2~3 种并遵循 A 股红涨绿跌语义"
         ),
     )
     stock_codes: list[str] | None = Field(
@@ -254,6 +259,7 @@ _TOOL_SPECS: tuple[tuple[str, type[BaseModel], str], ...] = (
         (
             "在断网隔离沙箱中运行 Python（numpy/pandas/matplotlib/scipy）执行精确二次数值计算与自定义图表绘制。"
             "宿主机可预置净数据至只读目录 /data，脚本可将结构化结果写入 /output/result.json、图表保存至 /output/*.png；"
+            "绘图面向时间序列走势、多标的归一化对比、分布/相关性分析或用户明确作图需求，静态少项数值对比直接使用 Markdown 表格；"
             "严禁用于常规历史回测或联网抓取。"
         ),
     ),

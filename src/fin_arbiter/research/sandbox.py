@@ -60,61 +60,95 @@ _HOST_ENV_ALLOWLIST = (
     "TMP",
 )
 
-_CONTAINER_RUNNER_CODE = """import os
+_MPL_STYLE_SETUP = """
+try:
+    import matplotlib
+    from cycler import cycler
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.sans-serif": [
+                "WenQuanYi Zen Hei",
+                "Noto Sans CJK SC",
+                "Microsoft YaHei",
+                "SimHei",
+                "DejaVu Sans",
+            ],
+            "axes.unicode_minus": False,
+            "figure.dpi": 150,
+            "savefig.dpi": 150,
+            "figure.figsize": (8.5, 4.4),
+            "figure.facecolor": "#F8FAFC",
+            "savefig.facecolor": "#F8FAFC",
+            "savefig.bbox": "tight",
+            "savefig.pad_inches": 0.2,
+            "axes.facecolor": "#FFFFFF",
+            "axes.edgecolor": "#CBD5E1",
+            "axes.linewidth": 0.8,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.grid": True,
+            "axes.grid.axis": "y",
+            "axes.axisbelow": True,
+            "axes.titlelocation": "left",
+            "axes.titlepad": 12,
+            "axes.titleweight": "bold",
+            "axes.titlesize": 12,
+            "axes.labelsize": 10,
+            "axes.labelcolor": "#334155",
+            "text.color": "#0F172A",
+            "xtick.color": "#475569",
+            "ytick.color": "#475569",
+            "xtick.labelsize": 9,
+            "ytick.labelsize": 9,
+            "grid.color": "#CBD5E1",
+            "grid.linestyle": "--",
+            "grid.linewidth": 0.6,
+            "grid.alpha": 0.45,
+            "legend.frameon": False,
+            "legend.fontsize": 9,
+            "axes.prop_cycle": cycler(
+                color=["#2563EB", "#64748B", "#DC2626", "#16A34A", "#D97706", "#0D9488"]
+            ),
+        }
+    )
+except Exception:
+    pass
+"""
+
+_CONTAINER_RUNNER_CODE = (
+    """import os
 import runpy
 from pathlib import Path
 
 os.environ.setdefault("HOME", "/tmp")
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
-
-try:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    plt.rcParams["font.sans-serif"] = [
-        "WenQuanYi Zen Hei",
-        "Noto Sans CJK SC",
-        "SimHei",
-        "DejaVu Sans",
-    ]
-    plt.rcParams["axes.unicode_minus"] = False
-except Exception:
-    pass
-
+"""
+    + _MPL_STYLE_SETUP
+    + """
 os.chdir("/output")
 runpy.run_path("/data/_script.py", run_name="__main__")
 """
+)
 
-_LOCAL_RUNNER_TEMPLATE = """import os
+_LOCAL_RUNNER_TEMPLATE = (
+    """import os
 import runpy
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", {mpl_dir!r})
 Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
-
-try:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    plt.rcParams["font.sans-serif"] = [
-        "WenQuanYi Zen Hei",
-        "Noto Sans CJK SC",
-        "Microsoft YaHei",
-        "SimHei",
-        "DejaVu Sans",
-    ]
-    plt.rcParams["axes.unicode_minus"] = False
-except Exception:
-    pass
-
+"""
+    + _MPL_STYLE_SETUP.replace("{", "{{").replace("}", "}}")
+    + """
 os.chdir({output_dir!r})
 runpy.run_path({script_path!r}, run_name="__main__")
 """
+)
 
 
 class SandboxUnavailableError(RuntimeError):
