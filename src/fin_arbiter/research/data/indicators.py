@@ -3,6 +3,7 @@
 import pandas as pd
 
 from fin_arbiter.research.analysts.schema import TechnicalFact
+from fin_arbiter.research.data.symbols import price_decimals
 
 
 def calculate_technical_indicators(
@@ -36,8 +37,9 @@ def calculate_technical_indicators(
     high = df["high"].astype(float)
     low = df["low"].astype(float)
     volume = df["volume"].astype(float)
+    px_dec = price_decimals(stock_code)
 
-    current_price = round(float(close.iloc[-1]), 2)
+    current_price = round(float(close.iloc[-1]), px_dec)
     trade_date = str(df["date"].iloc[-1])
 
     # 1. 动量与涨跌幅
@@ -54,10 +56,10 @@ def calculate_technical_indicators(
     )
 
     # 2. 均线系统
-    ma5 = round(float(close.rolling(5).mean().iloc[-1]), 2)
-    ma10 = round(float(close.rolling(10).mean().iloc[-1]), 2) if len(df) >= 10 else None
-    ma20 = round(float(close.rolling(20).mean().iloc[-1]), 2)
-    ma60 = round(float(close.rolling(60).mean().iloc[-1]), 2) if len(df) >= 60 else None
+    ma5 = round(float(close.rolling(5).mean().iloc[-1]), px_dec)
+    ma10 = round(float(close.rolling(10).mean().iloc[-1]), px_dec) if len(df) >= 10 else None
+    ma20 = round(float(close.rolling(20).mean().iloc[-1]), px_dec)
+    ma60 = round(float(close.rolling(60).mean().iloc[-1]), px_dec) if len(df) >= 60 else None
     bias_ma20 = round(float((current_price - ma20) / ma20 * 100), 2)
 
     ma_trend = _evaluate_ma_trend(current_price, ma5, ma10, ma20, ma60)
@@ -101,10 +103,10 @@ def calculate_technical_indicators(
 
     # 7. 价格波动区间与高点回撤（客观统计）
     recent_20 = df.tail(20)
-    recent_20d_low = round(float(recent_20["low"].min()), 2)
-    recent_20d_high = round(float(recent_20["high"].max()), 2)
+    recent_20d_low = round(float(recent_20["low"].min()), px_dec)
+    recent_20d_high = round(float(recent_20["high"].max()), px_dec)
     raw_period_high = float(high.max())
-    period_high = round(raw_period_high, 2) if raw_period_high > 0 else None
+    period_high = round(raw_period_high, px_dec) if raw_period_high > 0 else None
     drawdown_from_high_pct = (
         round(float((current_price - raw_period_high) / raw_period_high * 100), 2)
         if raw_period_high > 0
@@ -113,7 +115,7 @@ def calculate_technical_indicators(
 
     # 8. ATR-14 绝对波动幅与波动率
     raw_atr_14 = _calculate_atr_14(high, low, close) if current_price > 0 else None
-    atr_14 = round(raw_atr_14, 2) if raw_atr_14 is not None else None
+    atr_14 = round(raw_atr_14, px_dec) if raw_atr_14 is not None else None
     atr_14_pct = round(raw_atr_14 / current_price * 100, 2) if raw_atr_14 is not None else None
 
     # 9. 客观技术面事实提炼

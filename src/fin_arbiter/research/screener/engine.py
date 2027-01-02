@@ -22,6 +22,8 @@ from fin_arbiter.research.data.indicators import _calculate_atr_14_pct, _calcula
 from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
     fetch_index_daily_kline,
+    fetch_tencent_realtime_quote,
+    is_etf_code,
     normalize_stock_code,
 )
 from fin_arbiter.research.screener.industry import IndustryLookupError, match_industry_mask
@@ -784,7 +786,7 @@ class QuantScreenerEngine:
         """未配置 FtShare 且无全市场缓存时，走新浪联想 + 腾讯单股行情秒级解析 A 股代码。"""
         try:
             resp = requests.get(
-                "https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15",
+                "https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15,203",
                 params={"key": keyword},
                 headers={"Referer": "https://finance.sina.com.cn"},
                 timeout=5.0,
@@ -801,6 +803,7 @@ class QuantScreenerEngine:
 
         candidates: list[tuple[str, str, str]] = []
         seen_codes: set[str] = set()
+        fetch_cap = max(limit * 3, 15)
         for entry in m.group(1).split(";"):
             parts = entry.split(",")
             if len(parts) < 5:
@@ -816,14 +819,14 @@ class QuantScreenerEngine:
                 continue
             seen_codes.add(code)
             candidates.append((code, market_sym, name))
-            if len(candidates) >= limit:
+            if len(candidates) >= fetch_cap:
                 break
 
         if not candidates:
             return []
 
-        # 顺手批量拉取腾讯单股实时价与涨跌幅
-        quotes: dict[str, tuple[float, float]] = {}
+        # 顺手批量拉取腾讯单股实时价、涨跌幅与当日成交额（万元）
+        quotes: dict[str, tuple[float, float, float | None]] = {}
         try:
             q_symbols = ",".join(sym for _, sym, _ in candidates)
             q_resp = requests.get(f"https://qt.gtimg.cn/q={q_symbols}", timeout=5.0)
@@ -838,22 +841,31 @@ class QuantScreenerEngine:
                     try:
                         px = float(fields[3]) if fields[3] else 0.0
                         pct = float(fields[32]) if fields[32] else 0.0
-                        quotes[qm.group(1)] = (px, pct)
+                        amt_yuan = (
+                            float(fields[37]) * 10000.0
+                            if len(fields) > 37 and fields[37]
+                            else None
+                        )
+                        quotes[qm.group(1)] = (px, pct, amt_yuan)
                     except ValueError:
                         continue
         except Exception as exc:
             logger.debug("腾讯实时行情补齐失败，保留基础联想结果: %s", exc)
 
-        return [
+        items = [
             {
                 "stock_code": code,
                 "stock_name": name,
-                "current_price": quotes.get(sym, (0.0, 0.0))[0],
-                "industry": None,
-                "pct_change_1d": quotes.get(sym, (0.0, 0.0))[1],
+                "current_price": quotes.get(sym, (0.0, 0.0, None))[0],
+                "industry": "场内ETF" if is_etf_code(code) else None,
+                "pct_change_1d": quotes.get(sym, (0.0, 0.0, None))[1],
+                "amount": quotes.get(sym, (0.0, 0.0, None))[2],
             }
             for code, sym, name in candidates
         ]
+        if any(item["amount"] is not None for item in items):
+            items.sort(key=lambda x: float(x["amount"] or 0.0), reverse=True)
+        return items[:limit]
 
     def resolve_stock_code(
         self,
@@ -891,8 +903,11 @@ class QuantScreenerEngine:
                 kw, case=False, na=False, regex=False
             )
 
-        matched_df = df[mask].head(limit)
-        return [
+        matched_df = df[mask]
+        if "amount" in matched_df.columns and len(matched_df) > 1:
+            matched_df = matched_df.sort_values(by="amount", ascending=False, na_position="last")
+        matched_df = matched_df.head(limit)
+        results = [
             {
                 "stock_code": str(row.get("stock_code", "")),
                 "stock_name": str(row.get("stock_name", "")),
@@ -903,9 +918,27 @@ class QuantScreenerEngine:
                     else None
                 ),
                 "pct_change_1d": float(row.get("pct_change_1d", 0.0)),
+                "amount": (
+                    float(row["amount"])
+                    if "amount" in row and pd.notna(row["amount"])
+                    else None
+                ),
             }
             for _, row in matched_df.iterrows()
         ]
+        if results or custom_df is not None:
+            return results
+
+        # A 股快照未命中时，回退至联想接口与腾讯单标的行情（覆盖沪深场内 ETF）
+        fast_hits = self._resolve_stock_code_fast(kw, limit=limit)
+        if fast_hits:
+            return fast_hits
+        cleaned_digits = re.sub(r"\D", "", kw)
+        if len(cleaned_digits) == 6 and is_etf_code(cleaned_digits):
+            quote = fetch_tencent_realtime_quote(cleaned_digits)
+            if quote is not None:
+                return [quote]
+        return []
 
     def filter_with_stats(
         self,

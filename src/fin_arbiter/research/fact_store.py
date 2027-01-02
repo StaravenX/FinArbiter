@@ -27,7 +27,7 @@ _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 DEFAULT_FACT_STORE_TTL_SECONDS = 900.0
 DEFAULT_MAX_SESSION_STORES = 32
-_STOCK_CODE_RE = re.compile(r"\b(?:00|30|60|68|8[2378]|43|92)\d{4}\b")
+_STOCK_CODE_RE = re.compile(r"\b(?:00|1[56]|30|5[0168]|60|68|8[2378]|43|92)\d{4}\b")
 
 
 def _safe_norm_code(raw: str) -> str:

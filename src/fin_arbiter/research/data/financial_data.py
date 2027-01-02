@@ -15,7 +15,11 @@ from fin_arbiter.research.analysts.schema import FundamentalFact
 from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _normalize_date_str, _to_float, ftshare_client
 from fin_arbiter.research.data.hithink import hithink_client
-from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.data.market_data import (
+    fetch_tencent_realtime_quote,
+    is_etf_code,
+    normalize_stock_code,
+)
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -819,6 +823,40 @@ def _fetch_from_akshare(
     )
 
 
+def _build_etf_fundamental_fact(
+    clean_code: str,
+    display_name: str,
+    industry: str | None,
+    as_of_date: str | None,
+) -> FundamentalFact:
+    """为沪深场内 ETF 构建信息边界明确的基本面事实（无上市公司财务报表）。"""
+    resolved_name = display_name
+    price_note = ""
+    if display_name == clean_code and not as_of_date:
+        quote = fetch_tencent_realtime_quote(clean_code)
+        if quote:
+            qname = str(quote.get("stock_name") or "").strip()
+            if qname and qname != clean_code:
+                resolved_name = f"{clean_code} {qname}"
+            px = quote.get("current_price")
+            if isinstance(px, (int, float)) and px > 0:
+                price_note = f"，最新参考价 {px:.3f} 元"
+
+    ref_date = (as_of_date or datetime.now(_SHANGHAI_TZ).date().isoformat())[:10]
+    eff_industry = industry or "场内ETF"
+    summary = (
+        f"标的 {resolved_name} 属于{eff_industry}{price_note}，为指数/资产跟踪型场内基金，"
+        "不适用上市公司三大财务报表（无 ROE、营收、净利润及资产负债率等公司财务指标），"
+        "基本面评估边界以跟踪指数/赛道景气度、流动性与宏观环境为主。"
+    )
+    return FundamentalFact(
+        stock_code=resolved_name,
+        industry=eff_industry,
+        report_period=ref_date,
+        summary=summary,
+    )
+
+
 def fetch_fundamental_fact(
     stock_code: str,
     df_abstract: pd.DataFrame | None = None,
@@ -832,6 +870,9 @@ def fetch_fundamental_fact(
     """获取标的基本面财务与估值指标，组装 FundamentalFact 实体。"""
     clean_code = normalize_stock_code(stock_code)
     display_name = f"{clean_code} {stock_name}" if stock_name else clean_code
+
+    if df_abstract is None and is_etf_code(clean_code):
+        return _build_etf_fundamental_fact(clean_code, display_name, industry, as_of_date)
 
     if df_abstract is None:
         if ftshare_client.is_enabled:

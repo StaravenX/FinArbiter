@@ -22,6 +22,7 @@ import pandas as pd
 import requests
 
 from fin_arbiter.research.data.ftshare import _normalize_date_str, _to_float
+from fin_arbiter.research.data.symbols import get_exchange_prefix, is_etf_code
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -38,11 +39,7 @@ def _extract_six_digits(raw: Any) -> str:
 
 
 def _market_prefix(code: str) -> str:
-    if code.startswith(("60", "68", "90")):
-        return "sh"
-    if code.startswith(("00", "30", "20")):
-        return "sz"
-    return "bj"
+    return get_exchange_prefix(code)
 
 
 class AkShareFallbackClient:
@@ -90,29 +87,46 @@ class AkShareFallbackClient:
         ak_adjust = adjust if adjust in {"qfq", "hfq"} else ""
 
         with _MINI_RACER_LOCK:
-            df = ak.stock_zh_a_daily(
-                symbol=symbol,
-                start_date=start_dt.strftime("%Y%m%d"),
-                end_date=end_dt.strftime("%Y%m%d"),
-                adjust=ak_adjust,
-            )
+            if is_etf_code(code):
+                df = ak.fund_etf_hist_sina(symbol=symbol)
+            else:
+                df = ak.stock_zh_a_daily(
+                    symbol=symbol,
+                    start_date=start_dt.strftime("%Y%m%d"),
+                    end_date=end_dt.strftime("%Y%m%d"),
+                    adjust=ak_adjust,
+                )
         if df is None or df.empty:
             return pd.DataFrame()
 
+        close_s = pd.to_numeric(df["close"], errors="coerce")
+        vol_s = pd.to_numeric(df["volume"], errors="coerce")
+        amount_s = (
+            pd.to_numeric(df["amount"], errors="coerce")
+            if "amount" in df.columns
+            else close_s * vol_s
+        )
+        turnover_s = (
+            pd.to_numeric(df["turnover"], errors="coerce") * 100.0
+            if "turnover" in df.columns
+            else pd.Series([float("nan")] * len(df))
+        )
         out = pd.DataFrame(
             {
                 "date": pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
                 "open": pd.to_numeric(df["open"], errors="coerce"),
                 "high": pd.to_numeric(df["high"], errors="coerce"),
                 "low": pd.to_numeric(df["low"], errors="coerce"),
-                "close": pd.to_numeric(df["close"], errors="coerce"),
-                "volume": pd.to_numeric(df["volume"], errors="coerce"),
-                "amount": pd.to_numeric(df["amount"], errors="coerce"),
-                "turnover_rate": pd.to_numeric(df.get("turnover"), errors="coerce") * 100.0,
+                "close": close_s,
+                "volume": vol_s,
+                "amount": amount_s,
+                "turnover_rate": turnover_s,
             }
         )
         out = out.dropna(subset=["date", "open", "high", "low", "close"])
-        out = out[out["date"] <= end_iso].sort_values("date").reset_index(drop=True)
+        out = out[
+            (out["date"] >= start_dt.strftime("%Y-%m-%d")) & (out["date"] <= end_iso)
+        ].sort_values("date").reset_index(drop=True)
         return out
 
     def fetch_market_snapshot(self) -> pd.DataFrame:

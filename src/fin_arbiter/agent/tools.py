@@ -310,12 +310,19 @@ class DispatchToolExecutor:
             for m in matches:
                 store.record_resolved_stock(str(m.get("stock_code") or ""), str(m.get("stock_name") or ""))
 
+        def _format_match(m: dict[str, Any]) -> str:
+            amt = m.get("amount")
+            amt_part = ""
+            if isinstance(amt, (int, float)) and amt > 0:
+                amt_part = f" 成交额:{amt / 1e8:.2f}亿" if amt >= 1e8 else f" 成交额:{amt / 1e4:.0f}万"
+            return (
+                f"{m['stock_name']}({m['stock_code']}) 现价:{m['current_price']}"
+                f"{amt_part} 行业:{m.get('industry')}"
+            )
+
         summary = (
             f"股票检索 '{kw}' 命中 {len(matches)} 条结果: "
-            + ", ".join(
-                f"{m['stock_name']}({m['stock_code']}) 现价:{m['current_price']} 行业:{m.get('industry')}"
-                for m in matches
-            )
+            + ", ".join(_format_match(m) for m in matches)
             if matches
             else f"未检索到与 '{kw}' 匹配的A股标的，请确认股票简称或代码。"
         )

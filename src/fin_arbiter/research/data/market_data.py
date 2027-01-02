@@ -9,8 +9,27 @@ import requests
 
 from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import ftshare_client
+from fin_arbiter.research.data.symbols import (
+    get_exchange_prefix,
+    is_etf_code,
+    normalize_stock_code,
+    price_decimals,
+    to_market_symbol,
+)
+
+__all__ = [
+    "fetch_daily_kline",
+    "fetch_index_daily_kline",
+    "fetch_tencent_realtime_quote",
+    "get_exchange_prefix",
+    "is_etf_code",
+    "normalize_stock_code",
+    "price_decimals",
+    "to_market_symbol",
+]
 
 _TENCENT_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+_TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
 _TENCENT_TIMEOUT = (5.0, 10.0)
 _TARGET_COLUMNS = [
     "date",
@@ -27,22 +46,36 @@ _TARGET_COLUMNS = [
 logger = logging.getLogger(__name__)
 
 
-def normalize_stock_code(stock_code: str) -> str:
-    """标准化6位A股股票代码，去除市场后缀与空白。"""
-    cleaned = re.sub(r"\D", "", stock_code.strip())
-    if len(cleaned) != 6:
-        raise ValueError(f"无效的股票代码: {stock_code}，必须包含6位数字")
-    return cleaned
-
-
-def to_market_symbol(stock_code: str) -> str:
-    """转换为带交易所前缀的代码（如 sh600519、sz000001、bj830832）。"""
+def fetch_tencent_realtime_quote(stock_code: str) -> dict[str, Any] | None:
+    """通过腾讯行情接口查询单只 A 股或场内 ETF 的简称、现价与当日涨跌幅。"""
     code = normalize_stock_code(stock_code)
-    if code.startswith(("60", "68", "90")):
-        return f"sh{code}"
-    if code.startswith(("00", "30", "20")):
-        return f"sz{code}"
-    return f"bj{code}"
+    symbol = to_market_symbol(code)
+    try:
+        resp = requests.get(f"{_TENCENT_QUOTE_URL}{symbol}", timeout=_TENCENT_TIMEOUT)
+        resp.raise_for_status()
+        resp.encoding = "gbk"
+    except Exception as exc:
+        logger.debug("腾讯实时行情查询 %s 失败: %s", symbol, exc)
+        return None
+
+    m = re.search(rf'v_{re.escape(symbol)}="(.*)";?', resp.text)
+    if not m or not m.group(1):
+        return None
+    fields = m.group(1).split("~")
+    if len(fields) <= 32:
+        return None
+    name = fields[1].strip()
+    px = _parse_optional_float(fields[3])
+    pct = _parse_optional_float(fields[32])
+    if not name and px is None:
+        return None
+    return {
+        "stock_code": code,
+        "stock_name": name or code,
+        "current_price": px if px is not None else 0.0,
+        "industry": "场内ETF" if is_etf_code(code) else None,
+        "pct_change_1d": pct if pct is not None else 0.0,
+    }
 
 
 def _parse_optional_float(value: Any) -> float | None:
@@ -123,7 +156,7 @@ def fetch_daily_kline(
     symbol = to_market_symbol(clean_code)
 
     df = pd.DataFrame()
-    if ftshare_client.is_enabled:
+    if ftshare_client.is_enabled and not is_etf_code(clean_code):
         try:
             df = ftshare_client.fetch_daily_kline(
                 clean_code,

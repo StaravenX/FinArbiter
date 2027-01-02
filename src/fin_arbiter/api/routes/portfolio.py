@@ -60,6 +60,8 @@ from fin_arbiter.records.schema import (
 from fin_arbiter.research.data.market_data import (
     fetch_daily_kline,
     fetch_index_daily_kline,
+    fetch_tencent_realtime_quote,
+    is_etf_code,
     normalize_stock_code,
 )
 from fin_arbiter.research.screener import QuantScreenerEngine
@@ -553,13 +555,14 @@ def _lookup_stock_hint(raw_code: str) -> QuoteHintResponse:
     stock_name: str | None = None
     latest_price: Decimal | None = None
     trade_date: str | None = None
+    price_quant = Decimal("0.001") if is_etf_code(code) else Decimal("0.01")
 
     try:
         df = fetch_daily_kline(code, days=10)
         if not df.empty:
             last = df.iloc[-1]
             latest_price = Decimal(str(last["close"])).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
+                price_quant, rounding=ROUND_HALF_UP
             )
             trade_date = str(last["date"])
     except Exception as exc:
@@ -571,10 +574,19 @@ def _lookup_stock_hint(raw_code: str) -> QuoteHintResponse:
             stock_name = str(matches[0].get("stock_name") or "").strip() or None
             if latest_price is None and matches[0].get("current_price") is not None:
                 latest_price = Decimal(str(matches[0]["current_price"])).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                    price_quant, rounding=ROUND_HALF_UP
                 )
     except Exception as exc:
         logger.debug("查询 %s 标的名称失败: %s", code, exc)
+
+    if stock_name is None and is_etf_code(code):
+        quote = fetch_tencent_realtime_quote(code)
+        if quote:
+            stock_name = str(quote.get("stock_name") or "").strip() or None
+            if latest_price is None and quote.get("current_price"):
+                latest_price = Decimal(str(quote["current_price"])).quantize(
+                    price_quant, rounding=ROUND_HALF_UP
+                )
 
     return QuoteHintResponse(
         stock_code=code,

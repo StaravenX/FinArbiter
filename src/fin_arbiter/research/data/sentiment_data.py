@@ -12,7 +12,11 @@ import pandas as pd
 from fin_arbiter.research.analysts.schema import SentimentFact
 from fin_arbiter.research.data.akshare_fallback import akshare_fallback_client
 from fin_arbiter.research.data.ftshare import _to_float, ftshare_client, normalize_code
-from fin_arbiter.research.data.market_data import normalize_stock_code
+from fin_arbiter.research.data.market_data import (
+    fetch_daily_kline,
+    is_etf_code,
+    normalize_stock_code,
+)
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -224,6 +228,39 @@ def _format_board_metric(
     return f"{label}[{bname}]{'/'.join(metrics)}"
 
 
+def _build_etf_sentiment_fact(
+    clean_code: str,
+    as_of_date: str | None = None,
+) -> SentimentFact:
+    """场内 ETF 缺少个股主力资金流接口时，基于日 K 成交额与量能特征构建情绪事实。"""
+    trade_date = (as_of_date or datetime.now(_SHANGHAI_TZ).date().isoformat())[:10]
+    summary_parts = [f"标的 {clean_code} 为场内 ETF，无个股主力/散户分档资金流披露"]
+    try:
+        df = fetch_daily_kline(clean_code, days=30, as_of_date=as_of_date)
+        if not df.empty:
+            trade_date = str(df["date"].iloc[-1])
+            amt_s = pd.to_numeric(df["amount"], errors="coerce").dropna()
+            if not amt_s.empty:
+                latest_amt = float(amt_s.iloc[-1]) / 1e8
+                avg5 = float(amt_s.tail(5).mean()) / 1e8
+                avg20 = float(amt_s.tail(20).mean()) / 1e8
+                ratio = round(latest_amt / avg20, 2) if avg20 > 0 else None
+                ratio_desc = f"，相对 20 日均额量比 {ratio:.2f}" if ratio is not None else ""
+                summary_parts.append(
+                    f"当日成交额 {latest_amt:.2f} 亿元（5日均 {avg5:.2f} 亿 / 20日均 {avg20:.2f} 亿{ratio_desc}）"
+                )
+    except Exception as exc:
+        logger.debug("ETF %s 量能情绪补齐失败: %s", clean_code, exc)
+
+    return SentimentFact(
+        stock_code=clean_code,
+        trade_date=trade_date,
+        sector_sentiment="场内ETF流动性追踪（无个股主力/散户分档资金流）",
+        market_sentiment="NEUTRAL",
+        summary="；".join(summary_parts) + "。",
+    )
+
+
 def fetch_sentiment_fact(
     stock_code: str,
     flow_data: list[dict[str, Any]] | pd.DataFrame | None = None,
@@ -236,13 +273,21 @@ def fetch_sentiment_fact(
     clean_code = normalize_stock_code(stock_code)
 
     if flow_data is None:
-        raw_flows = fetch_stock_fund_flow(clean_code, num_days=20, as_of_date=as_of_date)
+        if is_etf_code(clean_code):
+            try:
+                raw_flows = fetch_stock_fund_flow(clean_code, num_days=20, as_of_date=as_of_date)
+            except Exception:
+                return _build_etf_sentiment_fact(clean_code, as_of_date=as_of_date)
+        else:
+            raw_flows = fetch_stock_fund_flow(clean_code, num_days=20, as_of_date=as_of_date)
     elif isinstance(flow_data, pd.DataFrame):
         raw_flows = flow_data.to_dict(orient="records")
     else:
         raw_flows = list(flow_data)
 
     if not raw_flows:
+        if is_etf_code(clean_code):
+            return _build_etf_sentiment_fact(clean_code, as_of_date=as_of_date)
         raise ValueError(f"股票 {clean_code} 资金流向数据为空")
 
     if hot_rank is None and flow_data is None:

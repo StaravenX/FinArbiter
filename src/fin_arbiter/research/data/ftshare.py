@@ -26,6 +26,12 @@ import requests
 
 from fin_arbiter.core.config import register_settings_listener, settings
 from fin_arbiter.core.execution import check_execution_active
+from fin_arbiter.research.data.symbols import (
+    normalize_stock_code as normalize_code,
+)
+from fin_arbiter.research.data.symbols import (
+    to_ftshare_symbol,
+)
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -38,24 +44,6 @@ _DEFAULT_GLOBAL_INDICES = (
     ("100.HSI", "恒生指数"),
     ("100.N225", "日经225"),
 )
-
-
-def normalize_code(stock_code: str) -> str:
-    """提取 6 位 A 股纯数字代码。"""
-    cleaned = re.sub(r"\D", "", str(stock_code or "").strip())
-    if len(cleaned) != 6:
-        raise ValueError(f"无效的股票代码: {stock_code}，必须包含6位数字")
-    return cleaned
-
-
-def to_ftshare_symbol(stock_code: str) -> str:
-    """转换为带交易所后缀的 FtShare 标准代码（如 300308.SZ、600519.SH）。"""
-    code = normalize_code(stock_code)
-    if code.startswith(("60", "68", "90")):
-        return f"{code}.SH"
-    if code.startswith(("00", "30", "20")):
-        return f"{code}.SZ"
-    return f"{code}.BJ"
 
 
 def _to_float(value: Any) -> float | None:
