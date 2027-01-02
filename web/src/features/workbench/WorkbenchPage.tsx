@@ -904,12 +904,14 @@ export function WorkbenchPage() {
   });
 
   useEffect(() => {
-    if (!selectedThreadId || threadTitles[selectedThreadId]) return;
+    if (!selectedThreadId) return;
     const firstUserMsg = threadMessagesQuery.data?.messages.find(
       (m) => m.role === "user" && m.content.trim(),
     );
-    if (firstUserMsg) {
-      setThreadTitles(saveThreadTitle(selectedThreadId, firstUserMsg.content));
+    if (!firstUserMsg) return;
+    const clean = firstUserMsg.content.trim().slice(0, 36);
+    if (clean && threadTitles[selectedThreadId] !== clean) {
+      setThreadTitles(saveThreadTitle(selectedThreadId, clean, { overwrite: true }));
     }
   }, [selectedThreadId, threadMessagesQuery.data?.messages, threadTitles]);
 
@@ -1193,7 +1195,15 @@ export function WorkbenchPage() {
         archive: prefs.archive,
       });
       const finalTid = created.thread_id || tid;
-      setThreadTitles(saveThreadTitle(finalTid, query));
+      const isContinuingExisting = !isNewThread && Boolean(selectedThreadId && finalTid === selectedThreadId);
+      const firstTitleSeed = isContinuingExisting
+        ? threadTitles[finalTid] ||
+          threadMessagesQuery.data?.messages.find((m) => m.role === "user" && m.content.trim())
+            ?.content ||
+          currentThreadEntry?.firstQuery ||
+          query
+        : query;
+      setThreadTitles(saveThreadTitle(finalTid, firstTitleSeed));
       justCreatedThreadRef.current = finalTid;
       setSelectedThreadId(finalTid);
       setActiveTaskId(created.task_id);

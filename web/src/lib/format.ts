@@ -112,7 +112,7 @@ export const ACCOUNT_MODE_LABEL: Record<AccountMode, string> = {
   BACKTEST: "回测",
 };
 
-const THREAD_TITLES_KEY = "finarbiter_thread_titles_v1";
+const THREAD_TITLES_KEY = "finarbiter_thread_titles_v2";
 export const THREAD_TITLES_EVENT = "finarbiter:thread-titles-updated";
 
 export function loadThreadTitles(): Record<string, string> {
@@ -126,10 +126,15 @@ export function loadThreadTitles(): Record<string, string> {
   }
 }
 
-export function saveThreadTitle(threadId: string, query: string): Record<string, string> {
+export function saveThreadTitle(
+  threadId: string,
+  query: string,
+  options?: { overwrite?: boolean },
+): Record<string, string> {
   const existing = loadThreadTitles();
+  if (existing[threadId] && !options?.overwrite) return existing;
   const clean = query.trim().slice(0, 36);
-  if (!clean) return existing;
+  if (!clean || existing[threadId] === clean) return existing;
   const next = { ...existing, [threadId]: clean };
   try {
     localStorage.setItem(THREAD_TITLES_KEY, JSON.stringify(next));
