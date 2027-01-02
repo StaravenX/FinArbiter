@@ -119,6 +119,7 @@ class _ArbitrationGraphState(TypedDict, total=False):
     supplementary_facts: str | None
     as_of_date: str | None
     market_regime: dict[str, Any] | None
+    force_refresh: bool
     start_all: float
     stage_elapsed: dict[str, float]
     bundle: AnalystReportsBundle
@@ -214,6 +215,8 @@ class FinArbiter:
             }
             if state.get("as_of_date"):
                 analyst_kwargs["as_of_date"] = state["as_of_date"]
+            if state.get("force_refresh"):
+                analyst_kwargs["force_refresh"] = True
             with execution_stage_scope("analysts"):
                 bundle: AnalystReportsBundle = await self.analyst_team.run_async(
                     **analyst_kwargs,
@@ -430,6 +433,7 @@ class FinArbiter:
         supplementary_facts: str | None,
         as_of_date: str | None,
         market_regime: dict[str, Any] | None,
+        force_refresh: bool = False,
         thread_id: str | None,
         resume: bool,
     ) -> tuple[_ArbitrationGraphState | None, dict[str, Any]]:
@@ -446,6 +450,7 @@ class FinArbiter:
                 "supplementary_facts": supplementary_facts,
                 "as_of_date": as_of_date,
                 "market_regime": market_regime,
+                "force_refresh": force_refresh,
                 "start_all": time.perf_counter(),
                 "stage_elapsed": {},
             }
@@ -490,6 +495,7 @@ class FinArbiter:
         supplementary_facts: str | None = None,
         as_of_date: str | None = None,
         market_regime: dict[str, Any] | None = None,
+        force_refresh: bool = False,
         thread_id: str | None = None,
         resume: bool = False,
     ) -> ArbitrationResult:
@@ -502,6 +508,7 @@ class FinArbiter:
                 supplementary_facts=supplementary_facts,
                 as_of_date=as_of_date,
                 market_regime=market_regime,
+                force_refresh=force_refresh,
                 thread_id=thread_id,
                 resume=resume,
             )

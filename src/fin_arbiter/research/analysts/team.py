@@ -13,7 +13,9 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
+from fin_arbiter.core.config import settings
 from fin_arbiter.core.execution import emit_tool_progress, get_current_execution_context
+from fin_arbiter.research.analysts.cache import PersistentAnalystCache, get_analyst_cache
 from fin_arbiter.research.analysts.fundamental import FundamentalAnalystAgent
 from fin_arbiter.research.analysts.news import NewsAnalystAgent
 from fin_arbiter.research.analysts.schema import (
@@ -44,7 +46,18 @@ class AnalystTeam:
         news_agent: NewsAnalystAgent | None = None,
         model: BaseChatModel | ChatOpenAI | None = None,
         model_name: str | None = None,
+        persistent_cache: PersistentAnalystCache | None = None,
+        use_persistent_cache: bool | None = None,
     ) -> None:
+        self._custom_injected = any(
+            x is not None
+            for x in (technical_agent, fundamental_agent, sentiment_agent, news_agent, model)
+        )
+        self._model_name = model_name or settings.quick_model
+        self._persistent_cache = persistent_cache
+        self._use_persistent_cache = (
+            use_persistent_cache if use_persistent_cache is not None else (not self._custom_injected)
+        )
         self.technical_agent = technical_agent or TechnicalAnalystAgent(model=model, model_name=model_name)
         self.fundamental_agent = fundamental_agent or FundamentalAnalystAgent(model=model, model_name=model_name)
         self.sentiment_agent = sentiment_agent or SentimentAnalystAgent(model=model, model_name=model_name)
@@ -91,6 +104,7 @@ class AnalystTeam:
         news_kwargs: dict[str, Any] | None = None,
         dimensions: Sequence[AnalystDimension] | None = None,
         as_of_date: str | None = None,
+        force_refresh: bool = False,
     ) -> AnalystReportsBundle:
         """使用线程池按需并发执行指定维度分析师审计。"""
         selected = self._normalize_dimensions(dimensions)
@@ -113,15 +127,43 @@ class AnalystTeam:
         bundle_kwargs: dict[str, Any] = {}
         elapsed_times: dict[str, float] = {}
         store = get_current_fact_store()
+        pcache = (
+            (self._persistent_cache or get_analyst_cache())
+            if (self._use_persistent_cache and not as_of_date)
+            else None
+        )
+        effective_model = self._model_name or settings.quick_model
 
         missing_dims: list[AnalystDimension] = []
         cacheable_missing: list[AnalystDimension] = []
+        pcache_missing: list[AnalystDimension] = []
         for dim in selected:
             dim_kwargs = dim_specs[dim][1]
-            cacheable = store is not None and self._is_cacheable_kwargs(dim, dim_kwargs)
-            if cacheable and store is not None:
-                require_chart = bool((dim_kwargs or {}).get("generate_chart")) if dim == "technical" else False
-                cached = store.get_analyst_slice(stock_code, dim, require_chart=require_chart)
+            dim_cacheable = self._is_cacheable_kwargs(dim, dim_kwargs)
+            require_chart = bool((dim_kwargs or {}).get("generate_chart")) if dim == "technical" else False
+
+            if not force_refresh and dim_cacheable:
+                cached = (
+                    store.get_analyst_slice(stock_code, dim, require_chart=require_chart)
+                    if store is not None
+                    else None
+                )
+                cache_source = "会话缓存"
+                if cached is None and pcache is not None:
+                    cached = pcache.get(
+                        stock_code,
+                        dim,
+                        model_name=effective_model,
+                        require_chart=require_chart,
+                    )
+                    cache_source = "跨会话缓存"
+                    if cached is not None and store is not None:
+                        tmp_bundle = AnalystReportsBundle(
+                            stock_code=stock_code,
+                            **{f"{dim}_fact": cached[0], f"{dim}_report": cached[1]},
+                        )
+                        store.put_analyst_bundle(tmp_bundle, dimensions=[dim])
+
                 if cached is not None:
                     fact, report = cached
                     bundle_kwargs[f"{dim}_fact"] = fact
@@ -131,7 +173,7 @@ class AnalystTeam:
                     emit_tool_progress(
                         sub_stage="analyst_cached",
                         stage="四维分析",
-                        message=f"{label}（命中会话缓存）",
+                        message=f"{label}（命中{cache_source}）",
                         data={
                             "stock_code": stock_code,
                             "dimension": dim,
@@ -142,7 +184,12 @@ class AnalystTeam:
                         },
                     )
                     continue
-                cacheable_missing.append(dim)
+
+            if dim_cacheable:
+                if store is not None:
+                    cacheable_missing.append(dim)
+                if pcache is not None:
+                    pcache_missing.append(dim)
             missing_dims.append(dim)
 
         if missing_dims:
@@ -185,6 +232,12 @@ class AnalystTeam:
         )
         if store is not None and cacheable_missing:
             store.put_analyst_bundle(bundle, dimensions=cacheable_missing)
+        if pcache is not None and pcache_missing:
+            for dim in pcache_missing:
+                fact = getattr(bundle, f"{dim}_fact", None)
+                report = getattr(bundle, f"{dim}_report", None)
+                if fact is not None and report is not None:
+                    pcache.put(stock_code, dim, fact, report, model_name=effective_model)
         return bundle
 
     async def run_async(
@@ -196,6 +249,7 @@ class AnalystTeam:
         news_kwargs: dict[str, Any] | None = None,
         dimensions: Sequence[AnalystDimension] | None = None,
         as_of_date: str | None = None,
+        force_refresh: bool = False,
     ) -> AnalystReportsBundle:
         """异步按需并发执行指定维度分析师审计。"""
         return await asyncio.to_thread(
@@ -207,4 +261,5 @@ class AnalystTeam:
             news_kwargs=news_kwargs,
             dimensions=dimensions,
             as_of_date=as_of_date,
+            force_refresh=force_refresh,
         )

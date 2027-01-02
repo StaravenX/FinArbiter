@@ -27,6 +27,7 @@ from fin_arbiter.core.config import load_runtime_settings_from_db
 from fin_arbiter.core.database import dispose_engine, ensure_schema
 from fin_arbiter.core.observability import shutdown_langfuse
 from fin_arbiter.memory.scheduler import get_evolution_scheduler
+from fin_arbiter.research.analysts.cache import get_analyst_cache
 from fin_arbiter.runtime.manager import get_task_manager
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,12 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
             load_runtime_settings_from_db()
     except Exception as exc:
         logger.warning("启动自动建表或配置加载跳过（数据库未就绪或不可连接）: %s", exc)
+    try:
+        purged = get_analyst_cache().purge_expired()
+        if purged:
+            logger.info("启动清理过期分析师缓存 %d 条", purged)
+    except Exception as exc:
+        logger.debug("启动清理分析师缓存跳过: %s", exc)
     manager = get_task_manager()
     await manager.startup()
     scheduler = get_evolution_scheduler()

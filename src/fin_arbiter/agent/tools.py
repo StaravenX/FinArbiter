@@ -91,7 +91,7 @@ class _FilterArguments(_ToolArguments):
 
 
 class _AnalystArguments(_ToolArguments):
-    stock_code: str = Field(min_length=1, description="6位A股股票代码，例如 '600519'")
+    stock_code: str = Field(min_length=1, description="6位A股或场内ETF代码，例如 '600519' 或 '510300'")
     dimensions: list[AnalystDimension] | None = Field(
         default=None,
         min_length=1,
@@ -100,10 +100,14 @@ class _AnalystArguments(_ToolArguments):
             "sentiment(资金情绪)、news(消息舆情)；不传时执行全部四个维度"
         ),
     )
+    force_refresh: StrictBool = Field(
+        default=False,
+        description="是否跳过跨会话缓存强制重新拉取最新数据与重跑分析师，仅当用户明确要求刷新数据时设为 true",
+    )
 
 
 class _ArbitrateArguments(_ToolArguments):
-    stock_code: str = Field(min_length=1, description="6位A股股票代码，例如 '600519'")
+    stock_code: str = Field(min_length=1, description="6位A股或场内ETF代码，例如 '600519' 或 '510300'")
     is_holding: StrictBool = Field(default=False, description="当前是否已持有该标的")
     cost_price: float | None = Field(default=None, ge=0, description="持仓成本价，未持仓填 null")
     holding_shares: int = Field(default=0, ge=0, description="当前持仓股数")
@@ -111,6 +115,10 @@ class _ArbitrateArguments(_ToolArguments):
         default=None, ge=0, le=100, description="当前持仓仓位占比百分比(0~100)"
     )
     include_chart: StrictBool = Field(default=False, description="是否绘制K线形态图表")
+    force_refresh: StrictBool = Field(
+        default=False,
+        description="是否跳过分析师缓存强制重新拉取最新数据，仅当用户明确要求刷新数据时设为 true",
+    )
     supplementary_facts: str | None = Field(
         default=None,
         description="可选的联网检索或沙箱计算补充客观事实摘要，将在多空辩论与终审阶段作为参考事实注入",
@@ -374,10 +382,13 @@ class DispatchToolExecutor:
                 self._analyst_config_version = cur_ver
         try:
             with execution_stage_scope("analysts"):
-                bundle: AnalystReportsBundle = await self.analyst_team.run_async(
-                    stock_code=code,
-                    dimensions=args.dimensions,
-                )
+                run_kwargs: dict[str, Any] = {
+                    "stock_code": code,
+                    "dimensions": args.dimensions,
+                }
+                if args.force_refresh:
+                    run_kwargs["force_refresh"] = True
+                bundle: AnalystReportsBundle = await self.analyst_team.run_async(**run_kwargs)
         except (asyncio.CancelledError, ExecutionControlSignal):
             raise
         except Exception as exc:
@@ -469,7 +480,11 @@ class DispatchToolExecutor:
                         else None
                     )
                 )
-                extra_kwargs = {"supplementary_facts": merged_sup} if merged_sup else {}
+                extra_kwargs: dict[str, Any] = {}
+                if merged_sup:
+                    extra_kwargs["supplementary_facts"] = merged_sup
+                if args.force_refresh:
+                    extra_kwargs["force_refresh"] = True
                 res: ArbitrationResult = await handler(
                     stock_code=code,
                     holding_context=ctx,
