@@ -801,6 +801,7 @@ export function WorkbenchPage() {
   const typedFloatRef = useRef<number>(0);
   const sseAbortRef = useRef<AbortController | null>(null);
   const justCreatedThreadRef = useRef<string | null>(null);
+  const submittingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldStickBottomRef = useRef(true);
@@ -1165,13 +1166,14 @@ export function WorkbenchPage() {
     const hasAttachedImages =
       imagesToUpload.length > 0 || (overrideImageFilenames?.length ?? 0) > 0;
     const query = rawQuery || (hasAttachedImages ? "请结合上传的图片进行投研分析" : "");
-    if (!query || submitting || (!bypassRunningCheck && isRunning)) return;
+    if (!query || submitting || submittingRef.current || (!bypassRunningCheck && isRunning)) return;
 
     const tid = overrideThreadId ?? currentThreadId;
     const isNewThread = overrideThreadId != null && overrideThreadId !== selectedThreadId;
     const expectedTurns =
       expectedTurnsOverride ?? (isNewThread ? 1 : conversationTurns.length + 1);
 
+    submittingRef.current = true;
     setSubmitting(true);
     shouldStickBottomRef.current = true;
     const initialPreviewUrls =
@@ -1236,6 +1238,7 @@ export function WorkbenchPage() {
         void queryClient.invalidateQueries({ queryKey: ["threads", "messages", selectedThreadId] });
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1357,19 +1360,21 @@ export function WorkbenchPage() {
   const activeTaskQuery =
     pendingQuery || (typeof rawPayloadQuery === "string" ? rawPayloadQuery : "");
 
-  useEffect(() => {
-    if (
-      pendingTurn &&
-      isTerminal &&
+  const pendingTurnPersisted = Boolean(
+    pendingTurn &&
       conversationTurns.length >= pendingTurn.expectedTurns &&
-      conversationTurns[conversationTurns.length - 1]?.userContent === pendingTurn.query
-    ) {
+      conversationTurns[conversationTurns.length - 1]?.userContent.trim() ===
+        pendingTurn.query.trim(),
+  );
+
+  useEffect(() => {
+    if (pendingTurnPersisted) {
       setPendingTurn(null);
     }
-  }, [pendingTurn, isTerminal, conversationTurns]);
+  }, [pendingTurnPersisted]);
 
   const hasUnpersistedActiveTurn =
-    Boolean(pendingQuery) ||
+    Boolean(pendingTurn && !pendingTurnPersisted) ||
     (Boolean(targetTaskId) && conversationTurns.length === 0);
 
   // 仅对本轮新生成且已完成的最新回复播放前端打字机动画（历史会话切换直接完整展示）
