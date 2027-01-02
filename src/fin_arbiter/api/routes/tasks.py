@@ -15,6 +15,11 @@ from fin_arbiter.research.fact_store import clear_thread_fact_store
 from fin_arbiter.runtime.checkpointer import SqlAlchemyCheckpointSaver, get_thread_messages
 from fin_arbiter.runtime.events import resolve_event_cursor, task_events_stream_generator
 from fin_arbiter.runtime.manager import get_task_manager
+from fin_arbiter.runtime.media_cleanup import (
+    collect_thread_media,
+    delete_media_files,
+    extract_media_from_messages,
+)
 from fin_arbiter.runtime.models import TERMINAL_TASK_STATUSES, ResearchTask, TaskStatus
 from fin_arbiter.runtime.schema import (
     TaskCreateRequest,
@@ -204,9 +209,11 @@ async def delete_thread_endpoint(
 
     with _map_portfolio_errors():
         session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        sbx_files, upl_files = collect_thread_media(db, thread_id, session_factory=session_factory)
         SqlAlchemyCheckpointSaver(session_factory=session_factory).delete_thread(thread_id)
         delete_thread_tasks(db, thread_id)
 
+    delete_media_files(sbx_files, upl_files)
     clear_thread_fact_store(thread_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -230,11 +237,15 @@ def truncate_thread_endpoint(
                 detail="当前会话仍有运行中任务，请等待完成或停止后再重新生成",
             )
         session_factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        before_messages = get_thread_messages(thread_id, session_factory=session_factory)
+        before_sbx, before_upl = extract_media_from_messages(before_messages)
         SqlAlchemyCheckpointSaver(session_factory=session_factory).truncate_thread_to_turns(
             thread_id, req.keep_turns
         )
         raw_messages = get_thread_messages(thread_id, session_factory=session_factory)
+        after_sbx, after_upl = extract_media_from_messages(raw_messages)
 
+    delete_media_files(before_sbx - after_sbx, before_upl - after_upl)
     clear_thread_fact_store(thread_id)
     return ThreadMessagesResponse(
         thread_id=thread_id,

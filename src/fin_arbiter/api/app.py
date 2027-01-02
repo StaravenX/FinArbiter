@@ -24,11 +24,12 @@ from fin_arbiter.api.routes.settings import router as settings_router
 from fin_arbiter.api.routes.tasks import router as tasks_router
 from fin_arbiter.backtest.pit_runner import get_pit_backtest_manager
 from fin_arbiter.core.config import load_runtime_settings_from_db
-from fin_arbiter.core.database import dispose_engine, ensure_schema
+from fin_arbiter.core.database import dispose_engine, ensure_schema, get_session_factory
 from fin_arbiter.core.observability import shutdown_langfuse
 from fin_arbiter.memory.scheduler import get_evolution_scheduler
 from fin_arbiter.research.analysts.cache import get_analyst_cache
 from fin_arbiter.runtime.manager import get_task_manager
+from fin_arbiter.runtime.media_cleanup import purge_orphan_media
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,11 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     try:
         if ensure_schema():
             load_runtime_settings_from_db()
+            factory = get_session_factory()
+            with factory() as session:
+                sbx_del, upl_del = purge_orphan_media(session, session_factory=factory)
+                if sbx_del or upl_del:
+                    logger.info("启动回收超期孤儿媒体文件：配图 %d 张，附件 %d 张", sbx_del, upl_del)
     except Exception as exc:
         logger.warning("启动自动建表或配置加载跳过（数据库未就绪或不可连接）: %s", exc)
     try:
